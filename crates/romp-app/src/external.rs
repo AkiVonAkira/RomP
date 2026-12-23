@@ -325,6 +325,88 @@ pub fn extract<R: Read + Seek>(reader: R, name: &str, dir: &Path) -> Result<(), 
         .map_err(|e| e.to_string())
 }
 
+/// Unpacks a downloaded archive into a folder beside it and removes the archive, returning
+/// what `find` picks in the unpacked folder. When it picks nothing the archive is kept and
+/// `nothing` says why.
+pub fn unpack_game(
+    archive: &Path,
+    find: impl Fn(&Path) -> Option<PathBuf>,
+    nothing: impl FnOnce() -> String,
+) -> Result<PathBuf, String> {
+    let (Some(parent), Some(stem), Some(name)) =
+        (archive.parent(), archive.file_stem(), archive.file_name())
+    else {
+        return Err(tr::tr!("The download has no name"));
+    };
+    let dir = parent.join(stem);
+    let mut unpacking = stem.to_os_string();
+    unpacking.push(".unpacking");
+    let unpacking = parent.join(unpacking);
+    let _ = std::fs::remove_dir_all(&unpacking);
+    std::fs::create_dir_all(&unpacking).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+    let unpacked = extract(
+        std::io::BufReader::new(file),
+        &name.to_string_lossy(),
+        &unpacking,
+    )
+    .map_err(|e| tr::tr!("Could not unpack the game: {e}", e))
+    .and_then(|()| find(&unpacking).ok_or_else(nothing));
+    let found = match unpacked {
+        Ok(found) => found,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&unpacking);
+            return Err(e);
+        }
+    };
+    let rel = found
+        .strip_prefix(&unpacking)
+        .map_err(|e| e.to_string())?
+        .to_path_buf();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&unpacking, &dir).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(archive);
+    Ok(if rel.as_os_str().is_empty() {
+        dir
+    } else {
+        dir.join(rel)
+    })
+}
+
+pub fn is_archive(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("7z") || e.eq_ignore_ascii_case("zip"))
+}
+
+/// A program to start, kept as data so a launch can wait while the player is asked something.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Spawn {
+    pub program: PathBuf,
+    pub args: Vec<std::ffi::OsString>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl Spawn {
+    pub fn new(program: &Path) -> Spawn {
+        Spawn {
+            program: program.to_path_buf(),
+            ..Spawn::default()
+        }
+    }
+
+    pub fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args).envs(self.env.iter().cloned());
+        if let Some(cwd) = &self.cwd {
+            command.current_dir(cwd);
+        }
+        command
+    }
+}
+
 pub struct Running {
     child: Arc<Mutex<std::process::Child>>,
 }
@@ -345,10 +427,11 @@ impl Running {
 /// Starts the emulator and calls `on_exit` with its exit code and the last lines it printed.
 pub fn launch(
     mut command: std::process::Command,
-    label: &'static str,
+    label: &str,
     on_exit: impl FnOnce(Option<i32>, Vec<String>) + Send + 'static,
 ) -> std::io::Result<Running> {
     use std::io::BufRead;
+    let label = label.to_string();
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

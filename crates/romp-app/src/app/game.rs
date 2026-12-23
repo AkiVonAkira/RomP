@@ -1,4 +1,4 @@
-use super::save_sync::{PendingLaunch, Synced};
+use super::save_sync::{Launch, PendingLaunch, Start, Synced};
 use super::{on_ui, with_controller, Controller, SCREEN_GAME, SCREEN_LIBRARY, SCREEN_SETTINGS};
 use crate::bios;
 use crate::cores::{core_for_platform, CoreInfo};
@@ -44,6 +44,26 @@ pub(super) fn playable(platform_slug: &str) -> bool {
     core_for_platform(platform_slug).is_some()
         || platform_slug == xemu::PLATFORM
         || (platform_slug == rpcs3::PLATFORM && rpcs3::available())
+        || crate::lichii::plays(platform_slug)
+        || crate::runners::plays(
+            &crate::runners::Config::load(&paths::data_dir()),
+            platform_slug,
+        )
+}
+
+type Unpack = fn(&Path) -> Result<PathBuf, String>;
+
+/// How a platform's downloaded archive is unpacked as it arrives, when it is.
+fn unpacker(platform_slug: &str) -> Option<Unpack> {
+    if platform_slug == rpcs3::PLATFORM {
+        return Some(rpcs3::unpack_game);
+    }
+    let config = crate::runners::Config::load(&paths::data_dir());
+    crate::runners::unpacks(&config, platform_slug).then_some(unpack_folder as Unpack)
+}
+
+fn unpack_folder(archive: &Path) -> Result<PathBuf, String> {
+    crate::external::unpack_game(archive, |dir| Some(dir.to_path_buf()), String::new)
 }
 
 /// What started a download: the game page's button, or a game sent from RomM.
@@ -671,10 +691,13 @@ impl Controller {
             }
             let mut result = downloaded.map(|d| d.launch);
             if let Ok(path) = &result {
-                if detail.platform_slug == rpcs3::PLATFORM && rpcs3::is_archive(path) {
+                let unpack = crate::external::is_archive(path)
+                    .then(|| unpacker(&detail.platform_slug))
+                    .flatten();
+                if let Some(unpack) = unpack {
                     on_ui(move |c| c.game_status(id, tr!("Unpacking…")));
                     let archive = path.clone();
-                    result = tokio::task::spawn_blocking(move || rpcs3::unpack_game(&archive))
+                    result = tokio::task::spawn_blocking(move || unpack(&archive))
                         .await
                         .unwrap_or_else(|e| Err(e.to_string()))
                         .map_err(DownloadError::Unpack);
@@ -834,6 +857,17 @@ impl Controller {
         let Some(rom) = downloaded_path(&detail) else {
             return;
         };
+        if let Some(outside) = super::outside::outside_for(&detail, Some(&rom)) {
+            return self.play_outside(detail, rom, outside);
+        }
+        if crate::runners::NATIVE.contains(&detail.platform_slug.as_str()) {
+            let (manifest, config) = (crate::runners::MANIFEST, crate::runners::CONFIG);
+            ui.set_game_status(
+                tr!("RomP starts this game once its folder has a {manifest}, or {config} names a program for its platform.", manifest, config)
+                    .into(),
+            );
+            return;
+        }
         if detail.platform_slug == xemu::PLATFORM {
             return self.play_with_xemu(detail, rom);
         }
@@ -1290,7 +1324,7 @@ impl Controller {
         self.external_closed(id, pico8::NAME, code, log);
     }
 
-    fn external_closed(&self, id: i64, name: &str, code: Option<i32>, log: Vec<String>) {
+    pub(super) fn external_closed(&self, id: i64, name: &str, code: Option<i32>, log: Vec<String>) {
         self.game_closed(None, None, false);
         if code != Some(0) {
             let detail = log.last().cloned().unwrap_or_default();
@@ -1487,38 +1521,43 @@ impl Controller {
             self.show_update();
             return self.game_status(detail.id, bios::missing_message(&missing));
         }
+        let start = Start::Core { core, core_path };
+        self.launch_synced(Launch { detail, rom, start }, sram);
+    }
+
+    /// Starts a game once its saves synced, asking first when they conflict or couldn't sync.
+    pub(super) fn launch_synced(&self, launch: Launch, sram: Option<Result<Synced, Error>>) {
+        let id = launch.detail.id;
         match sram {
             Some(Ok(Synced::Unreadable)) => {
                 // Asking again would find the same, and the save here still plays.
-                self.shared.store.lock().unwrap().remove_pending(detail.id);
-                self.game_status(detail.id, super::save_sync::unreadable_text());
+                self.shared.store.lock().unwrap().remove_pending(id);
+                self.game_status(id, super::save_sync::unreadable_text());
             }
             Some(Ok(synced)) => {
                 if let Some(conflict) = synced.conflict() {
-                    return self.show_conflict(PendingLaunch {
-                        detail,
-                        rom,
-                        core,
-                        core_path,
-                        conflict,
-                    });
+                    return self.show_conflict(PendingLaunch { launch, conflict });
                 }
             }
             Some(Err(e)) if super::save_sync::asks_before_playing(&e) => {
                 tracing::warn!("save sync before launch: {e}");
                 return self.open_dialog(super::collections::DialogAction::PlayUnsynced(Box::new(
-                    super::save_sync::Launch {
-                        detail,
-                        rom,
-                        core,
-                        core_path,
-                    },
+                    launch,
                 )));
             }
             Some(Err(e)) => tracing::warn!("save sync before launch: {e}"),
             _ => {}
         }
-        self.start_game(detail, rom, core, core_path);
+        self.begin(launch);
+    }
+
+    pub(super) fn begin(&self, launch: Launch) {
+        match launch.start {
+            Start::Core { core, core_path } => {
+                self.start_game(launch.detail, launch.rom, core, core_path);
+            }
+            Start::Outside(start) => self.start_outside(launch.detail, *start),
+        }
     }
 
     /// How a console's games are drawn: the player's choice, or the console's default.
@@ -1895,6 +1934,7 @@ impl Controller {
         self.pump_installs();
         self.save_players();
         let playing = self.playing.borrow_mut().take();
+        let outside = self.outside_saves.borrow_mut().take();
         self.show_update();
         if let Some(detail) = playing
             .as_ref()
@@ -1909,7 +1949,10 @@ impl Controller {
         }
         if let Some(detail) = playing {
             let id = detail.id;
-            self.after_play(detail, core, identity, hardcore);
+            let game = core
+                .map(|core| self.game_saves_for(&detail, core))
+                .or(outside);
+            self.after_play(detail, game, identity, hardcore);
             if let Some(notice) = unseen_notice {
                 self.game_status(id, notice);
             }
@@ -1962,7 +2005,7 @@ fn save_look(
 }
 
 /// Says on the game page that a standalone emulator is being installed or updated.
-fn fetching_status(id: i64, name: &'static str, fetching: crate::external::Fetch) {
+pub(super) fn fetching_status(id: i64, name: &'static str, fetching: crate::external::Fetch) {
     on_ui(move |c| {
         let text = match fetching {
             crate::external::Fetch::Installing => tr!("Installing {name}…", name),

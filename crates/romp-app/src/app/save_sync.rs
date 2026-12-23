@@ -16,8 +16,16 @@ use tr::tr;
 pub(super) struct Launch {
     pub detail: GameDetail,
     pub rom: PathBuf,
-    pub core: &'static CoreInfo,
-    pub core_path: PathBuf,
+    pub start: Start,
+}
+
+/// What a launch starts: one of RomP's cores, or a program of its own.
+pub(super) enum Start {
+    Core {
+        core: &'static CoreInfo,
+        core_path: PathBuf,
+    },
+    Outside(Box<super::outside::OutsideStart>),
 }
 
 /// Whether a failed sync before playing is worth asking about: offline play needs no answer.
@@ -26,10 +34,7 @@ pub(super) fn asks_before_playing(e: &Error) -> bool {
 }
 
 pub(super) struct PendingLaunch {
-    pub detail: GameDetail,
-    pub rom: PathBuf,
-    pub core: &'static CoreInfo,
-    pub core_path: PathBuf,
+    pub launch: Launch,
     pub conflict: Conflict,
 }
 
@@ -558,6 +563,34 @@ fn selected_saves(
     game
 }
 
+/// The saves of a game a program outside RomP keeps, synced as one zip in RomP's save folder.
+pub(super) fn outside_saves_for(
+    store: &Store,
+    detail: &GameDetail,
+    emulator: &str,
+    folder: crate::title_saves::Folder,
+    dir: PathBuf,
+) -> GameSaves {
+    let channel_file = channel_file(store, detail.id);
+    GameSaves {
+        rom_id: detail.id,
+        dir,
+        title: detail.title.clone(),
+        emulator: emulator.to_string(),
+        save_file: format!("{emulator}-saves.zip"),
+        save_emulator: emulator.to_string(),
+        variant: None,
+        playthrough: None,
+        patched: false,
+        states_core: None,
+        state_base: crate::saves::state_base(detail.local_path.as_deref(), &detail.title),
+        channel_file_id: channel_file.as_ref().map(|f| f.id),
+        channel_file_name: channel_file.and_then(|f| f.name),
+        platform_slug: detail.platform_slug.clone(),
+        folder: Some(folder),
+    }
+}
+
 fn saves_for(
     detail: &GameDetail,
     core: &'static CoreInfo,
@@ -592,6 +625,7 @@ fn saves_for(
         channel_file_id: channel_file.as_ref().map(|f| f.id),
         channel_file_name: channel_file.and_then(|f| f.name),
         platform_slug: detail.platform_slug.clone(),
+        folder: None,
     }
 }
 
@@ -640,6 +674,9 @@ impl Controller {
     }
 
     pub(super) fn game_saves(&self, detail: &GameDetail) -> Option<GameSaves> {
+        if let Some(game) = self.outside_saves(detail) {
+            return Some(game);
+        }
         let core =
             crate::console_settings::chosen_core(&self.console_choices(), &detail.platform_slug)?;
         Some(self.game_saves_for(detail, core))
@@ -718,8 +755,12 @@ impl Controller {
         let Some(pending) = self.pending_launch.borrow_mut().take() else {
             return;
         };
-        let game = self.game_saves_for(&pending.detail, pending.core);
-        let (Some(client), Some(device)) = (self.client.borrow().clone(), self.sync_device())
+        let game = match &pending.launch.start {
+            Start::Core { core, .. } => Some(self.game_saves_for(&pending.launch.detail, core)),
+            Start::Outside(start) => start.saves.clone(),
+        };
+        let (Some(game), Some(client), Some(device)) =
+            (game, self.client.borrow().clone(), self.sync_device())
         else {
             self.preparing.set(false);
             self.show_update();
@@ -750,7 +791,7 @@ impl Controller {
                         match result {
                             Err(e) => tracing::warn!("resolving save conflict: {e}"),
                             Ok(Synced::Unreadable) => {
-                                c.game_status(pending.detail.id, unreadable_text());
+                                c.game_status(pending.launch.detail.id, unreadable_text());
                             }
                             Ok(other) => {
                                 if other.conflict().is_some() {
@@ -758,7 +799,7 @@ impl Controller {
                                 }
                             }
                         }
-                        c.start_game(pending.detail, pending.rom, pending.core, pending.core_path);
+                        c.begin(pending.launch);
                     });
                 });
                 return;
@@ -773,7 +814,7 @@ impl Controller {
                 if let Err(e) = result {
                     tracing::warn!("resolving save conflict: {e}");
                 }
-                c.start_game(pending.detail, pending.rom, pending.core, pending.core_path);
+                c.begin(pending.launch);
             });
         });
     }
@@ -781,11 +822,11 @@ impl Controller {
     pub(super) fn after_play(
         &self,
         detail: GameDetail,
-        core: Option<&'static CoreInfo>,
+        game: Option<GameSaves>,
         identity: Option<CoreIdentity>,
         hardcore: bool,
     ) {
-        let Some(game) = core.map(|core| self.game_saves_for(&detail, core)) else {
+        let Some(game) = game else {
             return;
         };
         if let Some((_, version)) = &identity {
@@ -1094,6 +1135,7 @@ mod tests {
             channel_file_id: None,
             channel_file_name: None,
             platform_slug: "psx".into(),
+            folder: None,
         }
     }
 
@@ -1251,6 +1293,7 @@ mod tests {
                 channel_file_id,
                 channel_file_name: None,
                 platform_slug: "nes".into(),
+                folder: None,
             }
         }
 

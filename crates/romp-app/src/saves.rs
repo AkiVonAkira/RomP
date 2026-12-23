@@ -262,6 +262,8 @@ pub struct GameSaves {
     /// The name of the file `channel_file_id` is, which RomM names the files it converts after.
     pub channel_file_name: Option<String>,
     pub platform_slug: String,
+    /// Saves an external program keeps outside `dir`, packed into `save_file` to sync.
+    pub folder: Option<crate::title_saves::Folder>,
 }
 
 /// The name a file a game was started with gives its saves: the file name without extension,
@@ -350,6 +352,9 @@ pub(crate) fn read_save(game: &GameSaves) -> io::Result<Vec<u8>> {
     }
     if let Some(layout) = crate::title_saves::layout(&game.save_emulator) {
         layout.pack_into(&game.dir.join(layout.folder), &game.sram_path())?;
+    }
+    if let Some(folder) = &game.folder {
+        folder.pack_into(&game.sram_path())?;
     }
     std::fs::read(game.sram_path())
 }
@@ -906,6 +911,15 @@ pub fn install_download(game: &GameSaves, bytes: &[u8]) -> Result<SramOutcome, E
         })?;
         let _ = read_save(game);
     }
+    if let Some(folder) = &game.folder {
+        folder.read_zip(bytes).map_err(|e| {
+            Error::Decode(format!(
+                "the {} save from RomM can't be used: {e}",
+                game.save_emulator
+            ))
+        })?;
+        let _ = read_save(game);
+    }
     let backup = backup(&game.dir, &game.save_file).map_err(io_err)?;
     replace_file(&game.sram_path(), bytes).map_err(io_err)?;
     if let Some(azahar) = azahar {
@@ -915,6 +929,9 @@ pub fn install_download(game: &GameSaves, bytes: &[u8]) -> Result<SramOutcome, E
         layout
             .unpack(&game.dir.join(layout.folder), bytes)
             .map_err(io_err)?;
+    }
+    if let Some(folder) = &game.folder {
+        folder.unpack(bytes).map_err(io_err)?;
     }
     Ok(SramOutcome::Downloaded { backup })
 }
@@ -1434,6 +1451,7 @@ mod tests {
             state_base: "Zelda".into(),
             channel_file_id: None,
             platform_slug: String::new(),
+            folder: None,
             channel_file_name: None,
         }
     }
@@ -1852,6 +1870,7 @@ mod tests {
             state_base: "Zelda".into(),
             channel_file_id: None,
             platform_slug: String::new(),
+            folder: None,
             channel_file_name: None,
         };
         remember_synced(&store, &game);
@@ -2172,6 +2191,7 @@ mod tests {
             state_base: "Zelda".into(),
             channel_file_id: None,
             platform_slug: String::new(),
+            folder: None,
             channel_file_name: None,
         }
     }
@@ -2239,6 +2259,76 @@ mod tests {
         assert_eq!(local_md5(&game), Some(content_hash(&azahar_zip(b"new"))));
     }
 
+    fn outside_game(dir: &Path, nand: &Path) -> GameSaves {
+        let folder = crate::title_saves::Folder::new(vec![
+            ("0100ABCD12345000".into(), nand.join("0100ABCD12345000")),
+            ("options.ini".into(), nand.join("options.ini")),
+        ]);
+        GameSaves {
+            emulator: "lichii".into(),
+            save_file: "lichii-saves.zip".into(),
+            save_emulator: "lichii".into(),
+            folder,
+            ..azahar_game(dir)
+        }
+    }
+
+    #[test]
+    fn a_save_kept_outside_romp_syncs_as_one_zip_and_comes_back_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let nand = tempfile::tempdir().unwrap();
+        let game = outside_game(dir.path(), nand.path());
+        assert_eq!(local_md5(&game), None, "nothing saved yet");
+        put(nand.path(), "0100ABCD12345000/save.dat", b"played");
+        put(nand.path(), "0100ABCD12345000/slot/2.bin", b"slot");
+        put(nand.path(), "options.ini", b"opt");
+        put(nand.path(), "0100FFFF00000000/other.dat", b"other game");
+        let played = local_md5(&game).unwrap();
+        assert_eq!(game.remote_sram_name(), "Ocarina.zip");
+        let zip = std::fs::read(dir.path().join("lichii-saves.zip")).unwrap();
+        let names: Vec<String> = game
+            .folder
+            .as_ref()
+            .unwrap()
+            .read_zip(&zip)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "0100ABCD12345000/save.dat",
+                "0100ABCD12345000/slot/2.bin",
+                "options.ini"
+            ]
+        );
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        let there = tempfile::tempdir().unwrap();
+        let other = outside_game(elsewhere.path(), there.path());
+        put(there.path(), "0100ABCD12345000/stale.dat", b"stale");
+        install_download(&other, &zip).unwrap();
+        assert_eq!(
+            std::fs::read(there.path().join("0100ABCD12345000/save.dat")).unwrap(),
+            b"played"
+        );
+        assert!(!there.path().join("0100ABCD12345000/stale.dat").exists());
+        assert_eq!(local_md5(&other), Some(played));
+
+        let outside = {
+            let mut out = std::io::Cursor::new(Vec::new());
+            let mut z = zip::ZipWriter::new(&mut out);
+            z.start_file("../escape.dat", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut z, b"bad").unwrap();
+            z.finish().unwrap();
+            out.into_inner()
+        };
+        assert!(install_download(&other, &outside).is_err());
+        assert!(there.path().join("0100ABCD12345000/save.dat").is_file());
+    }
+
     const VITA_SAVE: &str = "vita3k/ux0/user/00/savedata/PCSE00286/MainData.bin";
 
     fn vita_game(dir: &Path) -> GameSaves {
@@ -2257,6 +2347,7 @@ mod tests {
             state_base: "Zelda".into(),
             channel_file_id: None,
             platform_slug: String::new(),
+            folder: None,
             channel_file_name: None,
         }
     }
@@ -2419,6 +2510,7 @@ mod tests {
             state_base: "Zelda".into(),
             channel_file_id: None,
             platform_slug: String::new(),
+            folder: None,
             channel_file_name: None,
         };
         assert_eq!(game.remote_sram_name(), "Strike Commander (1993).zip");
@@ -2449,6 +2541,7 @@ mod tests {
             state_base: "Zelda".into(),
             channel_file_id: None,
             platform_slug: String::new(),
+            folder: None,
             channel_file_name: None,
         };
         make_save_folder(&card).unwrap();
@@ -2492,6 +2585,7 @@ mod tests {
                 state_base: "Zelda".into(),
                 channel_file_id: None,
                 platform_slug: String::new(),
+                folder: None,
                 channel_file_name: None,
             }
         }
@@ -3177,6 +3271,7 @@ mod tests {
                 state_base: "Zelda".into(),
                 channel_file_id: None,
                 platform_slug: String::new(),
+                folder: None,
                 channel_file_name: None,
             }
         }

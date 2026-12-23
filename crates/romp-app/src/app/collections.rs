@@ -766,15 +766,7 @@ impl Controller {
                 channel_id,
                 snapshot_id,
             } => self.restore_snapshot(rom_id, channel_id, snapshot_id),
-            DialogAction::PlayUnsynced(launch) => {
-                let super::save_sync::Launch {
-                    detail,
-                    rom,
-                    core,
-                    core_path,
-                } = *launch;
-                self.start_game(detail, rom, core, core_path);
-            }
+            DialogAction::PlayUnsynced(launch) => self.begin(*launch),
             _ => {}
         }
     }

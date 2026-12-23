@@ -115,6 +115,8 @@ pub fn placement(platform_slug: &str, file_name: &str) -> PathBuf {
         Path::new(XEMU_DIR).join(file_name)
     } else if platform_slug == crate::rpcs3::PLATFORM {
         Path::new(RPCS3_DIR).join(file_name)
+    } else if crate::lichii::plays(platform_slug) {
+        Path::new(crate::lichii::BIOS_DIR).join(file_name)
     } else if platform_slug == "wiiu" {
         if file_name.eq_ignore_ascii_case("keys.txt") {
             PathBuf::from("Cemu/keys.txt")
@@ -340,6 +342,9 @@ pub fn missing(platform_slug: &str, system_dir: &Path) -> Vec<String> {
         .map(|(_, name)| name.to_string())
         .collect();
     }
+    if crate::lichii::plays(platform_slug) {
+        return crate::lichii::missing_bios(&system_dir.join(crate::lichii::BIOS_DIR));
+    }
     if uses_pcsx2(platform_slug) && !has_ps2_bios(system_dir) {
         return vec!["a PS2 BIOS such as SCPH-70012.bin".to_string()];
     }
@@ -364,6 +369,15 @@ pub async fn ensure(
     cancel: &AtomicBool,
 ) -> Result<Vec<String>, DownloadError> {
     fetch_firmware(client, platform_id, platform_slug, system_dir, cancel).await?;
+    if crate::lichii::plays(platform_slug) && platform_slug != crate::lichii::BIOS_PLATFORM {
+        let platforms = client.platforms().await.map_err(DownloadError::Network)?;
+        if let Some(shared) = platforms
+            .iter()
+            .find(|p| p.slug == crate::lichii::BIOS_PLATFORM)
+        {
+            fetch_firmware(client, shared.id, platform_slug, system_dir, cancel).await?;
+        }
+    }
     let wanted: Vec<&str> = unmet(platform_slug, system_dir).concat();
     if !wanted.is_empty() {
         let elsewhere: Vec<Firmware> = client
@@ -701,6 +715,50 @@ mod tests {
             std::fs::read(dir.path().join("BIOS_CD_U.BIN")).unwrap(),
             b"cd"
         );
+    }
+
+    #[tokio::test]
+    async fn a_switch_2_game_uses_the_switch_firmware_folder() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/firmware"))
+            .and(query_param("platform_id", "31"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/platforms"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 30, "slug": "switch", "display_name": "Switch", "rom_count": 1},
+                {"id": 31, "slug": "switch-2", "display_name": "Switch 2", "rom_count": 1}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/firmware"))
+            .and(query_param("platform_id", "30"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 5, "file_name": "prod.keys", "sha1_hash": null},
+                {"id": 6, "file_name": "Firmware 20.1.0.zip", "sha1_hash": null}
+            ])))
+            .mount(&server)
+            .await;
+        for (id, name) in [(5, "prod.keys"), (6, "Firmware%2020.1.0.zip")] {
+            Mock::given(method("GET"))
+                .and(path(format!("/api/firmware/{id}/content/{name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string("x"))
+                .mount(&server)
+                .await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(missing("switch-2", dir.path()).len(), 2);
+        let client = Client::new(base_of(&server, "/"));
+        let left = ensure(&client, 31, "switch-2", dir.path(), &AtomicBool::new(false))
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(dir.path().join("switch/prod.keys").is_file());
+        assert!(dir.path().join("switch/Firmware 20.1.0.zip").is_file());
     }
 
     #[tokio::test]

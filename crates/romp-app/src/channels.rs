@@ -2008,6 +2008,7 @@ mod sync_tests {
             channel_file_id: Some(7),
             channel_file_name: None,
             platform_slug: "nes".into(),
+            folder: None,
         }
     }
 

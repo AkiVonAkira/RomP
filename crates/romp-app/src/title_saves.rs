@@ -183,6 +183,145 @@ impl Layout {
     }
 }
 
+/// Saves kept by a program outside RomP, such as Lichii's NAND or a native port's own folder,
+/// synced as one zip. Each entry names where a file or folder goes in the zip and where it is
+/// here, so the zip is the same on every computer however the paths differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    entries: Vec<(String, PathBuf)>,
+}
+
+impl Folder {
+    pub fn new(entries: Vec<(String, PathBuf)>) -> Option<Folder> {
+        (!entries.is_empty() && entries.iter().all(|(name, _)| safe_name(name)))
+            .then_some(Folder { entries })
+    }
+
+    fn entry_of(&self, name: &str) -> Option<&(String, PathBuf)> {
+        if !safe_name(name) {
+            return None;
+        }
+        self.entries.iter().find(|(prefix, _)| {
+            name == prefix
+                || name
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    fn save_files(&self) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let mut named = Vec::new();
+        for (prefix, path) in &self.entries {
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if meta.is_file() {
+                named.push((prefix.clone(), path.clone()));
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            let mut files = Vec::new();
+            crate::azahar_saves::files_in(path, &mut files)?;
+            for file in files {
+                let parts: Option<Vec<String>> = file.strip_prefix(path).ok().and_then(|rel| {
+                    rel.components()
+                        .map(|c| c.as_os_str().to_str().map(String::from))
+                        .collect()
+                });
+                if let Some(parts) = parts {
+                    named.push((format!("{prefix}/{}", parts.join("/")), file));
+                }
+            }
+        }
+        named.sort();
+        named
+            .into_iter()
+            .map(|(name, path)| Ok((name, std::fs::read(path)?)))
+            .collect()
+    }
+
+    /// Packs the saves into `zip`, writing it only when they changed. With no saves, any zip
+    /// there is left as it is.
+    pub fn pack_into(&self, zip: &Path) -> io::Result<()> {
+        let files = self.save_files()?;
+        let unchanged = std::fs::read(zip)
+            .ok()
+            .and_then(|bytes| self.read_zip(&bytes).ok())
+            .is_some_and(|mut there| {
+                there.sort();
+                there == files
+            });
+        if unchanged {
+            return Ok(());
+        }
+        match crate::azahar_saves::zip_files(&files)? {
+            Some(bytes) => crate::saves::replace_file(zip, &bytes),
+            None => Ok(()),
+        }
+    }
+
+    /// The files of a save zip, refused whole if any entry lies outside these saves.
+    pub fn read_zip(&self, bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
+        let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+        let mut archive =
+            zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| bad(e.to_string()))?;
+        let mut files = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| bad(e.to_string()))?;
+            let name = entry.name().map_err(|e| bad(e.to_string()))?.to_string();
+            if entry.is_dir() {
+                continue;
+            }
+            if self.entry_of(&name).is_none() {
+                return Err(bad(format!("{name} is outside the game save folder")));
+            }
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body)?;
+            files.push((name, body));
+        }
+        if files.is_empty() {
+            return Err(bad("no save files in archive".into()));
+        }
+        Ok(files)
+    }
+
+    /// Puts a save zip's files in place. Each entry the zip has is replaced whole; one it lacks
+    /// is left as it is.
+    pub fn unpack(&self, bytes: &[u8]) -> io::Result<()> {
+        let files = self.read_zip(bytes)?;
+        let mut cleared: Vec<&str> = Vec::new();
+        for (name, body) in files {
+            let (prefix, path) = self.entry_of(&name).expect("read_zip checked every entry");
+            if !cleared.contains(&prefix.as_str()) {
+                cleared.push(prefix);
+                match path.symlink_metadata() {
+                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path)?,
+                    Ok(_) => std::fs::remove_file(path)?,
+                    Err(_) => {}
+                }
+            }
+            let target = name[prefix.len()..]
+                .split('/')
+                .filter(|part| !part.is_empty())
+                .fold(path.clone(), |dir, part| dir.join(part));
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(target, body)?;
+        }
+        Ok(())
+    }
+}
+
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .split('/')
+            .all(|p| !matches!(p, "" | "." | "..") && !p.contains(['\\', ':']))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

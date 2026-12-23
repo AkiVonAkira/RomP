@@ -116,6 +116,15 @@ pub fn launch_target(rom: &RomDetail, files: &[(PathBuf, u64)]) -> Option<Launch
             })
             .map(|(p, _)| Launch::File(p.clone()));
     }
+    if crate::lichii::plays(&rom.platform_slug) {
+        let base = files
+            .iter()
+            .filter(|(p, _)| crate::lichii::is_boot_file(p))
+            .min_by(|(a, sa), (b, sb)| depth(a).cmp(&depth(b)).then(sb.cmp(sa)).then(a.cmp(b)));
+        if let Some((base, _)) = base {
+            return Some(Launch::File(base.clone()));
+        }
+    }
     if rom.platform_slug == crate::rpcs3::PLATFORM {
         let eboot = files
             .iter()
@@ -273,11 +282,13 @@ fn is_track(p: &Path, files: &[PlannedFile]) -> bool {
 pub fn file_choices(rom: &RomDetail, files: &[PlannedFile]) -> Vec<PathBuf> {
     // RomM counts only the files at the top of a game's folder as multiple, so a game with
     // translations or hacks in sub-folders is still worth looking through.
+    // A Switch game's updates, DLC and mods are all one game with it.
     if files.len() < 2
         || matches!(
             rom.platform_slug.as_str(),
             crate::rpcs3::PLATFORM | "scummvm"
         )
+        || crate::lichii::plays(&rom.platform_slug)
     {
         return Vec::new();
     }
@@ -512,6 +523,37 @@ mod tests {
             launch_target(&game, &files),
             Some(Launch::File("game/play.scummvm".into()))
         );
+    }
+
+    #[test]
+    fn a_switch_game_downloads_whole_and_starts_with_its_base_file() {
+        for slug in ["switch", "switch-2"] {
+            let dir = "roms/switch/Zelda";
+            let mut game = rom(
+                true,
+                vec![
+                    file(1, &format!("{dir}/update"), "Zelda [0100ABCD12345800][v9].nsp"),
+                    file(2, &format!("{dir}/dlc"), "Pack [0100ABCD12346001].nsp"),
+                    file(3, &format!("{dir}/mod"), "Dynamic-fps.zip"),
+                    file(4, dir, "Zelda [0100ABCD12345000].nsp"),
+                ],
+            );
+            game.platform_slug = slug.into();
+            game.fs_path = "roms/switch".into();
+            game.fs_name = "Zelda".into();
+            let planned = plan(&game).unwrap();
+            assert!(file_choices(&game, &planned).is_empty(), "every file is fetched");
+            let mut files: Vec<(PathBuf, u64)> = planned
+                .iter()
+                .map(|f| (f.rel_path.clone(), 1))
+                .collect();
+            // The update is the biggest file, and still never starts the game.
+            files[0].1 = 9_000;
+            assert_eq!(
+                launch_target(&game, &files),
+                Some(Launch::File("Zelda [0100ABCD12345000].nsp".into()))
+            );
+        }
     }
 
     fn choices(files: Vec<RomFile>) -> Vec<PathBuf> {

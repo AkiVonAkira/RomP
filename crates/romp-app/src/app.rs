@@ -6,6 +6,7 @@ mod history;
 mod installs;
 mod navigation;
 mod notifications;
+mod outside;
 mod patches;
 mod play_status;
 mod playthroughs;
@@ -121,6 +122,8 @@ struct Controller {
     preparing: Cell<bool>,
     download_fraction: Cell<f32>,
     pending_launch: RefCell<Option<save_sync::PendingLaunch>>,
+    /// The saves of the game running outside RomP, synced when it closes.
+    outside_saves: RefCell<Option<crate::saves::GameSaves>>,
     /// The game and another emulator's save its page offers to use.
     other_save: RefCell<Option<(i64, crate::saves::OtherSave)>>,
     /// The game whose history its page shows, with the rows.
@@ -278,6 +281,7 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
         preparing: Cell::new(false),
         download_fraction: Cell::new(0.0),
         pending_launch: RefCell::new(None),
+        outside_saves: RefCell::new(None),
         other_save: RefCell::new(None),
         history: RefCell::new(None),
         history_generation: Cell::new(0),
