@@ -245,18 +245,20 @@ impl Home {
         for (section, key, value) in DEFAULTS.into_iter().chain(UI_DEFAULTS) {
             ini.seed(section, key, value, false);
         }
-        ini.remove_where("Paths", |key| key.starts_with("external_content_dirs\\"));
+        ini.remove_where("UI", |key| {
+            key.starts_with("Paths\\external_content_dirs\\")
+        });
         for (i, dir) in content.iter().enumerate() {
             let dir = dir.to_string_lossy().replace('\\', "/");
             ini.set(
-                "Paths",
-                &format!("external_content_dirs\\{}\\path", i + 1),
+                "UI",
+                &format!("Paths\\external_content_dirs\\{}\\path", i + 1),
                 &dir,
             );
         }
         ini.set(
-            "Paths",
-            "external_content_dirs\\size",
+            "UI",
+            "Paths\\external_content_dirs\\size",
             &content.len().to_string(),
         );
         crate::saves::replace_file(&path, ini.text().as_bytes())?;
@@ -747,8 +749,9 @@ mod tests {
         assert!(text.contains("use_docked_mode=1"));
         assert!(text.contains("[UI]\nfirstStart\\default=false\nfirstStart=false\n"));
         let path = update.to_string_lossy().replace('\\', "/");
-        assert!(text.contains(&format!("external_content_dirs\\1\\path={path}\n")));
-        assert!(text.contains("external_content_dirs\\size=1\n"));
+        assert!(text.contains(&format!("Paths\\external_content_dirs\\1\\path={path}\n")));
+        assert!(text.contains("Paths\\external_content_dirs\\size=1\n"));
+        assert!(!text.contains("[Paths]"));
         assert!(
             !home.title_config("0100ABCD12345000").exists(),
             "Switch games use the global settings"
@@ -763,8 +766,8 @@ mod tests {
         let text = std::fs::read_to_string(home.config()).unwrap();
         assert!(text.contains("gpu_accuracy=1"), "the player's choice stays");
         assert!(text.contains("player_0_button_a=\"engine:keyboard,code:67\""));
-        assert!(text.contains("external_content_dirs\\size=0"));
-        assert!(!text.contains("external_content_dirs\\1\\path"));
+        assert!(text.contains("Paths\\external_content_dirs\\size=0"));
+        assert!(!text.contains("Paths\\external_content_dirs\\1\\path"));
         assert_eq!(text.matches("[Renderer]").count(), 1);
 
         let custom = std::fs::read_to_string(home.title_config("0400486024DEC000")).unwrap();
