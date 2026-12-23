@@ -19,19 +19,18 @@ use tr::tr;
 
 pub(super) enum Outside {
     Lichii,
-    Runner(runners::Choice),
+    Runner(Box<runners::Choice>),
 }
 
 /// The player's runner for the platform wins, then a port's own manifest, then Lichii.
 pub(super) fn outside_for(detail: &GameDetail, rom: Option<&Path>) -> Option<Outside> {
     let config = runners::Config::load(&paths::data_dir());
     if let Some(choice) = runners::choose(&config, &detail.platform_slug, rom) {
-        return Some(Outside::Runner(choice));
+        return Some(Outside::Runner(Box::new(choice)));
     }
     lichii::plays(&detail.platform_slug).then_some(Outside::Lichii)
 }
 
-/// A game outside RomP, ready to start once its saves are synced.
 pub(super) struct OutsideStart {
     pub name: String,
     pub spawn: Spawn,
@@ -42,8 +41,12 @@ fn lichii_home() -> lichii::Home {
     lichii::Home(paths::data_dir().join("lichii"))
 }
 
-/// Where the game's saves are and what RomM files them under, without starting anything.
-fn save_folder(outside: &Outside, rom: &Path, save_dir: &Path, rom_id: i64) -> Option<(String, Folder)> {
+fn save_folder(
+    outside: &Outside,
+    rom: &Path,
+    save_dir: &Path,
+    rom_id: i64,
+) -> Option<(String, Folder)> {
     match outside {
         Outside::Lichii => {
             let title = lichii::title_id(&rom.file_name()?.to_string_lossy())?;
@@ -134,14 +137,15 @@ async fn prepare_lichii(
 }
 
 impl Controller {
-    /// The saves of a game that starts outside RomP, to sync after it closed or while queued.
     pub(super) fn outside_saves(&self, detail: &GameDetail) -> Option<GameSaves> {
         let rom = downloaded_path(detail)?;
         let outside = outside_for(detail, Some(&rom))?;
         let save_dir = paths::game_save_dir(&paths::data_dir(), &self.server(), detail.id);
         let (emulator, folder) = save_folder(&outside, &rom, &save_dir, detail.id)?;
         let store = self.shared.store.lock().unwrap();
-        Some(outside_saves_for(&store, detail, &emulator, folder, save_dir))
+        Some(outside_saves_for(
+            &store, detail, &emulator, folder, save_dir,
+        ))
     }
 
     pub(super) fn play_outside(&self, detail: GameDetail, rom: PathBuf, outside: Outside) {
@@ -163,7 +167,12 @@ impl Controller {
                     prepare_lichii(&http, client.as_ref(), offline, &detail, &rom, fullscreen)
                         .await
                         .map(|(spawn, folder)| {
-                            (lichii::NAME.to_string(), "lichii".to_string(), spawn, folder)
+                            (
+                                lichii::NAME.to_string(),
+                                "lichii".to_string(),
+                                spawn,
+                                folder,
+                            )
                         })
                 }
                 Outside::Runner(choice) => {

@@ -19,7 +19,6 @@ pub struct Config {
     platform: BTreeMap<String, Runner>,
 }
 
-/// A program set to start one platform's games.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Runner {
@@ -52,7 +51,6 @@ pub struct Port {
     saves: Paths,
 }
 
-/// One program for every system, or one for each.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum Exe {
@@ -107,8 +105,6 @@ impl Paths {
     }
 }
 
-/// What starts a game outside RomP: the player's runner for its platform, or else the port's
-/// own manifest.
 #[derive(Debug, Clone)]
 pub enum Choice {
     Runner { platform: String, runner: Runner },
@@ -138,12 +134,10 @@ impl Config {
     }
 }
 
-/// Whether a platform's games start outside RomP's own player, so they show Play.
 pub fn plays(config: &Config, platform: &str) -> bool {
     config.runner(platform).is_some() || NATIVE.contains(&platform)
 }
 
-/// Whether a platform's downloads are unpacked as they arrive.
 pub fn unpacks(config: &Config, platform: &str) -> bool {
     config
         .runner(platform)
@@ -197,7 +191,6 @@ pub fn find_manifest(rom: &Path) -> Option<PathBuf> {
     None
 }
 
-/// What a placeholder in a runner's or port's arguments and paths stands for.
 pub struct Vars<'a> {
     pub rom: &'a Path,
     pub save_dir: &'a Path,
@@ -246,14 +239,12 @@ fn serial(name: &str) -> Option<String> {
         })
 }
 
-/// A relative path that stays inside the folder it is relative to.
 fn inside(rel: &str) -> Option<PathBuf> {
     let path = Path::new(rel);
     (!rel.is_empty() && path.components().all(|c| matches!(c, Component::Normal(_))))
         .then(|| path.to_path_buf())
 }
 
-/// What a game starts as, and where its saves are.
 #[derive(Debug)]
 pub struct Plan {
     pub name: String,
@@ -277,7 +268,6 @@ fn label(name: Option<&str>, exe: &Path) -> String {
     })
 }
 
-/// The RomM emulator name for saves: lowercase letters, digits and dashes.
 fn emulator_name(name: &str) -> String {
     let clean: String = name
         .chars()
@@ -298,13 +288,21 @@ fn emulator_name(name: &str) -> String {
 }
 
 fn runner_plan(platform: &str, runner: &Runner, vars: &Vars) -> Result<Plan, String> {
-    let no_exe = || tr::tr!("runners.toml names no program for {platform} on this computer", platform);
+    let no_exe = || {
+        tr::tr!(
+            "runners.toml names no program for {platform} on this computer",
+            platform
+        )
+    };
     let exe = PathBuf::from(runner.exe.here().ok_or_else(no_exe)?);
     let exe_dir = exe.parent().unwrap_or(Path::new("")).to_path_buf();
     let exe = PathBuf::from(vars.expand(&exe.to_string_lossy(), &exe_dir));
     if !exe.is_file() {
         let path = exe.display().to_string();
-        return Err(tr::tr!("The program runners.toml names, {path}, is not there", path));
+        return Err(tr::tr!(
+            "The program runners.toml names, {path}, is not there",
+            path
+        ));
     }
     let name = label(runner.name.as_deref(), &exe);
     let mut spawn = Spawn::new(&exe);
@@ -313,21 +311,25 @@ fn runner_plan(platform: &str, runner: &Runner, vars: &Vars) -> Result<Plan, Str
         .iter()
         .map(|a| vars.expand(a, &exe_dir).into())
         .collect();
-    spawn.cwd = Some(
-        runner
-            .cwd
-            .as_ref()
-            .map_or_else(|| exe_dir.clone(), |c| PathBuf::from(vars.expand(c, &exe_dir))),
-    );
+    spawn.cwd = Some(runner.cwd.as_ref().map_or_else(
+        || exe_dir.clone(),
+        |c| PathBuf::from(vars.expand(c, &exe_dir)),
+    ));
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     for save in runner.saves.list() {
         let expanded = vars.expand(save, &exe_dir);
         let (key, path) = match inside(&expanded) {
-            Some(rel) => (rel.to_string_lossy().replace('\\', "/"), vars.rom_dir().join(rel)),
+            Some(rel) => (
+                rel.to_string_lossy().replace('\\', "/"),
+                vars.rom_dir().join(rel),
+            ),
             None => {
                 let path = PathBuf::from(&expanded);
                 if !path.is_absolute() {
-                    return Err(tr::tr!("runners.toml has a save path RomP can't use: {expanded}", expanded));
+                    return Err(tr::tr!(
+                        "runners.toml has a save path RomP can't use: {expanded}",
+                        expanded
+                    ));
                 }
                 let key = path
                     .file_name()
@@ -354,20 +356,33 @@ fn runner_plan(platform: &str, runner: &Runner, vars: &Vars) -> Result<Plan, Str
 fn port_plan(manifest: &Path, port: &Port, vars: &Vars) -> Result<Plan, String> {
     let dir = manifest.parent().unwrap_or(Path::new(""));
     let bad = |what: &str| {
-        tr::tr!("{name} names a path outside its folder: {what}", name = MANIFEST, what)
+        tr::tr!(
+            "{name} names a path outside its folder: {what}",
+            name = MANIFEST,
+            what
+        )
     };
-    let exe = port.exe.here().ok_or_else(|| {
-        tr::tr!("{name} names no program for this computer", name = MANIFEST)
-    })?;
+    let exe = port
+        .exe
+        .here()
+        .ok_or_else(|| tr::tr!("{name} names no program for this computer", name = MANIFEST))?;
     let exe = dir.join(inside(exe).ok_or_else(|| bad(exe))?);
     if !exe.is_file() {
         let path = exe.display().to_string();
-        return Err(tr::tr!("The program {name} names, {path}, is not there", name = MANIFEST, path));
+        return Err(tr::tr!(
+            "The program {name} names, {path}, is not there",
+            name = MANIFEST,
+            path
+        ));
     }
     make_executable(&exe);
     let name = label(port.name.as_deref(), &exe);
     let mut spawn = Spawn::new(&exe);
-    spawn.args = port.args.iter().map(|a| vars.expand(a, dir).into()).collect();
+    spawn.args = port
+        .args
+        .iter()
+        .map(|a| vars.expand(a, dir).into())
+        .collect();
     spawn.cwd = Some(match &port.cwd {
         Some(cwd) => dir.join(inside(cwd).ok_or_else(|| bad(cwd))?),
         None => dir.to_path_buf(),
@@ -399,7 +414,8 @@ fn make_executable(exe: &Path) {
         if let Ok(meta) = exe.metadata() {
             let mode = meta.permissions().mode();
             if mode & 0o111 == 0 {
-                let _ = std::fs::set_permissions(exe, std::fs::Permissions::from_mode(mode | 0o755));
+                let _ =
+                    std::fs::set_permissions(exe, std::fs::Permissions::from_mode(mode | 0o755));
             }
         }
     }
@@ -442,7 +458,10 @@ mod tests {
         )
         .unwrap();
         assert!(plays(&config, "ps4"));
-        assert!(plays(&config, "ports"), "native ports play without a runner");
+        assert!(
+            plays(&config, "ports"),
+            "native ports play without a runner"
+        );
         assert!(!plays(&config, "snes"));
         assert!(unpacks(&config, "switch"));
         assert!(!unpacks(&config, "ps4"));
@@ -508,7 +527,10 @@ mod tests {
             save_dir: Path::new("/s"),
             rom_id: 42,
         };
-        assert_eq!(vars("/r/Zelda [0100ABCD12345000].nsp").game_id(), "0100ABCD12345000");
+        assert_eq!(
+            vars("/r/Zelda [0100ABCD12345000].nsp").game_id(),
+            "0100ABCD12345000"
+        );
         assert_eq!(vars("/r/Game [CUSA12345].pkg").game_id(), "CUSA12345");
         assert_eq!(vars("/r/Game (USA).pkg").game_id(), "42");
     }
@@ -547,13 +569,20 @@ mod tests {
         assert_eq!(plan.emulator, "ship-of-harkinian");
         assert_eq!(args(&plan), ["--fullscreen"]);
         assert_eq!(plan.spawn.cwd.as_deref(), Some(game.as_path()));
-        let exe = if cfg!(windows) { "soh.exe" } else { "soh.appimage" };
+        let exe = if cfg!(windows) {
+            "soh.exe"
+        } else {
+            "soh.appimage"
+        };
         assert_eq!(plan.spawn.program, game.join(exe));
         assert_eq!(
             plan.saves,
             Folder::new(vec![
                 ("Save".into(), game.join("Save")),
-                ("shipofharkinian.json".into(), game.join("shipofharkinian.json")),
+                (
+                    "shipofharkinian.json".into(),
+                    game.join("shipofharkinian.json")
+                ),
             ])
         );
     }
@@ -590,7 +619,10 @@ mod tests {
         );
         put(&dir.path().join("romp-port.toml"), b"exe = [broken");
         assert!(choose(&Config::default(), "ports", Some(dir.path())).is_none());
-        assert_eq!(find_manifest(&dir.path().join("a/b/x.bin")), Some(dir.path().join("a/b/romp-port.toml")));
+        assert_eq!(
+            find_manifest(&dir.path().join("a/b/x.bin")),
+            Some(dir.path().join("a/b/romp-port.toml"))
+        );
     }
 
     #[test]

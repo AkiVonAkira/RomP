@@ -8,7 +8,6 @@ pub const NAME: &str = "Lichii";
 pub const PLATFORMS: [&str; 2] = ["switch", "switch-2"];
 /// RomM keeps one firmware folder for both consoles, under `switch`.
 pub const BIOS_PLATFORM: &str = "switch";
-/// The folder in RomP's system folder that RomM's Switch keys and firmware are downloaded to.
 pub const BIOS_DIR: &str = "switch";
 const RELEASES: &str = "https://api.github.com/repos/zortos293/Lichii/releases/tags/nightly";
 pub const KEYS: &str = "prod.keys";
@@ -20,7 +19,9 @@ const USER_SIZE: usize = 0xC8;
 const SAVES: &str = "nand/user/save/0000000000000000";
 const BOOT_EXTENSIONS: [&str; 7] = ["nsp", "xci", "nsz", "xcz", "nca", "nro", "nup"];
 /// RomM's folders for the files that sit beside a Switch game and never start it.
-const ADD_ON_FOLDERS: [&str; 7] = ["update", "updates", "patch", "patches", "dlc", "mod", "mods"];
+const ADD_ON_FOLDERS: [&str; 7] = [
+    "update", "updates", "patch", "patches", "dlc", "mod", "mods",
+];
 const CONTENT_FOLDERS: [&str; 5] = ["update", "updates", "patch", "patches", "dlc"];
 
 /// Settings RomP starts Lichii with until the player changes them: (section, key, value).
@@ -120,9 +121,10 @@ impl Home {
     pub fn spawn(&self, exe: &Path, rom: &Path, fullscreen: bool) -> Spawn {
         let mut spawn = Spawn::new(exe);
         if cfg!(windows) {
-            spawn
-                .env
-                .push(("EDEN_APPDATA_ROAMING".into(), self.0.clone().into_os_string()));
+            spawn.env.push((
+                "EDEN_APPDATA_ROAMING".into(),
+                self.0.clone().into_os_string(),
+            ));
         } else {
             spawn.cwd = Some(self.0.clone());
         }
@@ -134,7 +136,6 @@ impl Home {
         spawn
     }
 
-    /// Copies the keys and unpacks the firmware RomM has, each only when it changed.
     pub fn install_bios(&self, bios: &Path) -> io::Result<()> {
         std::fs::create_dir_all(self.user())?;
         for name in [KEYS, "title.keys"] {
@@ -184,19 +185,21 @@ impl Home {
         std::fs::rename(&unpacking, &registered)
     }
 
-    /// What Lichii still lacks to start a game, in the words the game page shows.
     pub fn missing(&self) -> Vec<String> {
         let mut missing = Vec::new();
         if !self.keys_dir().join(KEYS).is_file() {
             missing.push(KEYS.to_string());
         }
-        if find_file(&self.registered(), |n| n.to_ascii_lowercase().ends_with(".nca")).is_none() {
+        if find_file(&self.registered(), |n| {
+            n.to_ascii_lowercase().ends_with(".nca")
+        })
+        .is_none()
+        {
             missing.push(FIRMWARE.to_string());
         }
         missing
     }
 
-    /// The profile's save folder name, from Lichii's own list of users.
     pub fn profile(&self) -> Option<String> {
         let bytes = std::fs::read(self.user().join(PROFILES)).ok()?;
         if bytes.len() < PROFILES_SIZE {
@@ -223,18 +226,11 @@ impl Home {
         Ok(profile_dir(uuid))
     }
 
-    /// The game's saves for its current profile. None before there is a profile.
     pub fn save_folder(&self, title_id: &str) -> Option<Folder> {
-        let dir = self
-            .user()
-            .join(SAVES)
-            .join(self.profile()?)
-            .join(title_id);
+        let dir = self.user().join(SAVES).join(self.profile()?).join(title_id);
         Folder::new(vec![(title_id.to_string(), dir)])
     }
 
-    /// Points Lichii at the game's updates and DLC where they are, and starts it with RomP's
-    /// defaults for any setting the player hasn't set.
     pub fn configure(&self, title_id: Option<&str>, content: &[PathBuf]) -> io::Result<()> {
         let path = self.config();
         let mut ini = Ini::parse(&std::fs::read_to_string(&path).unwrap_or_default());
@@ -244,7 +240,11 @@ impl Home {
         ini.remove_where("Paths", |key| key.starts_with("external_content_dirs\\"));
         for (i, dir) in content.iter().enumerate() {
             let dir = dir.to_string_lossy().replace('\\', "/");
-            ini.set("Paths", &format!("external_content_dirs\\{}\\path", i + 1), &dir);
+            ini.set(
+                "Paths",
+                &format!("external_content_dirs\\{}\\path", i + 1),
+                &dir,
+            );
         }
         ini.set(
             "Paths",
@@ -264,7 +264,6 @@ impl Home {
         Ok(())
     }
 
-    /// Unpacks each mod zip into Lichii's mod folder for the game, once per zip.
     pub fn install_mods(&self, title_id: &str, mods: &Path) -> io::Result<()> {
         let dest = self.mods_dir(title_id);
         let mut zips: Vec<PathBuf> = std::fs::read_dir(mods)?
@@ -288,10 +287,13 @@ impl Home {
             // Lichii wants each mod in a folder of its own: a zip of bare exefs or romfs
             // folders gets one named after the zip.
             let bare = (0..archive.len()).any(|i| {
-                archive.name_for_index(i).and_then(Result::ok).is_some_and(|n| {
-                    let top = n.split('/').next().unwrap_or_default().to_ascii_lowercase();
-                    matches!(top.as_str(), "exefs" | "romfs" | "cheats")
-                })
+                archive
+                    .name_for_index(i)
+                    .and_then(Result::ok)
+                    .is_some_and(|n| {
+                        let top = n.split('/').next().unwrap_or_default().to_ascii_lowercase();
+                        matches!(top.as_str(), "exefs" | "romfs" | "cheats")
+                    })
             });
             let into = if bare { dest.join(stem) } else { dest.clone() };
             std::fs::create_dir_all(&into)?;
@@ -328,7 +330,8 @@ fn profiles_dat(uuid: [u8; 16], now: std::time::SystemTime) -> Vec<u8> {
 }
 
 fn has_extension(path: &Path, ext: &str) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
 fn find_file(dir: &Path, wanted: impl Fn(&str) -> bool) -> Option<PathBuf> {
@@ -353,8 +356,11 @@ pub fn find_firmware(bios: &Path) -> Option<PathBuf> {
         .filter(|p| {
             p.is_file()
                 && has_extension(p, "zip")
-                && p.file_name()
-                    .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("firmware"))
+                && p.file_name().is_some_and(|n| {
+                    n.to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("firmware")
+                })
         })
         .collect();
     zips.sort_by_key(|p| {
@@ -368,7 +374,6 @@ pub fn find_firmware(bios: &Path) -> Option<PathBuf> {
     zips.pop()
 }
 
-/// What RomM's Switch folder still lacks, before any of it is installed into Lichii.
 pub fn missing_bios(bios: &Path) -> Vec<String> {
     let mut missing = Vec::new();
     if find_file(bios, |n| n.eq_ignore_ascii_case(KEYS)).is_none() {
@@ -383,8 +388,8 @@ pub fn missing_bios(bios: &Path) -> Vec<String> {
 /// Unpacks the .nca files of a firmware zip into `dir`, flat, whatever folders they were in.
 fn unpack_ncas(zip: &Path, dir: &Path) -> io::Result<usize> {
     let bad = |e: zip::result::ZipError| io::Error::new(io::ErrorKind::InvalidData, e);
-    let mut archive = zip::ZipArchive::new(io::BufReader::new(std::fs::File::open(zip)?))
-        .map_err(bad)?;
+    let mut archive =
+        zip::ZipArchive::new(io::BufReader::new(std::fs::File::open(zip)?)).map_err(bad)?;
     let mut count = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(bad)?;
@@ -417,7 +422,12 @@ pub fn title_id(name: &str) -> Option<String> {
 pub fn is_boot_file(rel: &Path) -> bool {
     let in_add_on = rel.parent().is_some_and(|dir| {
         dir.components().any(|c| {
-            ADD_ON_FOLDERS.contains(&c.as_os_str().to_string_lossy().to_ascii_lowercase().as_str())
+            ADD_ON_FOLDERS.contains(
+                &c.as_os_str()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .as_str(),
+            )
         })
     });
     let ext = rel
@@ -427,7 +437,6 @@ pub fn is_boot_file(rel: &Path) -> bool {
     !in_add_on && BOOT_EXTENSIONS.contains(&ext.as_str())
 }
 
-/// Folders beside the game whose names are among `names`, whatever their case.
 fn folders_beside(game: &Path, names: &[&str]) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(game)
         .into_iter()
@@ -445,7 +454,6 @@ fn folders_beside(game: &Path, names: &[&str]) -> Vec<PathBuf> {
     found
 }
 
-/// The update, patch and DLC folders beside the game, which Lichii reads where they are.
 pub fn content_dirs(game: &Path) -> Vec<PathBuf> {
     folders_beside(game, &CONTENT_FOLDERS)
 }
@@ -472,7 +480,6 @@ impl Ini {
         text
     }
 
-    /// The lines of `section`'s keys: from after its header to before the next one.
     fn section(&self, section: &str) -> Option<std::ops::Range<usize>> {
         let header = format!("[{section}]");
         let start = self.lines.iter().position(|l| l.trim() == header)? + 1;
@@ -642,7 +649,11 @@ mod tests {
         .unwrap();
         std::fs::write(
             bios.join("Firmware 20.1.0.zip"),
-            zip_of(&[("fw/a.nca", b"a"), ("fw/b.cnmt.nca", b"b"), ("notes.txt", b"n")]),
+            zip_of(&[
+                ("fw/a.nca", b"a"),
+                ("fw/b.cnmt.nca", b"b"),
+                ("notes.txt", b"n"),
+            ]),
         )
         .unwrap();
         assert!(missing_bios(&bios).is_empty());
@@ -692,15 +703,15 @@ mod tests {
         assert_eq!(home.ensure_profile(now).unwrap(), made, "made once");
         let bytes = std::fs::read(home.user().join(PROFILES)).unwrap();
         assert_eq!(bytes.len(), PROFILES_SIZE);
-        assert_eq!(bytes[0x10..0x20], bytes[0x20..0x30], "uuid2 repeats the uuid");
+        assert_eq!(
+            bytes[0x10..0x20],
+            bytes[0x20..0x30],
+            "uuid2 repeats the uuid"
+        );
         assert_eq!(&bytes[0x38..0x3C], b"RomP");
         assert!(bytes[0x10 + USER_SIZE..].iter().all(|&b| b == 0));
         let folder = home.save_folder("0100ABCD12345000").unwrap();
-        let save = home
-            .user()
-            .join(SAVES)
-            .join(&made)
-            .join("0100ABCD12345000");
+        let save = home.user().join(SAVES).join(&made).join("0100ABCD12345000");
         assert_eq!(
             folder,
             Folder::new(vec![("0100ABCD12345000".into(), save)]).unwrap()
@@ -773,18 +784,17 @@ mod tests {
             zip_of(&[("Dynamic-fps/exefs/main.ips", b"ips")]),
         )
         .unwrap();
-        std::fs::write(
-            mods.join("60fps.zip"),
-            zip_of(&[("exefs/60.ips", b"60")]),
-        )
-        .unwrap();
+        std::fs::write(mods.join("60fps.zip"), zip_of(&[("exefs/60.ips", b"60")])).unwrap();
         home.install_mods("0100ABCD12345000", &mods).unwrap();
         let load = home.mods_dir("0100ABCD12345000");
         assert_eq!(
             std::fs::read(load.join("Dynamic-fps/exefs/main.ips")).unwrap(),
             b"ips"
         );
-        assert_eq!(std::fs::read(load.join("60fps/exefs/60.ips")).unwrap(), b"60");
+        assert_eq!(
+            std::fs::read(load.join("60fps/exefs/60.ips")).unwrap(),
+            b"60"
+        );
         std::fs::write(load.join("Dynamic-fps/exefs/main.ips"), b"edited").unwrap();
         home.install_mods("0100ABCD12345000", &mods).unwrap();
         assert_eq!(
