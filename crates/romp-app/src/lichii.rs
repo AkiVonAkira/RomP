@@ -34,6 +34,14 @@ const DEFAULTS: [(&str, &str, &str); 6] = [
     ("Core", "memory_layout_mode", "2"),
 ];
 
+/// Lichii's own first-run prompts and updater stay out of the way: RomP updates it, and
+/// closes it by closing the game.
+const UI_DEFAULTS: [(&str, &str, &str); 3] = [
+    ("UI", "firstStart", "false"),
+    ("UI", "check_for_updates", "false"),
+    ("UI", "confirmStop", "2"),
+];
+
 pub fn plays(platform_slug: &str) -> bool {
     PLATFORMS.contains(&platform_slug)
 }
@@ -234,7 +242,7 @@ impl Home {
     pub fn configure(&self, title_id: Option<&str>, content: &[PathBuf]) -> io::Result<()> {
         let path = self.config();
         let mut ini = Ini::parse(&std::fs::read_to_string(&path).unwrap_or_default());
-        for (section, key, value) in DEFAULTS {
+        for (section, key, value) in DEFAULTS.into_iter().chain(UI_DEFAULTS) {
             ini.seed(section, key, value, false);
         }
         ini.remove_where("Paths", |key| key.starts_with("external_content_dirs\\"));
@@ -737,6 +745,7 @@ mod tests {
         assert!(text.contains("[Renderer]\ngpu_accuracy\\default=false\ngpu_accuracy=0\n"));
         assert!(text.contains("memory_layout_mode=2"));
         assert!(text.contains("use_docked_mode=1"));
+        assert!(text.contains("[UI]\nfirstStart\\default=false\nfirstStart=false\n"));
         let path = update.to_string_lossy().replace('\\', "/");
         assert!(text.contains(&format!("external_content_dirs\\1\\path={path}\n")));
         assert!(text.contains("external_content_dirs\\size=1\n"));

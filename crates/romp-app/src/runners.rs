@@ -151,6 +151,11 @@ pub fn choose(config: &Config, platform: &str, rom: Option<&Path>) -> Option<Cho
             runner: runner.clone(),
         });
     }
+    // Only a native platform's games are looked through: a game played from RomM's library
+    // folder sits beside every other game of its platform.
+    if !NATIVE.contains(&platform) {
+        return None;
+    }
     let manifest = find_manifest(rom?)?;
     let port = std::fs::read_to_string(&manifest)
         .map_err(|e| e.to_string())
@@ -297,7 +302,9 @@ fn runner_plan(platform: &str, runner: &Runner, vars: &Vars) -> Result<Plan, Str
     let exe = PathBuf::from(runner.exe.here().ok_or_else(no_exe)?);
     let exe_dir = exe.parent().unwrap_or(Path::new("")).to_path_buf();
     let exe = PathBuf::from(vars.expand(&exe.to_string_lossy(), &exe_dir));
-    if !exe.is_file() {
+    // A bare name such as `flatpak` is looked up on PATH when it starts.
+    let on_path = exe.components().count() == 1;
+    if !on_path && !exe.is_file() {
         let path = exe.display().to_string();
         return Err(tr::tr!(
             "The program runners.toml names, {path}, is not there",
@@ -311,10 +318,11 @@ fn runner_plan(platform: &str, runner: &Runner, vars: &Vars) -> Result<Plan, Str
         .iter()
         .map(|a| vars.expand(a, &exe_dir).into())
         .collect();
-    spawn.cwd = Some(runner.cwd.as_ref().map_or_else(
-        || exe_dir.clone(),
-        |c| PathBuf::from(vars.expand(c, &exe_dir)),
-    ));
+    spawn.cwd = match &runner.cwd {
+        Some(cwd) => Some(PathBuf::from(vars.expand(cwd, &exe_dir))),
+        None if on_path => None,
+        None => Some(exe_dir.clone()),
+    };
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
     for save in runner.saves.list() {
         let expanded = vars.expand(save, &exe_dir);
@@ -623,6 +631,28 @@ mod tests {
             find_manifest(&dir.path().join("a/b/x.bin")),
             Some(dir.path().join("a/b/romp-port.toml"))
         );
+    }
+
+    #[test]
+    fn a_bare_program_name_starts_from_path_and_other_platforms_keep_their_emulator() {
+        let dir = tempfile::tempdir().unwrap();
+        put(&dir.path().join("game.exe"), b"exe");
+        put(&dir.path().join(MANIFEST), b"exe = 'game.exe'");
+        assert!(
+            choose(&Config::default(), "snes", Some(dir.path())).is_none(),
+            "a manifest only counts on a native platform"
+        );
+        let config = Config::parse("[platform.psx]\nexe = 'duckstation'\n").unwrap();
+        let choice = choose(&config, "psx", Some(&dir.path().join("game.exe"))).unwrap();
+        let vars = Vars {
+            rom: dir.path(),
+            save_dir: Path::new("/s"),
+            rom_id: 1,
+        };
+        let plan = plan(&choice, &vars).unwrap();
+        assert_eq!(plan.spawn.program, Path::new("duckstation"));
+        assert_eq!(plan.spawn.cwd, None);
+        assert_eq!(plan.saves, None);
     }
 
     #[test]
