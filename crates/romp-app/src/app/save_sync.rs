@@ -769,6 +769,11 @@ impl Controller {
             }
             return;
         };
+        if keep == Keep::Server {
+            if let Err(e) = saves::set_aside_auto_state(&game.states_dir()) {
+                tracing::warn!("moving the local resume state aside before using RomM's save: {e}");
+            }
+        }
         if let Some(ui) = self.ui() {
             ui.set_save_conflict(false);
             ui.set_game_status(tr!("Syncing your save…").into());
