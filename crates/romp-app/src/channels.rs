@@ -969,8 +969,8 @@ pub async fn sync_channel(
     // Before the channel is read, as an upload on the old routes can move its current.
     let mut old_synced = false;
     if !adopted(store, game) {
-        if let Some(conflict) = old_sync(&run).await? {
-            return Ok(Outcome::OldConflict(conflict));
+        if let Some(outcome) = old_sync(&run).await? {
+            return Ok(outcome);
         }
         old_synced = true;
     }
@@ -983,8 +983,8 @@ pub async fn sync_channel(
         let record = load_record(store, game, &target.id);
         if !record.adopted && !old_synced {
             // The record was for another channel, so this one has not been adopted yet.
-            if let Some(conflict) = old_sync(&run).await? {
-                return Ok(Outcome::OldConflict(conflict));
+            if let Some(outcome) = old_sync(&run).await? {
+                return Ok(outcome);
             }
             old_synced = true;
             continue;
@@ -1008,7 +1008,7 @@ fn adopted(store: &Mutex<Store>, game: &GameSaves) -> bool {
 
 /// The old routes' sync, once, so what an older RomP put on RomM is here before adoption. The
 /// save conflict it finds, if any, is asked with the old prompt before anything else happens.
-async fn old_sync(run: &Run<'_>) -> Result<Option<crate::saves::SramConflict>, Error> {
+async fn old_sync(run: &Run<'_>) -> Result<Option<Outcome>, Error> {
     if run.game.playthrough.is_some() || run.game.patched {
         // These save folders originate on snapshot servers and have no legacy slots to adopt.
         return Ok(None);
@@ -1027,8 +1027,10 @@ async fn old_sync(run: &Run<'_>) -> Result<Option<crate::saves::SramConflict>, E
         .in_game_save_record(game.rom_id, game.record_variant());
     let sram = crate::saves::sync_sram(client, device_id, game, last.as_ref()).await?;
     crate::saves::remember_outcome(store, game, &sram);
-    if let crate::saves::SramOutcome::Conflict(conflict) = sram {
-        return Ok(Some(conflict));
+    match sram {
+        crate::saves::SramOutcome::Conflict(c) => return Ok(Some(Outcome::OldConflict(c))),
+        crate::saves::SramOutcome::Unreadable => return Ok(Some(Outcome::Unreadable)),
+        _ => {}
     }
     if session.core_version.is_some() {
         crate::saves::sync_states(client, store, game, Some(device_id)).await?;
@@ -1129,6 +1131,11 @@ async fn carry_out(
         && !decision.push.contains(&Item::Save)
     {
         decision.push.clear();
+    }
+    if decision.take.contains(&Item::Save) {
+        decision
+            .push
+            .retain(|item| !matches!(item, Item::State(slot) if slot == "auto"));
     }
     let push_items = &decision.push;
     let took = !decision.take.is_empty();
@@ -2896,7 +2903,7 @@ mod sync_tests {
     }
 
     #[tokio::test]
-    async fn a_hardcore_current_replaces_the_save_only() {
+    async fn a_hardcore_save_retires_the_local_resume_state() {
         let server = MockServer::start().await;
         let mut current = snap(4, Some(b"S1"), &[]);
         current["is_hardcore"] = json!(true);
@@ -2914,7 +2921,7 @@ mod sync_tests {
             Outcome::Downloaded
         );
         assert_eq!(read(dir.path(), SRAM_FILE).unwrap(), b"S1");
-        assert_eq!(read(dir.path(), "auto.state").unwrap(), b"A0");
+        assert_eq!(read(dir.path(), "auto.state"), None);
         let record = record(&store).unwrap();
         assert_eq!(record.held_snapshot_id, Some(4));
         assert_eq!(slots(&record), BTreeMap::from([("auto".into(), h(b"A0"))]));
@@ -3092,6 +3099,115 @@ mod sync_tests {
         assert_eq!(record.held_save_hash, Some(h(b"S2")));
         assert_eq!(record.local_save_hash, Some(h(b"S2")));
         assert_eq!(slots(&record), BTreeMap::from([("auto".into(), h(b"A2"))]));
+    }
+
+    #[tokio::test]
+    async fn a_save_only_answer_never_pushes_the_discarded_resume() {
+        let server = MockServer::start().await;
+        let current = snap(4, Some(b"S2"), &[]);
+        listed(&server, json!([channel("c1", "default", Some(current))])).await;
+        push_answers(&server, 503, json!({})).await;
+        serves(&server, b"S2", 1).await;
+        holds(&server, 4, 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), SRAM_FILE, b"S1");
+        put(dir.path(), "auto.state", b"A1");
+        let store = store();
+        held(&store, "c1", 3, Some(b"S0"), &[]);
+        assert_eq!(
+            resolve(
+                &server,
+                &store,
+                dir.path(),
+                false,
+                crate::saves::Keep::Server
+            )
+            .await
+            .unwrap(),
+            Outcome::Downloaded
+        );
+        assert_eq!(read(dir.path(), SRAM_FILE).unwrap(), b"S2");
+        assert_eq!(read(dir.path(), "auto.state"), None);
+        assert!(backups(dir.path()).contains(&("auto.state".into(), b"A1".to_vec())));
+        assert_eq!(
+            sync(&server, &store, dir.path()).await.unwrap(),
+            Outcome::InSync
+        );
+        assert_eq!(pushes(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slot_only_answer_preserves_resume() {
+        let server = MockServer::start().await;
+        let current = snap(4, None, &[("auto", b"A"), ("slot-1", b"B2")]);
+        listed(&server, json!([channel("c1", "default", Some(current))])).await;
+        push_answers(&server, 503, json!({})).await;
+        serves(&server, b"B2", 1).await;
+        holds(&server, 4, 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "slot-1.state", b"B1");
+        put(dir.path(), "auto.state", b"A");
+        let store = store();
+        held(&store, "c1", 3, None, &[("auto", b"A"), ("slot-1", b"B0")]);
+        resolve(
+            &server,
+            &store,
+            dir.path(),
+            false,
+            crate::saves::Keep::Server,
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(dir.path(), "slot-1.state").unwrap(), b"B2");
+        assert_eq!(read(dir.path(), "auto.state").unwrap(), b"A");
+        assert_eq!(
+            backups(dir.path()),
+            [("slot-1.state".to_string(), b"B1".to_vec())]
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupted_answer_cannot_resume_or_upload_old_progress() {
+        for slot in ["auto", "slot-1"] {
+            let server = MockServer::start().await;
+            let current = snap(4, Some(b"S2"), &[(slot, b"B2")]);
+            listed(&server, json!([channel("c1", "default", Some(current))])).await;
+            push_answers(&server, 503, json!({})).await;
+            serves(&server, b"S2", 1).await;
+            Mock::given(method("GET"))
+                .and(path(format!("/api/dl/{}", h(b"B2"))))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            serves(&server, b"B2", 1).await;
+            holds(&server, 4, 1).await;
+            let dir = tempfile::tempdir().unwrap();
+            put(dir.path(), SRAM_FILE, b"S1");
+            put(dir.path(), "auto.state", b"A1");
+            let store = store();
+            held(&store, "c1", 3, Some(b"S0"), &[]);
+            assert!(matches!(
+                resolve(
+                    &server,
+                    &store,
+                    dir.path(),
+                    false,
+                    crate::saves::Keep::Server
+                )
+                .await,
+                Err(Error::Status(500))
+            ));
+            assert_eq!(read(dir.path(), SRAM_FILE).unwrap(), b"S2");
+            assert_eq!(read(dir.path(), "auto.state"), None);
+            assert_eq!(
+                sync(&server, &store, dir.path()).await.unwrap(),
+                Outcome::Downloaded
+            );
+            assert_eq!(read(dir.path(), &format!("{slot}.state")).unwrap(), b"B2");
+            assert_eq!(pushes(&server).await.len(), 1);
+        }
     }
 
     #[tokio::test]
@@ -3286,6 +3402,7 @@ mod sync_tests {
         let dir = tempfile::tempdir().unwrap();
         put(dir.path(), SRAM_FILE, b"S1");
         put(dir.path(), "slot-3.state", b"C1");
+        put(dir.path(), "auto.state", b"A1");
         let store = store();
         held(&store, "c1", 3, Some(b"S0"), &[]);
         assert_eq!(
@@ -3313,7 +3430,10 @@ mod sync_tests {
         assert_eq!(read(dir.path(), "slot-3.state").unwrap(), b"C1");
         assert_eq!(
             backups(dir.path()),
-            [(SRAM_FILE.to_string(), b"S1".to_vec())]
+            [
+                ("auto.state".to_string(), b"A1".to_vec()),
+                (SRAM_FILE.to_string(), b"S1".to_vec())
+            ]
         );
         let pushes = pushes(&server).await;
         assert_eq!(pushes.len(), 2);

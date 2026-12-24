@@ -182,6 +182,11 @@ pub fn set_aside_auto_state(dir: &Path) -> io::Result<()> {
 }
 
 pub fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = stage_file(path, bytes)?;
+    std::fs::rename(tmp, path)
+}
+
+fn stage_file(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -192,7 +197,7 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    Ok(tmp)
 }
 
 fn clean(part: &str) -> String {
@@ -389,6 +394,7 @@ pub struct SramConflict {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SramOutcome {
+    Unreadable,
     InSync,
     Uploaded,
     Downloaded { backup: Option<PathBuf> },
@@ -774,7 +780,7 @@ pub fn remember_outcome(
     game: &GameSaves,
     outcome: &SramOutcome,
 ) {
-    if !matches!(outcome, SramOutcome::Conflict(_)) {
+    if !matches!(outcome, SramOutcome::Conflict(_) | SramOutcome::Unreadable) {
         remember_synced(store, game);
     }
 }
@@ -891,7 +897,7 @@ pub fn install_download(game: &GameSaves, bytes: &[u8]) -> Result<SramOutcome, E
             game.title,
             bytes.len()
         );
-        return Ok(SramOutcome::InSync);
+        return Ok(SramOutcome::Unreadable);
     }
     let io_err = |e: io::Error| Error::Decode(format!("could not write the save: {e}"));
     let azahar =
@@ -921,7 +927,7 @@ pub fn install_download(game: &GameSaves, bytes: &[u8]) -> Result<SramOutcome, E
         let _ = read_save(game);
     }
     let backup = backup(&game.dir, &game.save_file).map_err(io_err)?;
-    replace_file(&game.sram_path(), bytes).map_err(io_err)?;
+    install_save(game, bytes).map_err(io_err)?;
     if let Some(azahar) = azahar {
         crate::azahar_saves::unpack(&azahar, bytes).map_err(io_err)?;
     }
@@ -934,6 +940,38 @@ pub fn install_download(game: &GameSaves, bytes: &[u8]) -> Result<SramOutcome, E
         folder.unpack(bytes).map_err(io_err)?;
     }
     Ok(SramOutcome::Downloaded { backup })
+}
+
+// An interrupted install must never leave the old resume state over the new save.
+fn install_save(game: &GameSaves, bytes: &[u8]) -> io::Result<()> {
+    let save = game.sram_path();
+    let tmp = stage_file(&save, bytes)?;
+    let dir = game.states_dir();
+    let auto = dir.join(AUTO_STATE);
+    let install = || {
+        let resume = if auto.try_exists()? {
+            let path = new_backup_dir(&dir)?.join(AUTO_STATE);
+            std::fs::rename(&auto, &path)?;
+            Some(path)
+        } else {
+            None
+        };
+        if let Err(e) = std::fs::rename(&tmp, &save) {
+            if let Some(path) = resume {
+                std::fs::rename(path, auto)?;
+            }
+            return Err(e);
+        }
+        if resume.is_some() {
+            prune_backups(&dir);
+        }
+        Ok(())
+    };
+    let result = install();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// What a sync does with a game's in-game save.
@@ -1457,6 +1495,17 @@ mod tests {
     }
 
     #[test]
+    fn failed_save_rename_restores_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = state_game(dir.path(), None, None);
+        let auto = game.states_dir().join(AUTO_STATE);
+        std::fs::write(&auto, b"resume").unwrap();
+        std::fs::create_dir_all(game.sram_path()).unwrap();
+        assert!(install_save(&game, b"server").is_err());
+        assert_eq!(std::fs::read(auto).unwrap(), b"resume");
+    }
+
+    #[test]
     fn a_playstation_card_of_the_wrong_size_isnt_installed() {
         let dir = tempfile::tempdir().unwrap();
         let mut game = state_game(dir.path(), None, Some("swanstation"));
@@ -1464,7 +1513,7 @@ mod tests {
         let card = dir.path().join(&game.save_file);
         std::fs::write(&card, b"mine").unwrap();
         let outcome = install_download(&game, &[1; 1000]).unwrap();
-        assert_eq!(outcome, SramOutcome::InSync);
+        assert_eq!(outcome, SramOutcome::Unreadable);
         assert_eq!(std::fs::read(&card).unwrap(), b"mine");
         let outcome = install_download(&game, &vec![2; PS1_CARD_BYTES]).unwrap();
         assert!(matches!(outcome, SramOutcome::Downloaded { .. }));
@@ -2963,6 +3012,105 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn refused_card_keeps_the_local_game_and_resume() {
+            let server = MockServer::start().await;
+            content(&server, 7, b"wrong size", 1).await;
+            let dir = tempfile::tempdir().unwrap();
+            let game = GameSaves {
+                save_emulator: "swanstation".into(),
+                ..game(dir.path())
+            };
+            std::fs::write(game.sram_path(), b"local").unwrap();
+            std::fs::write(dir.path().join(AUTO_STATE), b"resume").unwrap();
+            let conflict = SramConflict {
+                save_id: Some(7),
+                server_updated_at: None,
+                local_updated_at: None,
+            };
+            let result = resolve_sram(&client(&server), "dev", &game, &conflict, Keep::Server)
+                .await
+                .unwrap();
+            assert_eq!(result, SramOutcome::Unreadable);
+            assert_eq!(std::fs::read(game.sram_path()).unwrap(), b"local");
+            assert_eq!(
+                std::fs::read(dir.path().join(AUTO_STATE)).unwrap(),
+                b"resume"
+            );
+            assert!(!dir.path().join("backup").exists());
+        }
+
+        #[tokio::test]
+        async fn locked_resume_leaves_the_conflict_for_retry() {
+            let server = MockServer::start().await;
+            listed(
+                &server,
+                json!([remote(7, "server", "2026-09-26T10:00:00+00:00")]),
+            )
+            .await;
+            content(&server, 7, b"server", 2).await;
+            let dir = tempfile::tempdir().unwrap();
+            let game = GameSaves {
+                states_core: Some("core".into()),
+                ..game(dir.path())
+            };
+            let states = game.states_dir();
+            std::fs::create_dir_all(states.join("backup")).unwrap();
+            std::fs::write(game.sram_path(), b"local").unwrap();
+            let auto = states.join(AUTO_STATE);
+            std::fs::write(&auto, b"resume").unwrap();
+            let c = client(&server);
+            let last = synced(b"old");
+            let SramOutcome::Conflict(conflict) =
+                sync_sram(&c, "dev", &game, Some(&last)).await.unwrap()
+            else {
+                panic!("expected a conflict");
+            };
+            #[cfg(windows)]
+            let lock = {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(1)
+                    .open(&auto)
+                    .unwrap()
+            };
+            #[cfg(unix)]
+            let (original, blocked) = {
+                use std::os::unix::fs::PermissionsExt;
+                let original = states.metadata().unwrap().permissions();
+                std::fs::set_permissions(&states, std::fs::Permissions::from_mode(0o555)).unwrap();
+                // Privileged containers can rename even in a read-only directory.
+                let blocked = std::fs::remove_dir(states.join("backup")).is_ok();
+                if blocked {
+                    std::fs::write(states.join("backup"), b"blocked").unwrap();
+                }
+                (original, blocked)
+            };
+            let result = resolve_sram(&c, "dev", &game, &conflict, Keep::Server).await;
+            #[cfg(unix)]
+            {
+                std::fs::set_permissions(&states, original).unwrap();
+                if blocked {
+                    std::fs::remove_file(states.join("backup")).unwrap();
+                }
+            }
+            #[cfg(windows)]
+            drop(lock);
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(game.sram_path()).unwrap(), b"local");
+            assert_eq!(std::fs::read(&auto).unwrap(), b"resume");
+            assert!(matches!(
+                sync_sram(&c, "dev", &game, Some(&last)).await.unwrap(),
+                SramOutcome::Conflict(_)
+            ));
+            resolve_sram(&c, "dev", &game, &conflict, Keep::Server)
+                .await
+                .unwrap();
+            assert!(!auto.exists());
+            assert_eq!(std::fs::read(game.sram_path()).unwrap(), b"server");
+        }
+
+        #[tokio::test]
         async fn resolving_backs_up_the_loser() {
             let server = MockServer::start().await;
             Mock::given(method("GET"))
@@ -2996,12 +3144,15 @@ mod tests {
             };
             let c = client(&server);
             let g = game(dir.path());
+            let auto = dir.path().join(AUTO_STATE);
+            std::fs::write(&auto, b"resume").unwrap();
             assert_eq!(
                 resolve_sram(&c, "dev", &g, &conflict, Keep::Local)
                     .await
                     .unwrap(),
                 SramOutcome::Uploaded
             );
+            assert_eq!(std::fs::read(&auto).unwrap(), b"resume");
             let outcome = resolve_sram(&c, "dev", &g, &conflict, Keep::Server)
                 .await
                 .unwrap();
@@ -3011,6 +3162,7 @@ mod tests {
             else {
                 panic!()
             };
+            assert!(!auto.exists());
             assert_eq!(std::fs::read(backup).unwrap(), b"local");
             assert_eq!(
                 std::fs::read(dir.path().join(SRAM_FILE)).unwrap(),
