@@ -39,7 +39,7 @@ component PadBadge inherits Rectangle {
         text: root.key.shape == "" ? root.key.text : "";
         font-size: Theme.font-caption;
         font-weight: 600;
-        color: Theme.text-secondary;
+        color: Theme.dark ? Theme.text-secondary : Theme.text-strong;
     }
     if root.key.shape != "": Image {
         width: 12px;
@@ -4319,7 +4319,7 @@ export component AppWindow inherits Window {
                     alignment: center;
                     PadBadge { key: key; }
                 }
-                Text { horizontal-alignment: Locale.start; text: hint.action; color: Theme.text-secondary; font-size: Theme.font-small; vertical-alignment: center; }
+                Text { horizontal-alignment: Locale.start; text: hint.action; color: Theme.dark ? Theme.text-secondary : Theme.text-strong; font-size: Theme.font-small; vertical-alignment: center; }
             }
         }
     }
