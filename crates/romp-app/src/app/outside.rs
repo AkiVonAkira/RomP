@@ -2,7 +2,7 @@
 //! native port's from its `romp-port.toml`, with their saves synced around each play.
 use super::game::{downloaded_path, fetching_status};
 use super::save_sync::{outside_saves_for, sync_before_play, Launch, Start};
-use super::{on_ui, with_controller, Controller};
+use super::{with_controller, Controller};
 use crate::bios;
 use crate::external::Spawn;
 use crate::lichii;
@@ -65,6 +65,7 @@ fn save_folder(
 }
 
 async fn prepare_lichii(
+    library_session: super::LibrarySession,
     http: &reqwest::Client,
     client: Option<&Client>,
     offline: bool,
@@ -79,7 +80,7 @@ async fn prepare_lichii(
             lichii::releases(),
             offline,
             std::time::SystemTime::now(),
-            |f| fetching_status(id, lichii::NAME, f),
+            |f| fetching_status(library_session, id, lichii::NAME, f),
         )
         .await?;
     let system = paths::system_dir();
@@ -102,7 +103,7 @@ async fn prepare_lichii(
     let rom = rom.to_path_buf();
     let name = lichii::NAME;
     tokio::task::spawn_blocking(move || {
-        on_ui(move |c| c.game_status(id, tr!("Setting up {name}…", name)));
+        library_session.on_ui(move |c| c.game_status(id, tr!("Setting up {name}…", name)));
         home.install_bios(&system.join(lichii::BIOS_DIR))
             .map_err(|e| tr!("Could not set up {name}'s keys and firmware: {e}", name, e))?;
         let missing = home.missing();
@@ -160,21 +161,28 @@ impl Controller {
         let device = self.sync_device().filter(|_| !offline);
         let store = self.shared.store.clone();
         let known = self.channels.get();
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let id = detail.id;
             let ready = match &outside {
-                Outside::Lichii => {
-                    prepare_lichii(&http, client.as_ref(), offline, &detail, &rom, fullscreen)
-                        .await
-                        .map(|(spawn, folder)| {
-                            (
-                                lichii::NAME.to_string(),
-                                "lichii".to_string(),
-                                spawn,
-                                folder,
-                            )
-                        })
-                }
+                Outside::Lichii => prepare_lichii(
+                    library_session,
+                    &http,
+                    client.as_ref(),
+                    offline,
+                    &detail,
+                    &rom,
+                    fullscreen,
+                )
+                .await
+                .map(|(spawn, folder)| {
+                    (
+                        lichii::NAME.to_string(),
+                        "lichii".to_string(),
+                        spawn,
+                        folder,
+                    )
+                }),
                 Outside::Runner(choice) => {
                     let vars = runners::Vars {
                         rom: &rom,
@@ -187,7 +195,7 @@ impl Controller {
             let (name, emulator, spawn, folder) = match ready {
                 Ok(ready) => ready,
                 Err(e) => {
-                    on_ui(move |c| {
+                    library_session.on_ui(move |c| {
                         c.preparing.set(false);
                         c.show_update();
                         c.game_status(id, e);
@@ -200,11 +208,11 @@ impl Controller {
             });
             let sram = match (&client, &device, &saves) {
                 (Some(client), Some(device), Some(game)) => {
-                    on_ui(move |c| c.game_status(id, tr!("Syncing your save…")));
+                    library_session.on_ui(move |c| c.game_status(id, tr!("Syncing your save…")));
                     let (channels, result) =
                         sync_before_play(client, &store, device, game, known, None).await;
                     let base = client.base().clone();
-                    on_ui(move |c| {
+                    library_session.on_ui(move |c| {
                         c.heard_channels(&base, channels);
                     });
                     Some(result)
@@ -212,7 +220,7 @@ impl Controller {
                 _ => None,
             };
             let start = Start::Outside(Box::new(OutsideStart { name, spawn, saves }));
-            on_ui(move |c| c.launch_synced(Launch { detail, rom, start }, sram));
+            library_session.on_ui(move |c| c.launch_synced(Launch { detail, rom, start }, sram));
         });
     }
 
@@ -228,7 +236,7 @@ impl Controller {
         let name = start.name.clone();
         let on_exit = move |code: Option<i32>, log: Vec<String>| {
             let _ = slint::invoke_from_event_loop(move || {
-                with_controller(|c| c.external_closed(id, &name, code, log));
+                with_controller(|c| c.external_closed(&name, code, log));
             });
         };
         match crate::external::launch(start.spawn.command(), &start.name, on_exit) {

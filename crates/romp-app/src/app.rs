@@ -15,6 +15,8 @@ mod screenshots;
 mod settings;
 mod slots;
 mod surprise;
+#[cfg(test)]
+mod test_ui;
 mod updates;
 mod whats_new;
 
@@ -104,7 +106,21 @@ struct Pairing {
     countdown: Option<Timer>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct LibrarySession(u64);
+
+impl LibrarySession {
+    fn on_ui(self, f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
+        on_ui(move |c| {
+            if c.library_session.get() == self {
+                f(c);
+            }
+        });
+    }
+}
+
 struct Controller {
+    library_session: Cell<LibrarySession>,
     shared: Shared,
     ui: Weak<AppWindow>,
     pairing: RefCell<Pairing>,
@@ -120,7 +136,6 @@ struct Controller {
     install_card_rom: Cell<Option<i64>>,
     install_card_timer: RefCell<Option<Timer>>,
     game_statuses: RefCell<HashMap<i64, String>>,
-    launch_errors: RefCell<HashMap<i64, String>>,
     preparing: Cell<bool>,
     download_fraction: Cell<f32>,
     pending_launch: RefCell<Option<save_sync::PendingLaunch>>,
@@ -248,9 +263,6 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
             .build()?,
     };
     let ui = AppWindow::new()?;
-    let players = crate::players::Assignments::from_json(
-        shared.store.lock().unwrap().get("players").as_deref(),
-    );
     let prefs =
         crate::prefs::Preferences::from_json(shared.store.lock().unwrap().get("prefs").as_deref());
     crate::i18n::apply(crate::i18n::pick(prefs.language));
@@ -258,14 +270,27 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
     ui.global::<crate::Palette>()
         .set_color_scheme(prefs.color_scheme());
     let placement = Placement::from_json(shared.store.lock().unwrap().get(WINDOW_KEY).as_deref());
-    let last_view = LastView::from_json(shared.store.lock().unwrap().get(VIEW_KEY).as_deref());
     let sidebar = Sidebar::from_json(shared.store.lock().unwrap().get(SIDEBAR_KEY).as_deref());
     ui.set_sidebar_width(sidebar.width);
     ui.set_sidebar_collapsed(sidebar.collapsed);
+    let controller = new_controller(&ui, shared, prefs);
+    run_window(ui, controller, placement)
+}
+
+fn new_controller(
+    ui: &AppWindow,
+    shared: Shared,
+    prefs: crate::prefs::Preferences,
+) -> Rc<Controller> {
+    let players = crate::players::Assignments::from_json(
+        shared.store.lock().unwrap().get("players").as_deref(),
+    );
+    let last_view = LastView::from_json(shared.store.lock().unwrap().get(VIEW_KEY).as_deref());
     let mappings = crate::mapping::Mappings::from_json(
         shared.store.lock().unwrap().get("mappings").as_deref(),
     );
-    let controller = Rc::new(Controller {
+    Rc::new(Controller {
+        library_session: Cell::default(),
         shared,
         ui: ui.as_weak(),
         pairing: RefCell::default(),
@@ -281,7 +306,6 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
         install_card_rom: Cell::new(None),
         install_card_timer: RefCell::new(None),
         game_statuses: RefCell::new(HashMap::new()),
-        launch_errors: RefCell::new(HashMap::new()),
         preparing: Cell::new(false),
         download_fraction: Cell::new(0.0),
         pending_launch: RefCell::new(None),
@@ -351,7 +375,14 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
         update_working: Cell::new(false),
         update_failed: RefCell::new(None),
         restart_into: RefCell::new(None),
-    });
+    })
+}
+
+fn run_window(
+    ui: AppWindow,
+    controller: Rc<Controller>,
+    placement: Option<Placement>,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     ui.set_rows(ModelRc::from(controller.library.borrow().rows.clone()));
     CONTROLLER.with(|c| *c.borrow_mut() = Some(controller.clone()));
     controller.wire(&ui);
@@ -368,7 +399,7 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
     )));
     controller.start_navigation();
     controller.start();
-    crate::scale::set_factor(prefs.scale_factor());
+    crate::scale::set_factor(controller.prefs.get().scale_factor());
     if let Some(p) = placement {
         p.apply(ui.window());
     }
@@ -769,7 +800,23 @@ impl Controller {
         }
     }
 
+    fn forget_game_page(&self) {
+        self.library_session
+            .set(LibrarySession(self.library_session.get().0 + 1));
+        self.cancel_download();
+        self.downloading.borrow_mut().take();
+        self.installs.borrow_mut().abandon();
+        self.hide_install_card();
+        self.preparing.set(false);
+        self.clear_conflict();
+        self.game.borrow_mut().take();
+        self.playing.borrow_mut().take();
+        self.game_retry.take();
+        self.game_statuses.borrow_mut().clear();
+    }
+
     fn enter_library(&self, client: Client) {
+        self.forget_game_page();
         // A socket opened with the previous token would be refused once that token is revoked.
         self.close_installs();
         if let Some(ui) = self.ui() {
@@ -993,7 +1040,7 @@ impl Controller {
 
     fn sign_out(&self) {
         self.close_installs();
-        self.clear_conflict();
+        self.forget_game_page();
         self.stop_sync();
         self.set_offline(false);
         self.channels.set(None);

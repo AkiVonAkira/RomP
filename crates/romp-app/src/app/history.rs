@@ -297,6 +297,7 @@ impl Controller {
         let store = self.shared.store.clone();
         let version = store.lock().unwrap().get(&version_key(&game));
         let token = self.syncs.borrow_mut().begin(rom_id, detail.title.clone());
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let session = Session {
                 hardcore: false,
@@ -322,6 +323,9 @@ impl Controller {
                 tracing::warn!("going back to snapshot {snapshot_id} of {rom_id}: {e:?}");
             }
             on_ui(move |c| {
+                if c.library_session.get() != library_session {
+                    return c.sync_ended(token);
+                }
                 if left_for_the_queue(&result) {
                     c.shared.store.lock().unwrap().add_pending(rom_id);
                 }
@@ -345,9 +349,10 @@ impl Controller {
             return;
         };
         let snapshot_id = i64::from(snapshot_id);
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let result = pin(&client, rows, snapshot_id, pinned).await;
-            on_ui(move |c| match result {
+            library_session.on_ui(move |c| match result {
                 Ok(answered) => {
                     // Applied to the rows shown now, which a reload may have replaced meanwhile.
                     let shown = c.history.borrow().clone();

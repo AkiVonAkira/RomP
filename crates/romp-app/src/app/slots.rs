@@ -158,6 +158,7 @@ impl Controller {
         let emulator = other.emulator.clone();
         self.game_status(detail.id, tr!("Copying the save from {}…", emulator));
         let store = self.shared.store.clone();
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let result = async {
                 let Some(bytes) = saves::other_save_bytes(
@@ -171,13 +172,15 @@ impl Controller {
                 else {
                     return Ok(false);
                 };
-                saves::install_download(&game, &bytes)?;
+                if matches!(saves::install_download(&game, &bytes)?, saves::SramOutcome::Unreadable) {
+                    return Ok(false);
+                }
                 let outcome = saves::sync_sram(&client, &device, &game, None).await?;
                 saves::remember_outcome(&store, &game, &outcome);
                 Ok::<_, Error>(true)
             }
             .await;
-            on_ui(move |c| {
+            library_session.on_ui(move |c| {
                 let status = match result {
                     Ok(true) => tr!("Using the save from {}. It becomes RomP's own the first time the game saves.", emulator),
                     Ok(false) => tr!(
