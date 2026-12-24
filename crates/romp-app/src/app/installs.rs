@@ -290,7 +290,7 @@ impl Controller {
             Cancelled::Running
                 if self.install_downloading().as_deref() == Some(request_id.as_str()) =>
             {
-                self.cancel_download()
+                self.cancel_download();
             }
             Cancelled::Running => {
                 self.installs.borrow_mut().finish();
