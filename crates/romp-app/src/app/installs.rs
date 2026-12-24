@@ -287,7 +287,9 @@ impl Controller {
             });
         let cancelled = self.installs.borrow_mut().cancel_local(&request_id);
         match cancelled {
-            Cancelled::Running if self.install_downloading().as_deref() == Some(request_id.as_str()) => {
+            Cancelled::Running
+                if self.install_downloading().as_deref() == Some(request_id.as_str()) =>
+            {
                 self.cancel_download()
             }
             Cancelled::Running => {
