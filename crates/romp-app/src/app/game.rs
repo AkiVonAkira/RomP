@@ -242,7 +242,9 @@ impl Controller {
         });
         self.refresh_game_page(true);
         if let Some(ui) = self.ui() {
-            ui.set_game_status("".into());
+            if let Some(status) = self.game_statuses.borrow().get(&id) {
+                ui.set_game_status(status.clone().into());
+            }
             ui.set_game_shots(ModelRc::from(shots));
             ui.set_game_similar(ModelRc::from(similar));
             ui.set_screen(SCREEN_GAME);
@@ -1492,6 +1494,11 @@ impl Controller {
     }
 
     pub(super) fn game_status(&self, id: i64, text: String) {
+        if text.is_empty() {
+            self.game_statuses.borrow_mut().remove(&id);
+        } else {
+            self.game_statuses.borrow_mut().insert(id, text.clone());
+        }
         if self.current_game().map(|g| g.id) == Some(id) {
             if let Some(ui) = self.ui() {
                 ui.set_game_status(text.into());

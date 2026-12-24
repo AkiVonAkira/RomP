@@ -34,7 +34,7 @@ use slint::{
     VecModel, Weak,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -119,6 +119,7 @@ struct Controller {
     install_awaiting_sync: RefCell<Option<String>>,
     install_card_rom: Cell<Option<i64>>,
     install_card_timer: RefCell<Option<Timer>>,
+    game_statuses: RefCell<HashMap<i64, String>>,
     preparing: Cell<bool>,
     download_fraction: Cell<f32>,
     pending_launch: RefCell<Option<save_sync::PendingLaunch>>,
@@ -278,6 +279,7 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
         install_awaiting_sync: RefCell::new(None),
         install_card_rom: Cell::new(None),
         install_card_timer: RefCell::new(None),
+        game_statuses: RefCell::new(HashMap::new()),
         preparing: Cell::new(false),
         download_fraction: Cell::new(0.0),
         pending_launch: RefCell::new(None),
