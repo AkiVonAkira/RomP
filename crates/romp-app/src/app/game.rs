@@ -798,6 +798,7 @@ impl Controller {
             }
         }
         self.refresh_game_page(true);
+        self.reload_games();
         match origin {
             Origin::Install(request_id) => self.install_finished(request_id, outcome),
             Origin::Page | Origin::Library => self.pump_installs(),
