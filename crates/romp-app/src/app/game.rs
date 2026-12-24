@@ -631,6 +631,7 @@ impl Controller {
         origin: Origin,
         only: Option<Vec<i64>>,
     ) {
+        self.launch_errors.borrow_mut().remove(&detail.id);
         let Some(client) = self.client.borrow().clone() else {
             return;
         };
