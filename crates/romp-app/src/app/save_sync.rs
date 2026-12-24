@@ -909,7 +909,12 @@ impl Controller {
         if !stays_queued(&result) {
             self.shared.store.lock().unwrap().remove_pending(id);
         }
-        self.game_status(id, after_play_status(id, result));
+        let status = self
+            .launch_errors
+            .borrow_mut()
+            .remove(&id)
+            .unwrap_or_else(|| after_play_status(id, result));
+        self.game_status(id, status);
         if let Some(detail) = self.current_game().filter(|d| d.id == id) {
             self.show_save_slots(&detail);
         }

@@ -1331,13 +1331,12 @@ impl Controller {
         self.game_closed(None, None, false);
         if code != Some(0) {
             let detail = log.last().cloned().unwrap_or_default();
+            let status = format!("{name} stopped unexpectedly. {detail}")
+                .trim()
+                .to_string();
+            self.launch_errors.borrow_mut().insert(id, status.clone());
             tracing::warn!("{name} exited with {code:?}:\n{}", log.join("\n"));
-            self.game_status(
-                id,
-                format!("{name} stopped unexpectedly. {detail}")
-                    .trim()
-                    .to_string(),
-            );
+            self.game_status(id, status);
         }
     }
 
