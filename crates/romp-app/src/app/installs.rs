@@ -252,6 +252,36 @@ impl Controller {
         }
     }
 
+    pub(super) fn cancel_install_card(&self) {
+        let Some(rom_id) = self.install_card_rom.get() else {
+            return;
+        };
+        let request_id = self
+            .installs
+            .borrow()
+            .running()
+            .filter(|request| request.rom_id == rom_id)
+            .map(|request| request.id.clone())
+            .or_else(|| {
+                self.installs
+                    .borrow()
+                    .first_waiting()
+                    .filter(|request| request.rom_id == rom_id)
+                    .map(|request| request.id.clone())
+            });
+        let Some(request_id) = request_id else {
+            return;
+        };
+        match self.installs.borrow_mut().cancel(&request_id) {
+            Cancelled::Running => self.cancel_download(),
+            Cancelled::Queued => {
+                self.hide_install_card();
+                self.show_waiting_install();
+            }
+            Cancelled::Unknown => {}
+        }
+    }
+
     /// `Ok(fetched)`: whether anything had to be downloaded. `Err(None)`: the download stopped.
     pub(super) fn install_finished(
         &self,

@@ -582,7 +582,7 @@ impl Controller {
         });
         ui.on_install_card_open(|| with_controller(|c| c.install_card_open()));
         ui.on_install_card_play(|| with_controller(|c| c.install_card_play()));
-        ui.on_install_card_cancel(|| with_controller(|c| c.cancel_download()));
+        ui.on_install_card_cancel(|| with_controller(|c| c.cancel_install_card()));
         ui.on_install_card_dismiss(|| with_controller(|c| c.hide_install_card()));
     }
 
