@@ -242,6 +242,7 @@ impl Controller {
         });
         self.refresh_game_page(true);
         if let Some(ui) = self.ui() {
+            ui.set_game_status("".into());
             if let Some(status) = self.game_statuses.borrow().get(&id) {
                 ui.set_game_status(status.clone().into());
             }
@@ -792,10 +793,8 @@ impl Controller {
             }
             Err(e) => e.to_string(),
         };
-        if !nothing_found && self.current_game().map(|g| g.id) == Some(id) {
-            if let Some(ui) = self.ui() {
-                ui.set_game_status(status.into());
-            }
+        if !nothing_found {
+            self.game_status(id, status);
         }
         self.refresh_game_page(true);
         self.reload_games();
