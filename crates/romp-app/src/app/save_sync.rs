@@ -81,6 +81,10 @@ pub(super) fn unreadable_text() -> String {
     tr!("This save can't be read by this emulator")
 }
 
+fn server_save_applied(result: &Result<Synced, Error>) -> bool {
+    matches!(result, Ok(Synced::Sram(SramOutcome::Downloaded { .. })))
+}
+
 /// Whether a failed sync may work when tried again: RomM away, busy or briefly failing, or
 /// this device not signed in yet.
 pub(super) fn retry_later(e: &Error) -> bool {
@@ -787,7 +791,7 @@ impl Controller {
                         channel_answer(&client, &store, &device, &game, session, &conflict, keep)
                             .await;
                     on_ui(move |c| {
-                        if keep == Keep::Server && result.is_ok() {
+                        if keep == Keep::Server && server_save_applied(&result) {
                             if let Err(e) = saves::set_aside_auto_state(&game.states_dir()) {
                                 c.game_status(
                                     pending.launch.detail.id,
@@ -1020,6 +1024,17 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_downloaded_server_save_replaces_the_resume_state() {
+        assert!(server_save_applied(&Ok(Synced::Sram(
+            SramOutcome::Downloaded { backup: None }
+        ))));
+        assert!(!server_save_applied(&Ok(Synced::Unreadable)));
+        assert!(!server_save_applied(&Ok(Synced::Sram(
+            SramOutcome::Uploaded
+        ))));
+    }
 
     #[test]
     fn the_quit_dialog_names_the_game_or_counts_them() {
