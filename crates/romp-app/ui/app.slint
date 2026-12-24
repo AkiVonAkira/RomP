@@ -1792,6 +1792,7 @@ component GamePage inherits FocusScope {
     in property <bool> playable;
     in property <bool> installs-systems;
     in property <bool> can-download;
+    in property <bool> narrow;
     in property <float> progress;
     in property <string> status;
     in property <bool> conflict;
@@ -1916,6 +1917,7 @@ component GamePage inherits FocusScope {
                             padding-top: 8px;
                             alignment: start;
                             spacing: 10px;
+                            flex-wrap: root.narrow ? wrap : no-wrap;
                             if !root.downloaded && !root.busy && root.playable: Button {
                                 text: @tr("Download");
                                 primary: true;
@@ -4129,6 +4131,7 @@ export component AppWindow inherits Window {
             root.about-open = true;
         }
         if root.screen == 3: GamePage {
+            narrow: root.narrow;
             back-label: root.heading;
             title: root.game-title;
             category: root.game-category;
