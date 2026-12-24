@@ -769,11 +769,6 @@ impl Controller {
             }
             return;
         };
-        if keep == Keep::Server {
-            if let Err(e) = saves::set_aside_auto_state(&game.states_dir()) {
-                tracing::warn!("moving the local resume state aside before using RomM's save: {e}");
-            }
-        }
         if let Some(ui) = self.ui() {
             ui.set_save_conflict(false);
             ui.set_game_status(tr!("Syncing your save…").into());
@@ -792,6 +787,15 @@ impl Controller {
                         channel_answer(&client, &store, &device, &game, session, &conflict, keep)
                             .await;
                     on_ui(move |c| {
+                        if keep == Keep::Server && result.is_ok() {
+                            if let Err(e) = saves::set_aside_auto_state(&game.states_dir()) {
+                                c.game_status(
+                                    pending.launch.detail.id,
+                                    tr!("Couldn't move the local resume state aside: {e}", e),
+                                );
+                                return;
+                            }
+                        }
                         // RomM moved again, or refused the answer: asked again at the next sync.
                         match result {
                             Err(e) => tracing::warn!("resolving save conflict: {e}"),
@@ -818,6 +822,14 @@ impl Controller {
             on_ui(move |c| {
                 if let Err(e) = result {
                     tracing::warn!("resolving save conflict: {e}");
+                } else if keep == Keep::Server {
+                    if let Err(e) = saves::set_aside_auto_state(&game.states_dir()) {
+                        c.game_status(
+                            pending.launch.detail.id,
+                            tr!("Couldn't move the local resume state aside: {e}", e),
+                        );
+                        return;
+                    }
                 }
                 c.begin(pending.launch);
             });
