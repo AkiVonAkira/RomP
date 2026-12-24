@@ -272,9 +272,38 @@ impl Controller {
         let Some(request_id) = request_id else {
             return;
         };
-        match self.installs.borrow_mut().cancel(&request_id) {
-            Cancelled::Running => self.cancel_download(),
+        let request = self
+            .installs
+            .borrow()
+            .running()
+            .filter(|request| request.id == request_id)
+            .cloned()
+            .or_else(|| {
+                self.installs
+                    .borrow()
+                    .first_waiting()
+                    .filter(|request| request.id == request_id)
+                    .cloned()
+            });
+        let cancelled = self.installs.borrow_mut().cancel_local(&request_id);
+        match cancelled {
+            Cancelled::Running if self.install_downloading().as_deref() == Some(&request_id) => {
+                self.cancel_download()
+            }
+            Cancelled::Running => {
+                self.installs.borrow_mut().finish();
+                if let Some(request) = request.as_ref() {
+                    let reason = tr!("Cancelled on this device");
+                    self.report_install(request, InstallOutcome::Failed, Some(&reason));
+                }
+                self.hide_install_card();
+                self.pump_installs();
+            }
             Cancelled::Queued => {
+                if let Some(request) = request.as_ref() {
+                    let reason = tr!("Cancelled on this device");
+                    self.report_install(request, InstallOutcome::Failed, Some(&reason));
+                }
                 self.hide_install_card();
                 self.show_waiting_install();
             }

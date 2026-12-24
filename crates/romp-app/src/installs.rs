@@ -145,6 +145,19 @@ impl Queue {
         }
     }
 
+    pub fn cancel_local(&mut self, id: &str) -> Cancelled {
+        if self.running.as_ref().is_some_and(|r| r.id == id) {
+            return Cancelled::Running;
+        }
+        let before = self.waiting.len();
+        self.waiting.retain(|r| r.id != id);
+        if self.waiting.len() < before {
+            Cancelled::Queued
+        } else {
+            Cancelled::Unknown
+        }
+    }
+
     /// Drops what's waiting; the running request finishes.
     pub fn clear(&mut self) {
         self.waiting.clear();
@@ -235,6 +248,15 @@ mod tests {
         assert_eq!(q.cancel("b"), Cancelled::Queued);
         assert_eq!(q.cancel("a"), Cancelled::Running);
         assert_eq!(q.cancel("zzz"), Cancelled::Unknown);
+    }
+
+    #[test]
+    fn cancelling_locally_does_not_mark_romm_withdrawal() {
+        let mut q = Queue::default();
+        q.add(vec![request("a", 1)]);
+        let _ = q.next();
+        assert_eq!(q.cancel_local("a"), Cancelled::Running);
+        assert!(!q.cancelled_by_romm("a"));
     }
 
     #[test]
