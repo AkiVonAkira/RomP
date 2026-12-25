@@ -121,6 +121,12 @@ impl Controller {
                         self.show_waiting_install();
                     }
                     Cancelled::Queued if self.install_downloading().is_none() => {
+                        if self.ui().is_some_and(|ui| {
+                            ui.get_install_card_shown()
+                                && (ui.get_install_card_done() || ui.get_install_card_failed())
+                        }) {
+                            return;
+                        }
                         self.hide_install_card();
                         self.show_waiting_install();
                     }
@@ -373,6 +379,26 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withdrawing_a_queued_install_keeps_the_previous_result() {
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        for stage in [Stage::Done, Stage::Failed("offline".into())] {
+            c.show_install_card("First", 1, &stage);
+            let title = ui.get_install_card_title();
+            c.installs.borrow_mut().add(vec![InstallRequest {
+                id: "next".into(),
+                rom_id: 2,
+                file_ids: vec![],
+                status: "taken".into(),
+            }]);
+            c.device_event(DeviceEvent::InstallCancelled { id: "next".into() });
+            assert!(c.installs.borrow().is_idle());
+            assert!(ui.get_install_card_shown());
+            assert_eq!(ui.get_install_card_title(), title);
+            assert_eq!(c.install_card_rom.get(), Some(1));
+        }
+    }
 
     #[test]
     fn withdrawn_cards_follow_the_queue() {
