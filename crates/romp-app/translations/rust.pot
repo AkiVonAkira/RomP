@@ -193,10 +193,14 @@ msgid "Still syncing your saves. Try again in a moment."
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
-msgid "RomP can't play PS Vita .pkg games. It plays them as a .zip or .vpk."
+msgid "RomP starts this game once its folder has a {manifest}, or {config} names a program for its platform."
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
+msgid "RomP can't play PS Vita .pkg games. It plays them as a .zip or .vpk."
+msgstr ""
+
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/outside.rs
 msgid "Getting ready…"
 msgstr ""
 
@@ -208,7 +212,7 @@ msgstr ""
 msgid "Installing {name}'s system files…"
 msgstr ""
 
-#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/save_sync.rs
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/outside.rs crates/romp-app/src/app/save_sync.rs
 msgid "Syncing your save…"
 msgstr ""
 
@@ -216,11 +220,11 @@ msgstr ""
 msgid "Could not set up the Xbox hard disk: {e}"
 msgstr ""
 
-#: crates/romp-app/src/app/game.rs
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/outside.rs
 msgid "Could not write {name}'s settings: {e}"
 msgstr ""
 
-#: crates/romp-app/src/app/game.rs crates/romp-app/src/rpcs3.rs
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/outside.rs crates/romp-app/src/rpcs3.rs
 msgid "Could not start {name}: {e}"
 msgstr ""
 
@@ -400,6 +404,22 @@ msgstr ""
 
 #: crates/romp-app/src/notifications.rs
 msgid "Notification"
+msgstr ""
+
+#: crates/romp-app/src/app/outside.rs
+msgid "Setting up {name}…"
+msgstr ""
+
+#: crates/romp-app/src/app/outside.rs
+msgid "Could not set up {name}'s keys and firmware: {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/outside.rs
+msgid "{name} needs files your server doesn't have: {}. Add them to the Switch platform's firmware in RomM."
+msgstr ""
+
+#: crates/romp-app/src/app/outside.rs
+msgid "Could not set up {name}'s user: {e}"
 msgstr ""
 
 #: crates/romp-app/src/app/patches.rs
@@ -916,6 +936,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/installs.rs
 msgid "A game"
+msgstr ""
+
+#: crates/romp-app/src/app/installs.rs
+msgid "Cancelled on this device"
 msgstr ""
 
 #: crates/romp-app/src/app/installs.rs
@@ -1970,6 +1994,14 @@ msgstr ""
 msgid "The {name} download did not contain the emulator"
 msgstr ""
 
+#: crates/romp-app/src/external.rs
+msgid "The download has no name"
+msgstr ""
+
+#: crates/romp-app/src/external.rs
+msgid "Could not unpack the game: {e}"
+msgstr ""
+
 #: crates/romp-app/src/looks.rs
 msgid "Sharp pixels"
 msgstr ""
@@ -2349,15 +2381,31 @@ msgid "RomP plays PS3 games stored as a game folder, an ISO, or a zip or 7z of o
 msgstr ""
 
 #: crates/romp-app/src/rpcs3.rs
-msgid "The download has no name"
-msgstr ""
-
-#: crates/romp-app/src/rpcs3.rs
-msgid "Could not unpack the game: {e}"
-msgstr ""
-
-#: crates/romp-app/src/rpcs3.rs
 msgid "The archive has no PS3 game folder or ISO in it"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "runners.toml names no program for {platform} on this computer"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "The program runners.toml names, {path}, is not there"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "runners.toml has a save path RomP can't use: {expanded}"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "{name} names a path outside its folder: {what}"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "{name} names no program for this computer"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "The program {name} names, {path}, is not there"
 msgstr ""
 
 #: crates/romp-app/src/saves.rs
