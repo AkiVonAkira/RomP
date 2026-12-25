@@ -773,6 +773,10 @@ msgid "That doesn't look like a RomM server ({e})."
 msgstr "لا يبدو هذا سيرفر RomM ({e})."
 
 #: crates/romp-app/src/app.rs
+msgid "RomP tried https. If your server has no https, type http:// in front of the address."
+msgstr "جرّب RomP الاتصال عبر https. إذا كان السيرفر لا يدعم https، فاكتب http:// قبل العنوان."
+
+#: crates/romp-app/src/app.rs
 msgid "This computer doesn't trust the server's certificate. If the server signed it itself, add it to this computer's trusted certificates."
 msgstr "هذا الكمبيوتر لا يثق بشهادة السيرفر. إذا كان السيرفر قد وقّعها بنفسه، فأضفها إلى الشهادات الموثوقة على هذا الكمبيوتر."
 

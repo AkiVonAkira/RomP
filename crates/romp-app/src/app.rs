@@ -26,7 +26,7 @@ use crate::covers::Covers;
 use crate::credentials::{FileSecrets, Keychain, SignIns, TokenStore, WithFileFallback};
 use crate::grid::{row_count, row_range, CoverSlots, RecentRows, RECENT_ROWS};
 use crate::restore::{LastView, Observed, Placement, Sidebar, SIDEBAR_KEY, VIEW_KEY, WINDOW_KEY};
-use crate::romm::client::{check_version, server_candidates, Client, Error, Hello};
+use crate::romm::client::{check_version, server_address, Address, Client, Error, Hello};
 use crate::romm::pairing::{PollStep, Poller};
 use crate::romm::types::{DeviceAuth, PollOutcome, User};
 use crate::store::{GameFilter, GameItem, SortOrder, Store};
@@ -692,15 +692,15 @@ impl Controller {
 
     fn connect(&self) {
         let Some(ui) = self.ui() else { return };
-        let candidates = match server_candidates(&ui.get_server_url()) {
-            Ok(c) => c,
+        let address = match server_address(&ui.get_server_url()) {
+            Ok(address) => address,
             Err(e) => return ui.set_connect_error(e.into()),
         };
         ui.set_connect_error("".into());
         ui.set_busy(true);
         let store = self.shared.store.clone();
         self.shared.rt.spawn(async move {
-            let result = begin_pairing(candidates, &store).await;
+            let result = begin_pairing(address, &store).await;
             on_ui(move |c| c.pairing_started(result));
         });
     }
@@ -1538,43 +1538,40 @@ impl Controller {
 }
 
 async fn begin_pairing(
-    candidates: Vec<url::Url>,
+    address: Address,
     store: &Mutex<Store>,
 ) -> Result<(Client, DeviceAuth), String> {
     let (device_id, name) = {
         let store = store.lock().unwrap();
         (identity::device_id(&store), identity::device_name())
     };
-    let mut last_error =
-        tr!("Could not reach the server. Check the address and that RomM is running.");
-    let mut untrusted = false;
-    for base in candidates {
-        let client = Client::new(base);
-        match client.hello().await {
-            Ok(hb) => {
-                check_version(&hb.system.version)?;
-                return match client.device_init(&device_id, &name).await {
-                    Ok(auth) => Ok((client, auth)),
-                    Err(Error::Status(404)) => Err(tr!(
-                        "This server does not support device sign-in. Update RomM to 5.0 or newer."
-                    )),
-                    Err(e) => Err(tr!("Could not start sign-in: {e}.", e)),
-                };
+    let client = Client::new(address.base);
+    let hb = client.hello().await.map_err(|e| {
+        let error = match e {
+            Hello::Untrusted => {
+                return tr!(
+                    "This computer doesn't trust the server's certificate. If the server signed it itself, add it to this computer's trusted certificates."
+                )
             }
-            Err(Hello::Untrusted) => untrusted = true,
-            Err(Hello::Other(Error::Unreachable)) => {}
-            Err(Hello::Other(e)) => {
-                last_error = tr!("That doesn't look like a RomM server ({e}).", e);
+            Hello::Other(Error::Unreachable) => {
+                tr!("Could not reach the server. Check the address and that RomM is running.")
             }
+            Hello::Other(e) => tr!("That doesn't look like a RomM server ({e}).", e),
+        };
+        if address.https_assumed {
+            let hint = tr!("RomP tried https. If your server has no https, type http:// in front of the address.");
+            return format!("{error} {hint}");
         }
+        error
+    })?;
+    check_version(&hb.system.version)?;
+    match client.device_init(&device_id, &name).await {
+        Ok(auth) => Ok((client, auth)),
+        Err(Error::Status(404)) => Err(tr!(
+            "This server does not support device sign-in. Update RomM to 5.0 or newer."
+        )),
+        Err(e) => Err(tr!("Could not start sign-in: {e}.", e)),
     }
-    // The address is right and a server is there, which no other failure says as much about.
-    if untrusted {
-        return Err(tr!(
-            "This computer doesn't trust the server's certificate. If the server signed it itself, add it to this computer's trusted certificates."
-        ));
-    }
-    Err(last_error)
 }
 
 async fn poll_until_done(client: Client, auth: DeviceAuth) {
@@ -1604,5 +1601,49 @@ async fn poll_until_done(client: Client, auth: DeviceAuth) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn a_server_without_https_is_reached_only_with_http_in_front() {
+        let server = MockServer::start().await;
+        for (path, answer) in [
+            (
+                "/api/heartbeat",
+                serde_json::json!({"SYSTEM": {"VERSION": "5.3.1"}}),
+            ),
+            (
+                "/api/auth/device/init",
+                serde_json::json!({
+                    "device_code": "d", "user_code": "ABCD", "expires_in": 60, "interval": 5,
+                    "verification_path": "/pair", "verification_path_complete": "/pair?c=ABCD"
+                }),
+            ),
+        ] {
+            Mock::given(matchers::path(path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&server)
+                .await;
+        }
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let sign_in = |typed: String| begin_pairing(server_address(&typed).unwrap(), &store);
+        let host = server.address().to_string();
+        let error = sign_in(host.clone()).await.err().unwrap();
+        assert!(error.contains("type http:// in front"), "{error}");
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "asked in clear text"
+        );
+        let (client, _) = sign_in(format!("http://{host}")).await.unwrap();
+        assert_eq!(client.base().scheme(), "http");
+
+        // With http typed there is nothing more to say than that it isn't there.
+        let error = sign_in("http://127.0.0.1:9".into()).await.err().unwrap();
+        assert!(!error.contains("https"), "{error}");
     }
 }

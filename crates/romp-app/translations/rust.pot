@@ -769,7 +769,19 @@ msgid "Sync failed: {e}"
 msgstr ""
 
 #: crates/romp-app/src/app.rs
+msgid "This computer doesn't trust the server's certificate. If the server signed it itself, add it to this computer's trusted certificates."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
 msgid "Could not reach the server. Check the address and that RomM is running."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
+msgid "That doesn't look like a RomM server ({e})."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
+msgid "RomP tried https. If your server has no https, type http:// in front of the address."
 msgstr ""
 
 #: crates/romp-app/src/app.rs
@@ -778,14 +790,6 @@ msgstr ""
 
 #: crates/romp-app/src/app.rs
 msgid "Could not start sign-in: {e}."
-msgstr ""
-
-#: crates/romp-app/src/app.rs
-msgid "That doesn't look like a RomM server ({e})."
-msgstr ""
-
-#: crates/romp-app/src/app.rs
-msgid "This computer doesn't trust the server's certificate. If the server signed it itself, add it to this computer's trusted certificates."
 msgstr ""
 
 #: crates/romp-app/src/app/achievements.rs

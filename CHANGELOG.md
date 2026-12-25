@@ -12,6 +12,7 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 ### Changed
 
 - **Use this computer's save** first backs up RomM's save on this computer, then replaces it. If the backup fails or another device saves in the meantime, RomP leaves the server copy alone.
+- An address typed without `https://` or `http://` is only tried over https, so your sign-in never goes over an unprotected connection you didn't ask for. If your server has no https, type `http://` in front of the address. Servers you are already signed in to keep working.
 
 ### Fixed
 
@@ -41,6 +42,7 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - Another user of the same RomM server no longer gets the saves of whoever played on this computer before. The first one to sign in keeps the saves already here. An older version of RomP asks anyone else to sign in again.
 - Files of one game with the same name in different folders keep their own saves. Each of them gets a copy of the saves they shared.
 - Signing in finds every save kept for that server, also those of patched games, playthroughs, other files of a game and emulators outside RomP.
+- Unpacking a game no longer fills the disk. RomP stops while 256 MB is still free, says how much the game needs, and removes what it had unpacked.
 
 ## [0.25.0] - 2026-12-20
 

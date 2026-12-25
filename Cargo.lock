@@ -5382,6 +5382,7 @@ dependencies = [
  "rfd",
  "romp-cheevos",
  "romp-proto",
+ "romp-unpack",
  "rspolib",
  "rusqlite",
  "rustls",
@@ -5458,10 +5459,23 @@ dependencies = [
  "romp-cheevos",
  "romp-libretro",
  "romp-proto",
+ "romp-unpack",
  "sevenz-rust2",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
+name = "romp-unpack"
+version = "0.25.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "sevenz-rust2",
+ "tempfile",
  "windows-sys 0.61.2",
  "zip",
 ]

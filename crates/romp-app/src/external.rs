@@ -331,45 +331,72 @@ pub fn unpack_game(
     archive: &Path,
     find: impl Fn(&Path) -> Option<PathBuf>,
     nothing: impl FnOnce() -> String,
-) -> Result<PathBuf, String> {
-    let (Some(parent), Some(stem), Some(name)) =
-        (archive.parent(), archive.file_stem(), archive.file_name())
+    cancelled: impl Fn() -> bool,
+) -> Result<PathBuf, crate::download::DownloadError> {
+    use crate::download::DownloadError::{Cancelled, Unpack};
+    let (Some(parent), Some(stem), Some(ext)) =
+        (archive.parent(), archive.file_stem(), archive.extension())
     else {
-        return Err(tr::tr!("The download has no name"));
+        return Err(Unpack(tr::tr!("The download has no name")));
     };
+    if Path::new(stem).file_name().is_none() {
+        return Err(Unpack(tr::tr!("The download has no name")));
+    }
     let dir = parent.join(stem);
-    let mut unpacking = stem.to_os_string();
-    unpacking.push(".unpacking");
-    let unpacking = parent.join(unpacking);
-    let _ = std::fs::remove_dir_all(&unpacking);
-    std::fs::create_dir_all(&unpacking).map_err(|e| e.to_string())?;
-    let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
-    let unpacked = extract(
-        std::io::BufReader::new(file),
-        &name.to_string_lossy(),
-        &unpacking,
-    )
-    .map_err(|e| tr::tr!("Could not unpack the game: {e}", e))
-    .and_then(|()| find(&unpacking).ok_or_else(nothing));
-    let found = match unpacked {
-        Ok(found) => found,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&unpacking);
-            return Err(e);
+    let marker = ".romp-unpacked";
+    let source = archive.file_name().unwrap().as_encoded_bytes();
+    let io_error = |e: std::io::Error| Unpack(e.to_string());
+    let stage = romp_unpack::Stage::new(&dir).map_err(io_error)?;
+    if cancelled() {
+        return Err(Cancelled);
+    }
+    let file = match std::fs::File::open(archive) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The first installer removes the archive before releasing the lock.
+            if std::fs::read(dir.join(marker)).is_ok_and(|bytes| bytes == source) {
+                return find(&dir).ok_or_else(|| io_error(e));
+            }
+            return Err(io_error(e));
         }
+        Err(e) => return Err(io_error(e)),
     };
-    let rel = found
-        .strip_prefix(&unpacking)
-        .map_err(|e| e.to_string())?
-        .to_path_buf();
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&unpacking, &dir).map_err(|e| e.to_string())?;
+    let result = romp_unpack::extract(
+        std::io::BufReader::new(file),
+        &ext.to_string_lossy().to_ascii_lowercase(),
+        stage.path(),
+        romp_unpack::all,
+        |_, _| {
+            if cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        },
+    );
+    if cancelled() {
+        return Err(Cancelled);
+    }
+    result.map_err(|e| {
+        let e = format!("{e:#}");
+        Unpack(tr::tr!("Could not unpack the game: {e}", e))
+    })?;
+    let found = find(stage.path()).ok_or_else(|| Unpack(nothing()))?;
+    let installed = within(&dir, &found, stage.path());
+    romp_unpack::write(&stage.path().join(marker), source).map_err(io_error)?;
+    if cancelled() {
+        return Err(Cancelled);
+    }
+    stage.publish().map_err(io_error)?;
     let _ = std::fs::remove_file(archive);
-    Ok(if rel.as_os_str().is_empty() {
-        dir
-    } else {
-        dir.join(rel)
-    })
+    Ok(installed)
+}
+
+/// The same path below another folder, without the slash that joining nothing adds.
+fn within(dir: &Path, path: &Path, below: &Path) -> PathBuf {
+    match path.strip_prefix(below) {
+        Ok(rel) if !rel.as_os_str().is_empty() => dir.join(rel),
+        _ => dir.to_path_buf(),
+    }
 }
 
 pub fn is_archive(path: &Path) -> bool {

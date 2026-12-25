@@ -11,6 +11,7 @@ name = "romp"
 path = "src/main.rs"
 
 [dependencies]
+romp-unpack = { workspace = true }
 romp-cheevos = { workspace = true }
 romp-proto = { workspace = true }
 anyhow = "1"

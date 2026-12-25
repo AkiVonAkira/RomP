@@ -89,30 +89,39 @@ pub(crate) fn refusal(status: u16) -> Option<Error> {
     }
 }
 
-pub fn server_candidates(input: &str) -> Result<Vec<Url>, String> {
+/// A server's address as someone typed it.
+#[derive(Debug)]
+pub struct Address {
+    pub base: Url,
+    /// Whether it had no `http://` or `https://` in front. It is then tried with https only:
+    /// falling back to http would let anyone who blocks https on the way read the sign-in.
+    pub https_assumed: bool,
+}
+
+pub fn server_address(input: &str) -> Result<Address, String> {
     let input = input.trim().trim_end_matches('/');
     if input.is_empty() {
         return Err(tr::tr!("Enter your RomM server address."));
     }
-    let raw: Vec<String> = if input.contains("://") {
-        vec![input.to_string()]
+    let https_assumed = !input.contains("://");
+    let full = if https_assumed {
+        format!("https://{input}")
     } else {
-        vec![format!("https://{input}"), format!("http://{input}")]
+        input.to_string()
     };
-    raw.iter()
-        .map(|s| {
-            let invalid = || format!("\"{input}\" is not a valid address.");
-            let mut url = Url::parse(s).map_err(|_| invalid())?;
-            if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-                return Err(invalid());
-            }
-            if !url.path().ends_with('/') {
-                let path = format!("{}/", url.path());
-                url.set_path(&path);
-            }
-            Ok(url)
-        })
-        .collect()
+    let invalid = || format!("\"{input}\" is not a valid address.");
+    let mut base = Url::parse(&full).map_err(|_| invalid())?;
+    if !matches!(base.scheme(), "http" | "https") || base.host().is_none() {
+        return Err(invalid());
+    }
+    if !base.path().ends_with('/') {
+        let path = format!("{}/", base.path());
+        base.set_path(&path);
+    }
+    Ok(Address {
+        base,
+        https_assumed,
+    })
 }
 
 pub fn check_version(version: &str) -> Result<(), String> {
@@ -1125,19 +1134,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn server_candidates_add_schemes_and_trailing_slash() {
-        let c = server_candidates(" romm.tvpc.home ").unwrap();
-        let c: Vec<_> = c.iter().map(Url::as_str).collect();
-        assert_eq!(c, ["https://romm.tvpc.home/", "http://romm.tvpc.home/"]);
-        let c = server_candidates("http://host:8080/romm").unwrap();
-        assert_eq!(c[0].as_str(), "http://host:8080/romm/");
-        assert_eq!(c.len(), 1);
+    fn an_address_without_a_scheme_means_https_only() {
+        for (typed, base, https_assumed) in [
+            (" romm.tvpc.home ", "https://romm.tvpc.home/", true),
+            ("192.168.1.5:8080", "https://192.168.1.5:8080/", true),
+            ("http://host:8080/romm", "http://host:8080/romm/", false),
+            ("HTTP://host", "http://host/", false),
+            ("https://host/", "https://host/", false),
+        ] {
+            let address = server_address(typed).unwrap();
+            assert_eq!(address.base.as_str(), base);
+            assert_eq!(address.https_assumed, https_assumed, "{typed}");
+        }
     }
 
     #[test]
-    fn server_candidates_reject_garbage() {
-        assert!(server_candidates("").is_err());
-        assert!(server_candidates("ftp://host").is_err());
+    fn what_is_no_address_is_refused() {
+        assert!(server_address("").is_err());
+        assert!(server_address("ftp://host").is_err());
     }
 
     #[test]

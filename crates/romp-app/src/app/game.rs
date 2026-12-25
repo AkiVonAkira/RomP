@@ -50,19 +50,19 @@ pub(super) fn playable(platform_slug: &str) -> bool {
         )
 }
 
-type Unpack = fn(&Path) -> Result<PathBuf, String>;
+type Unpack = fn(&Path, &dyn Fn() -> bool) -> Result<PathBuf, DownloadError>;
 
 /// How a platform's downloaded archive is unpacked as it arrives, when it is.
 fn unpacker(platform_slug: &str) -> Option<Unpack> {
     if platform_slug == rpcs3::PLATFORM {
-        return Some(rpcs3::unpack_game);
+        return Some(|archive, stop| rpcs3::unpack_game(archive, stop));
     }
     let config = crate::runners::Config::load(&paths::data_dir());
     crate::runners::unpacks(&config, platform_slug).then_some(unpack_folder as Unpack)
 }
 
-fn unpack_folder(archive: &Path) -> Result<PathBuf, String> {
-    crate::external::unpack_game(archive, |dir| Some(dir.to_path_buf()), String::new)
+fn unpack_folder(archive: &Path, stop: &dyn Fn() -> bool) -> Result<PathBuf, DownloadError> {
+    crate::external::unpack_game(archive, |dir| Some(dir.to_path_buf()), String::new, stop)
 }
 
 /// What started a download: the game page's button, or a game sent from RomM.
@@ -717,10 +717,12 @@ impl Controller {
                 if let Some(unpack) = unpack {
                     library_session.on_ui(move |c| c.game_status(id, tr!("Unpacking…")));
                     let archive = path.clone();
-                    result = tokio::task::spawn_blocking(move || unpack(&archive))
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
-                        .map_err(DownloadError::Unpack);
+                    let stop = cancel.clone();
+                    result = tokio::task::spawn_blocking(move || {
+                        unpack(&archive, &|| stop.load(Ordering::SeqCst))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(DownloadError::Unpack(e.to_string())));
                 }
             }
             let mut missing = Vec::new();
