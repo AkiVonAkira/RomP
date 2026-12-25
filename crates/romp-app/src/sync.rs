@@ -715,9 +715,9 @@ mod tests {
             return;
         };
         let cfg: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let base = crate::romm::client::server_candidates(cfg["server"].as_str().unwrap())
+        let base = crate::romm::client::server_address(cfg["server"].as_str().unwrap())
             .unwrap()
-            .remove(0);
+            .base;
         let client = Client::new(base).with_token(cfg["token"].as_str().unwrap().into());
         let store = store();
         let first = sync_library(&client, &store, PAGE_SIZE, &go())

@@ -9,6 +9,10 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - Play ScummVM adventure games from folders, ZIP or 7z archives with a mouse, keyboard or controller. RomP installs the core and its system files, supports automatic game detection and `.scummvm` launchers, and syncs in-game saves with RomM.
 - Adjust captured mouse speed from 10% to 300% in General settings or the in-game menu. The setting applies across systems in both windowed and full-screen play.
 
+### Changed
+
+- An address typed without `https://` or `http://` is only tried over https, so your sign-in never goes over an unprotected connection you didn't ask for. If your server has no https, type `http://` in front of the address. Servers you are already signed in to keep working.
+
 ### Fixed
 
 - Unpacking a game no longer fills the disk. RomP stops while 256 MB is still free, says how much the game needs, and removes what it had unpacked.
