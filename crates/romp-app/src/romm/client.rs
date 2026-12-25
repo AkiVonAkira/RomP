@@ -22,6 +22,9 @@ pub enum Error {
     Conflict,
     #[error("cancelled")]
     Cancelled,
+    /// A save or state that was not put in place or sent, and why. What is here is as it was.
+    #[error("{0}")]
+    Refused(String),
 }
 
 /// Why sign-in's first request to a server failed.
@@ -48,6 +51,20 @@ fn untrusted(error: &(dyn std::error::Error + 'static)) -> bool {
         .downcast_ref::<std::io::Error>()
         .and_then(|io| io.get_ref());
     wrapped.is_some_and(|inner| untrusted(inner)) || error.source().is_some_and(untrusted)
+}
+
+fn is_web_page(content_type: &str, bytes: &[u8]) -> bool {
+    let kind = content_type.to_ascii_lowercase();
+    let start = bytes.trim_ascii_start();
+    let starts_with = |tag: &[u8]| {
+        start
+            .get(..tag.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(tag))
+    };
+    kind.starts_with("text/html")
+        || kind.starts_with("application/xhtml")
+        || starts_with(b"<!doctype html")
+        || starts_with(b"<html")
 }
 
 /// What a status the server answered with means for the request, if it failed.
@@ -838,6 +855,7 @@ impl Client {
         save_id: i64,
         device_id: &str,
         session_id: Option<i64>,
+        hash: Option<&str>,
     ) -> Result<Vec<u8>, Error> {
         let mut query = vec![
             ("device_id", device_id.to_string()),
@@ -846,16 +864,38 @@ impl Client {
         if let Some(session) = session_id {
             query.push(("session_id", session.to_string()));
         }
-        let resp = self
-            .send(
-                self.request(
-                    reqwest::Method::GET,
-                    &format!("/api/saves/{save_id}/content"),
-                )
-                .query(&query),
-            )
-            .await?;
-        Ok(resp.bytes().await.map_err(|_| Error::Unreachable)?.to_vec())
+        let path = format!("/api/saves/{save_id}/content");
+        let req = self.request(reqwest::Method::GET, &path).query(&query);
+        self.save_bytes(req, hash).await.map(|(bytes, _)| bytes)
+    }
+
+    /// The one way a save or state is downloaded, with the path RomM names a converted file by.
+    /// Refused when RomM can't have sent it: its bytes don't have the `hash` RomM gave, or they
+    /// are a web page, which a sign-in page before RomM answers with status 200.
+    pub(crate) async fn save_bytes(
+        &self,
+        req: reqwest::RequestBuilder,
+        hash: Option<&str>,
+    ) -> Result<(Vec<u8>, Option<String>), Error> {
+        let resp = self.send(req).await?;
+        let header = |name: &str| {
+            let value = resp.headers().get(name)?.to_str().ok()?;
+            Some(value.to_string())
+        };
+        let kind = header("Content-Type").unwrap_or_default();
+        let save_path = header("X-Save-Path");
+        let bytes = resp.bytes().await.map_err(|_| Error::Unreachable)?.to_vec();
+        if is_web_page(&kind, &bytes) {
+            return Err(Error::Refused(
+                "the server sent a web page instead of the save".into(),
+            ));
+        }
+        if hash.is_some_and(|hash| !crate::saves::has_hash(&bytes, hash)) {
+            return Err(Error::Refused(
+                "the save arrived damaged from the server".into(),
+            ));
+        }
+        Ok((bytes, save_path))
     }
 
     /// A save as the files `core` reads, which RomM 5.5 converts it to, with the path RomM
@@ -866,26 +906,8 @@ impl Client {
         device_id: &str,
         core: &str,
     ) -> Result<(Vec<u8>, Option<String>), Error> {
-        let resp = self
-            .send(
-                self.request(
-                    reqwest::Method::GET,
-                    &format!("/api/saves/{save_id}/content"),
-                )
-                .query(&[
-                    ("device_id", device_id),
-                    ("optimistic", "true"),
-                    ("core", core),
-                ]),
-            )
-            .await?;
-        let save_path = resp
-            .headers()
-            .get("X-Save-Path")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let bytes = resp.bytes().await.map_err(|_| Error::Unreachable)?.to_vec();
-        Ok((bytes, save_path))
+        self.download_save_converted(save_id, device_id, core, &[])
+            .await
     }
 
     pub async fn states(&self, rom_id: i64) -> Result<Vec<RemoteState>, Error> {
@@ -965,7 +987,7 @@ impl Client {
     }
 
     pub async fn download_screenshot(&self, id: i64) -> Result<Vec<u8>, Error> {
-        self.fetch_bytes(&format!("/api/screenshots/{id}/content"))
+        self.download_path(&format!("/api/screenshots/{id}/content"), None)
             .await
     }
 
@@ -978,8 +1000,9 @@ impl Client {
         .map(|_| ())
     }
 
-    pub async fn download_state(&self, id: i64) -> Result<Vec<u8>, Error> {
-        self.fetch_bytes(&format!("/api/states/{id}/content")).await
+    pub async fn download_state(&self, id: i64, hash: Option<&str>) -> Result<Vec<u8>, Error> {
+        self.download_path(&format!("/api/states/{id}/content"), hash)
+            .await
     }
 
     /// The server's answer whatever its status, for the caller to read how long a busy server
@@ -2091,7 +2114,7 @@ pub(crate) mod tests {
             .await;
         let client = authed(&server);
         assert_eq!(
-            client.download_save(1, "dev", Some(9)).await.unwrap(),
+            client.download_save(1, "dev", Some(9), None).await.unwrap(),
             b"SRAM"
         );
         assert_eq!(
@@ -2145,7 +2168,7 @@ pub(crate) mod tests {
                 .id,
             3
         );
-        assert_eq!(client.download_state(3).await.unwrap(), b"STATE");
+        assert_eq!(client.download_state(3, None).await.unwrap(), b"STATE");
     }
 
     fn zelda_state(name: &str) -> serde_json::Value {

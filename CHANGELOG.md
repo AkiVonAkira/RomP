@@ -9,6 +9,19 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - Play ScummVM adventure games from folders, ZIP or 7z archives with a mouse, keyboard or controller. RomP installs the core and its system files, supports automatic game detection and `.scummvm` launchers, and syncs in-game saves with RomM.
 - Adjust captured mouse speed from 10% to 300% in General settings or the in-game menu. The setting applies across systems in both windowed and full-screen play.
 
+### Changed
+
+- **Use this computer's save** first backs up RomM's save on this computer, then replaces it.
+
+### Fixed
+
+- Saves sync only once the emulator has closed and written them. The library stays usable while RomP waits, and a save from an emulator that had to be stopped isn't synced.
+- A web page, an empty file or a damaged download from the server no longer replaces a save, and a save RomP can't read is no longer taken for a missing one.
+- Replacing a save that is a folder, as for Nintendo 3DS, PS Vita and Wii U, no longer risks losing it when the disk is full or RomP is closed halfway.
+- Playing on while a save uploads no longer marks the newer save as synced.
+- Signing out or changing server forgets which saves were synced, so another server's game can't take their place. Saves not sent yet stay on this computer and sync when you sign in to the same server again.
+- The question whether to play without syncing closes with its game's page, and a download cancelled at the last moment stays cancelled.
+
 ## [0.25.0] - 2026-12-20
 
 ### Added

@@ -3,7 +3,7 @@ use clap::Parser;
 use parking_lot::Mutex;
 use romp_libretro::{self as lr, HwContextProvider};
 use romp_proto::frame::{self, FrameWriter, SrcFormat};
-use romp_proto::msg::{AppMsg, RunnerMsg};
+use romp_proto::msg::{AppMsg, RunnerMsg, EXIT_SAVING, EXIT_UNLOADING};
 use romp_runner::achievements::Achievements;
 use romp_runner::frontend::Frontend;
 use romp_runner::ipc::Link;
@@ -11,6 +11,7 @@ use romp_runner::state::{self, StateManager};
 use romp_runner::{archive, audio, hw_gl, hw_vulkan, perf, sandbox};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
@@ -326,7 +327,9 @@ fn run(args: &Args, frontend: &mut Frontend, link: &Link) -> anyhow::Result<()> 
     let mut achievements: Option<Achievements> = None;
 
     let mut saves = StateManager::new(&args.save_dir, &args.states_dir);
-    saves.load_initial_sram(&mut core, frontend);
+    saves
+        .load_initial_sram(&mut core, frontend)
+        .context("reading the save")?;
     // Some cores initialise lazily on the first run, and some boot on a thread of their own
     // and refuse a state until they have, so loading is retried for a while.
     let mut rumbled = false;
@@ -659,14 +662,20 @@ fn run(args: &Args, frontend: &mut Frontend, link: &Link) -> anyhow::Result<()> 
     if let Some(ctx) = &vulkan {
         ctx.stop_presenter();
     }
+    let saved = Arc::new(AtomicBool::new(false));
     if stop_requested || vulkan_failure.is_some() {
         // A core may never finish unloading, least of all one whose graphics device is gone.
         let scratch = archive::scratch_dir(&session_tag);
-        let code = i32::from(vulkan_failure.is_some());
+        let saved = saved.clone();
         let skip_handlers = skip_exit_handlers(&args.core);
         std::thread::spawn(move || {
             std::thread::sleep(UNLOAD_GRACE);
             let _ = std::fs::remove_dir_all(scratch);
+            let code = if saved.load(Ordering::SeqCst) {
+                EXIT_UNLOADING
+            } else {
+                EXIT_SAVING
+            };
             exit_runner(code, skip_handlers);
         });
     }
@@ -676,6 +685,8 @@ fn run(args: &Args, frontend: &mut Frontend, link: &Link) -> anyhow::Result<()> 
         // A state taken without a working graphics device may not load again.
         saves.flush_sram(&mut core, frontend);
     }
+    saves.reach_disk();
+    saved.store(true, Ordering::SeqCst);
     core.unload_game(frontend);
     lr::uninstall_hw_provider();
     drop(core);

@@ -262,9 +262,10 @@ impl Client {
     }
 
     /// Fetches a `download_path` the server handed out, which already carries its `/api` prefix
-    /// and cache-busting query.
-    pub async fn download_path(&self, path: &str) -> Result<Vec<u8>, Error> {
-        self.fetch_bytes(path).await
+    /// and cache-busting query. `hash` is RomM's of the file, where it gave one.
+    pub async fn download_path(&self, path: &str, hash: Option<&str>) -> Result<Vec<u8>, Error> {
+        let req = self.request(reqwest::Method::GET, path);
+        self.save_bytes(req, hash).await.map(|(bytes, _)| bytes)
     }
 
     /// A save as the files `core` reads with `options` set, which pick among its layouts, with
@@ -283,22 +284,9 @@ impl Client {
         ];
         // `conversion_params` in RomM's `endpoints/saves.py` takes each as `option=key:value`.
         query.extend(options.iter().map(|(k, v)| ("option", format!("{k}:{v}"))));
-        let resp = self
-            .send(
-                self.request(
-                    reqwest::Method::GET,
-                    &format!("/api/saves/{save_id}/content"),
-                )
-                .query(&query),
-            )
-            .await?;
-        let save_path = resp
-            .headers()
-            .get("X-Save-Path")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let bytes = resp.bytes().await.map_err(|_| Error::Unreachable)?.to_vec();
-        Ok((bytes, save_path))
+        let path = format!("/api/saves/{save_id}/content");
+        let req = self.request(reqwest::Method::GET, &path).query(&query);
+        self.save_bytes(req, None).await
     }
 
     /// Merges one game's save into the card the device has, so the other games on it are kept.
@@ -314,21 +302,16 @@ impl Client {
             "container",
             reqwest::multipart::Part::bytes(card).file_name("container"),
         );
-        let resp = self
-            .send(
-                self.request(
-                    reqwest::Method::POST,
-                    &format!("/api/saves/{save_id}/content"),
-                )
-                .query(&[
-                    ("core", core),
-                    ("container_path", container_path),
-                    ("device_id", device_id),
-                ])
-                .multipart(form),
-            )
-            .await?;
-        Ok(resp.bytes().await.map_err(|_| Error::Unreachable)?.to_vec())
+        let path = format!("/api/saves/{save_id}/content");
+        let req = self
+            .request(reqwest::Method::POST, &path)
+            .query(&[
+                ("core", core),
+                ("container_path", container_path),
+                ("device_id", device_id),
+            ])
+            .multipart(form);
+        self.save_bytes(req, None).await.map(|(bytes, _)| bytes)
     }
 }
 
@@ -592,7 +575,7 @@ mod tests {
             .mount(&server)
             .await;
         let bytes = authed(&server)
-            .download_path("/api/saves/4/content?timestamp=1&name=a.srm")
+            .download_path("/api/saves/4/content?timestamp=1&name=a.srm", None)
             .await
             .unwrap();
         assert_eq!(bytes, vec![7, 8]);

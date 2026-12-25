@@ -407,6 +407,7 @@ mod tests {
             channel_file_name: None,
             platform_slug: "nes".into(),
             folder: None,
+            library: 0,
         }
     }
 

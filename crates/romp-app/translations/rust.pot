@@ -180,16 +180,16 @@ msgstr ""
 msgid "Download paused. Choose Download to continue."
 msgstr ""
 
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/history.rs crates/romp-app/src/app/playthroughs.rs crates/romp-app/src/app/slots.rs
+msgid "Still syncing your saves. Try again in a moment."
+msgstr ""
+
 #: crates/romp-app/src/app/game.rs
 msgid "A game is already running."
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
 msgid "RomP is updating. Play once it has restarted."
-msgstr ""
-
-#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/history.rs crates/romp-app/src/app/playthroughs.rs
-msgid "Still syncing your saves. Try again in a moment."
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
@@ -242,6 +242,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/game.rs
 msgid "Couldn't make this your main version: {e}."
+msgstr ""
+
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/save_sync.rs
+msgid "Couldn't sync saves: {e}."
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
@@ -527,10 +531,6 @@ msgid "Saves will sync when the server is reachable."
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
-msgid "Couldn't sync saves: {e}."
-msgstr ""
-
-#: crates/romp-app/src/app/save_sync.rs
 msgid "Pair again to turn on save sync"
 msgstr ""
 
@@ -548,6 +548,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
 msgid "Pair again to keep RetroAchievements progress current in RomM"
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "The emulator stopped before it finished saving, so this save wasn't synced. If RomM's is different, you'll be asked which to keep next time you play."
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs

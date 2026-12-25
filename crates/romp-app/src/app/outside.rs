@@ -231,6 +231,8 @@ impl Controller {
         if let Some(game) = &start.saves {
             if let Err(e) = crate::saves::make_save_folder(game) {
                 tracing::warn!("making {}'s save folder: {e}", detail.title);
+                let name = start.name;
+                return self.game_status(id, tr!("Could not start {name}: {e}", name, e));
             }
         }
         let name = start.name.clone();

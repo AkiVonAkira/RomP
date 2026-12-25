@@ -1,5 +1,6 @@
 //! A 3DS game's saves, kept by Azahar as folders, travel to RomM as one zip.
 
+use crate::swap::Target;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -22,37 +23,56 @@ fn is_save_file(name: &str) -> bool {
     }
 }
 
-fn dirs(path: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect();
+/// The folders in a folder, or none when it isn't there. One that can't be read is an error, or
+/// the saves in it would pass for deleted.
+pub(crate) fn dirs(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && !crate::swap::is_leftover(&entry.file_name()) {
+            found.push(entry.path());
+        }
+    }
     found.sort();
-    found
+    Ok(found)
+}
+
+fn is_dir(path: &Path) -> io::Result<bool> {
+    match path.metadata() {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Every `title/<hi>/<lo>/<leaf>` and `extdata` folder in Azahar's folder; `leaf` picks
 /// `data` (saves) or `content` (installed games).
-fn title_folders(azahar: &Path, leaf: &str) -> Vec<PathBuf> {
+fn title_folders(azahar: &Path, leaf: &str) -> io::Result<Vec<PathBuf>> {
     let ids = azahar.join(TITLES[0]).join(TITLES[1]);
-    let mut found = Vec::new();
-    for a in dirs(&ids) {
-        for b in dirs(&a) {
-            for hi in dirs(&b.join("title")) {
-                for lo in dirs(&hi) {
-                    found.push(lo.join(leaf));
+    let mut wanted = Vec::new();
+    for a in dirs(&ids)? {
+        for b in dirs(&a)? {
+            for hi in dirs(&b.join("title"))? {
+                for lo in dirs(&hi)? {
+                    wanted.push(lo.join(leaf));
                 }
             }
             if leaf == "data" {
-                found.push(b.join("extdata"));
+                wanted.push(b.join("extdata"));
             }
         }
     }
-    found.retain(|p| p.is_dir());
-    found
+    let mut found = Vec::new();
+    for path in wanted {
+        if is_dir(&path)? {
+            found.push(path);
+        }
+    }
+    Ok(found)
 }
 
 pub(crate) fn files_in(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -71,7 +91,7 @@ pub(crate) fn files_in(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
 /// The game's save files, by their names in a zip, sorted.
 fn save_files(azahar: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     let mut files = Vec::new();
-    for folder in title_folders(azahar, "data") {
+    for folder in title_folders(azahar, "data")? {
         files_in(&folder, &mut files)?;
     }
     let mut named: Vec<(String, PathBuf)> = files
@@ -163,26 +183,23 @@ pub fn read_zip(bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
-/// Puts a save zip's files in place of the game's saves. Installed games stay; a zip with
-/// anything other than saves changes nothing.
-pub fn unpack(azahar: &Path, bytes: &[u8]) -> io::Result<()> {
-    let files = read_zip(bytes)?;
-    for folder in title_folders(azahar, "data") {
-        std::fs::remove_dir_all(folder)?;
-    }
-    for (name, body) in files {
-        let path = azahar.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, body)?;
-    }
-    Ok(())
+/// What a save zip's files replace: the game's saves, all of them. Installed games stay.
+pub fn targets(azahar: &Path, files: Vec<(String, Vec<u8>)>) -> io::Result<Vec<Target>> {
+    let live = title_folders(azahar, "data")?;
+    Ok(crate::swap::folders(
+        azahar,
+        live,
+        files,
+        |name| match name.split('/').nth(4) {
+            Some("extdata") => 5,
+            _ => 8,
+        },
+    ))
 }
 
 /// Removes the games Azahar installed from CIAs, keeping their saves.
 pub fn remove_installed(azahar: &Path) -> io::Result<()> {
-    for folder in title_folders(azahar, "content") {
+    for folder in title_folders(azahar, "content")? {
         std::fs::remove_dir_all(folder)?;
     }
     Ok(())
@@ -212,6 +229,10 @@ mod tests {
     const EXTDATA: &str = "sdmc/Nintendo 3DS/0000/0000/extdata/00000000/0000055d/00000000/00000001";
     const INSTALLED: &str =
         "sdmc/Nintendo 3DS/0000/0000/title/00040000/00055d00/content/00000000.app";
+
+    fn unpack(azahar: &Path, zip: &[u8]) -> io::Result<()> {
+        crate::swap::replace(azahar, &targets(azahar, read_zip(zip)?)?)
+    }
 
     fn put(root: &Path, name: &str, body: &[u8]) {
         let path = root.join(name);

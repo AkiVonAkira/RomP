@@ -1,8 +1,10 @@
 use crate::romm::client::{Client, Error, SaveUpload};
-use crate::store::InGameSaveRecord;
+use crate::store::{InGameSaveRecord, Store};
+use crate::swap::{New, Target};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn md5_hex(bytes: &[u8]) -> String {
@@ -17,6 +19,14 @@ pub fn md5_hex(bytes: &[u8]) -> String {
 /// matches RomM's however the zip was packed.
 pub fn content_hash(bytes: &[u8]) -> String {
     zip_hash(bytes).unwrap_or_else(|| md5_hex(bytes))
+}
+
+/// Whether RomM's hash of a file is of these bytes. It hashes a file that only ends with a zip
+/// as plain bytes.
+pub fn has_hash(bytes: &[u8], hash: &str) -> bool {
+    [content_hash(bytes), md5_hex(bytes)]
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(hash))
 }
 
 fn zip_hash(bytes: &[u8]) -> Option<String> {
@@ -93,22 +103,24 @@ fn prune_backups(dir: &Path) {
 }
 
 pub fn backup_bytes(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    let target = new_backup_dir(dir)?.join(name);
-    std::fs::write(&target, bytes)?;
+    let folder = new_backup_dir(dir)?;
+    let target = folder.join(name);
+    crate::swap::write(&target, bytes).inspect_err(|_| {
+        // Half a backup would count as one of those kept.
+        let _ = std::fs::remove_dir_all(&folder);
+    })?;
     prune_backups(dir);
     Ok(target)
 }
 
+/// Copies a file to the backups, or does nothing when there is none.
 pub fn backup(dir: &Path, file: &str) -> io::Result<Option<PathBuf>> {
-    let source = dir.join(file);
-    if !source.exists() {
-        return Ok(None);
+    let name = file.rsplit('/').next().unwrap_or(file);
+    match std::fs::read(dir.join(file)) {
+        Ok(bytes) => backup_bytes(dir, name, &bytes).map(Some),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
-    let name = Path::new(file).file_name().unwrap_or(file.as_ref());
-    let target = new_backup_dir(dir)?.join(name);
-    std::fs::copy(&source, &target)?;
-    prune_backups(dir);
-    Ok(Some(target))
 }
 
 fn newest(saves: Vec<crate::romm::types::RemoteSave>) -> Option<crate::romm::types::RemoteSave> {
@@ -149,7 +161,7 @@ pub fn adopt_desmume_saves(dir: &Path) -> io::Result<()> {
     saves.sort();
     let (_, newest) = saves.last().expect("a save");
     let sram = dir.join(SRAM_FILE);
-    if !sram.exists() {
+    if !sram.try_exists()? {
         let bytes = std::fs::read(newest)?;
         replace_file(&sram, without_desmume_footer(&bytes))?;
     }
@@ -182,22 +194,17 @@ pub fn set_aside_auto_state(dir: &Path) -> io::Result<()> {
 }
 
 pub fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = stage_file(path, bytes)?;
-    std::fs::rename(tmp, path)
-}
-
-fn stage_file(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let tmp = path.with_extension(format!(
         "{}-{}.tmp",
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::write(&tmp, bytes)?;
-    Ok(tmp)
+    crate::swap::write(&tmp, bytes)
+        .and_then(|()| crate::swap::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 fn clean(part: &str) -> String {
@@ -269,6 +276,8 @@ pub struct GameSaves {
     pub platform_slug: String,
     /// Saves an external program keeps outside `dir`, packed into `save_file` to sync.
     pub folder: Option<crate::title_saves::Folder>,
+    /// The sign-in `rom_id` is from (`Store::library`), as another server's games have the same ids.
+    pub library: u64,
 }
 
 /// The name a file a game was started with gives its saves: the file name without extension,
@@ -296,13 +305,25 @@ pub fn variant_of(file: &str) -> String {
     }
 }
 
-/// Makes the folder a game's in-game save goes in, as ARMSX2 won't make its memory card's: the
-/// game then finds no card inserted, and has nothing to save to.
-pub fn make_save_folder(game: &GameSaves) -> std::io::Result<()> {
-    match game.dir.join(&game.save_file).parent() {
+/// Makes a game's saves ready for its emulator. A game must not start when this fails: its save
+/// may still be half replaced. Makes the folder the in-game save goes in too, as ARMSX2 won't
+/// make its memory card's: the game then finds no card inserted, and has nothing to save to.
+pub fn make_save_folder(game: &GameSaves) -> io::Result<()> {
+    let _held = hold();
+    crate::swap::recover(&game.dir)?;
+    match game.sram_path().parent() {
         Some(folder) => std::fs::create_dir_all(folder),
         None => Ok(()),
     }
+}
+
+/// Held while saves are read or replaced: reading packs a folder save, and would pack a folder
+/// that is only half replaced.
+fn hold() -> MutexGuard<'static, ()> {
+    static SAVES: Mutex<()> = Mutex::new(());
+    SAVES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The file a core keeps its in-game saves in, relative to the game's save folder, and the
@@ -349,6 +370,12 @@ pub fn in_game_save(core_id: &str, dir: &Path, rom: Option<&Path>) -> (String, S
 /// The in-game save as it is now. Folder saves are packed from their folders
 /// first, so a game played since the last sync is seen.
 pub(crate) fn read_save(game: &GameSaves) -> io::Result<Vec<u8>> {
+    let _held = hold();
+    read_held(game)
+}
+
+fn read_held(game: &GameSaves) -> io::Result<Vec<u8>> {
+    crate::swap::recover(&game.dir)?;
     if game.save_emulator == "azahar" {
         crate::azahar_saves::pack_into(
             &game.dir.join(crate::azahar_saves::FOLDER),
@@ -362,6 +389,22 @@ pub(crate) fn read_save(game: &GameSaves) -> io::Result<Vec<u8>> {
         folder.pack_into(&game.sram_path())?;
     }
     std::fs::read(game.sram_path())
+}
+
+/// What was read, or None when there is nothing there. A file that is there but can't be read
+/// must not look absent, or RomM's would replace it.
+pub(crate) fn present(
+    game: &GameSaves,
+    read: io::Result<Vec<u8>>,
+) -> Result<Option<Vec<u8>>, Error> {
+    match read {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Refused(format!(
+            "could not read {}'s saves: {e}",
+            game.title
+        ))),
+    }
 }
 
 /// PS2 memory cards at the top of a save folder, newest first.
@@ -506,6 +549,11 @@ impl GameSaves {
         self.dir.join(&self.save_file)
     }
 
+    /// The save file's name, which a backup of it has.
+    fn save_name(&self) -> &str {
+        self.save_file.rsplit('/').next().unwrap_or(&self.save_file)
+    }
+
     pub(crate) fn remote_sram_name(&self) -> String {
         // Argosy tells its DOS save apart from others by the game file's name.
         if let Some(stem) = self.save_file.strip_suffix(DOS_SAVE) {
@@ -569,6 +617,7 @@ pub struct OtherSave {
     pub emulator: String,
     /// Unix seconds.
     pub at: i64,
+    pub hash: Option<String>,
 }
 
 pub fn in_game_save_status(
@@ -630,6 +679,7 @@ pub fn server_saves(
                 .clone()
                 .unwrap_or_else(|| tr::tr!("another emulator")),
             at: at(s).unwrap_or(0) / 1000,
+            hash: s.content_hash.clone(),
         });
     ServerSaves {
         ours: server.iter().any(|s| owns(emulator, s.emulator.as_deref())),
@@ -746,6 +796,7 @@ pub async fn other_save_bytes(
     platform_slug: &str,
     core: &str,
     save_id: i64,
+    hash: Option<&str>,
 ) -> Result<Option<Vec<u8>>, Error> {
     if SAVES_ROMM_CONVERTS.contains(&platform_slug)
         && client
@@ -770,19 +821,48 @@ pub async fn other_save_bytes(
             Err(e) => return Err(e),
         }
     }
-    let bytes = client.download_save(save_id, device_id, None).await?;
+    let bytes = client.download_save(save_id, device_id, None, hash).await?;
     Ok(adapt_other_save(platform_slug, bytes))
 }
 
-/// Remembers the save when a sync left it matching RomM's.
-pub fn remember_outcome(
-    store: &std::sync::Mutex<crate::store::Store>,
+/// Writes what a sync did. Nothing is written once the player has signed out, as the ids then
+/// belong to another server's games.
+pub(crate) fn record<T: Default>(
+    store: &Mutex<Store>,
     game: &GameSaves,
-    outcome: &SramOutcome,
-) {
-    if !matches!(outcome, SramOutcome::Conflict(_) | SramOutcome::Unreadable) {
-        remember_synced(store, game);
+    write: impl FnOnce(&mut Store) -> T,
+) -> T {
+    let mut store = store.lock().unwrap();
+    if store.library() == game.library {
+        write(&mut store)
+    } else {
+        T::default()
     }
+}
+
+/// Remembers the in-game save RomM and this computer both have, by the hash of the bytes that
+/// were sent or put in place. The file may have changed since, which is for the next sync.
+fn record_save(store: &Mutex<Store>, game: &GameSaves, md5: &str) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    record(store, game, |store| {
+        store.set_in_game_save_record(game.rom_id, game.record_variant(), md5, now);
+    });
+}
+
+/// Forgets that this game's save was in step with RomM's, for one that may be half written. When
+/// they differ, the next sync then asks which to keep instead of sending this one.
+pub fn forget_synced(store: &Mutex<Store>, game: &GameSaves) {
+    let (rom_id, variant, emulator) = (game.rom_id, game.record_variant(), &game.save_emulator);
+    record(store, game, |store| {
+        store.delete_in_game_save_record(rom_id, variant);
+        if let Some(mut held) = store.channel_record(rom_id, variant, emulator) {
+            held.held_save_hash = None;
+            held.local_save_hash = None;
+            store.set_channel_record(rom_id, variant, emulator, &held);
+        }
+    });
 }
 
 /// The server's saves RomP would sync: RomM offers a device only those under its emulator.
@@ -831,57 +911,53 @@ pub fn local_md5(game: &GameSaves) -> Option<String> {
         .map(|b| content_hash(&b))
 }
 
-/// Remembers the in-game save as it is now as the one that matches RomM's.
-pub fn remember_synced(store: &std::sync::Mutex<crate::store::Store>, game: &GameSaves) {
-    let Some(md5) = local_md5(game) else { return };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    store
-        .lock()
-        .unwrap()
-        .set_in_game_save_record(game.rom_id, game.record_variant(), &md5, now);
-}
-
 async fn upload_sram(
     client: &Client,
+    store: &Mutex<Store>,
     device_id: &str,
     game: &GameSaves,
     bytes: Vec<u8>,
-    session_id: Option<i64>,
     overwrite: bool,
 ) -> Result<(), Error> {
     let name = game.remote_sram_name();
+    let hash = content_hash(&bytes);
     client
         .upload_save(SaveUpload {
             rom_id: game.rom_id,
             slot: game.sram_slot(),
             emulator: &game.save_emulator,
             device_id,
-            session_id,
+            session_id: None,
             overwrite,
             file_name: &name,
             bytes,
         })
-        .await
-        .map(|_| ())
+        .await?;
+    record_save(store, game, &hash);
+    Ok(())
 }
 
-/// Downloads a save, puts it in place, then tells RomM this device holds it. Only RomM 5.4
-/// takes the confirmation, and missing it changes nothing here, so a failure is only logged.
+/// Downloads a save, puts it in place of `seen`, then tells RomM this device holds it. Only RomM
+/// 5.4 takes the confirmation, and missing it changes nothing here, so a failure is only logged.
 async fn download_into(
     client: &Client,
+    store: &Mutex<Store>,
     device_id: &str,
     game: &GameSaves,
-    save_id: i64,
+    save: &crate::romm::types::RemoteSave,
+    seen: Option<&[u8]>,
 ) -> Result<SramOutcome, Error> {
-    let bytes = client.download_save(save_id, device_id, None).await?;
-    let outcome = install_download(game, &bytes)?;
+    let bytes = client
+        .download_save(save.id, device_id, None, save.content_hash.as_deref())
+        .await?;
+    let outcome = install_download(game, &bytes, seen)?;
     if !matches!(outcome, SramOutcome::Downloaded { .. }) {
         return Ok(outcome);
     }
+    let hash = content_hash(&bytes);
+    record_save(store, game, &hash);
     if let Err(e) = client
-        .confirm_save_download(save_id, device_id, &content_hash(&bytes))
+        .confirm_save_download(save.id, device_id, &hash)
         .await
     {
         tracing::debug!("RomM didn't take the download confirmation: {e}");
@@ -889,8 +965,30 @@ async fn download_into(
     Ok(outcome)
 }
 
+/// Whether a download may replace what is here: what the sync decided on must still be here, and
+/// nothing is no replacement for something.
+fn may_replace(here: Option<&[u8]>, seen: Option<&[u8]>, new: &[u8]) -> Result<(), Error> {
+    if here != seen {
+        return Err(Error::Refused(
+            "the save on this computer changed while it was syncing".into(),
+        ));
+    }
+    if new.is_empty() && here.is_some_and(|here| !here.is_empty()) {
+        return Err(Error::Refused("the server sent an empty save".into()));
+    }
+    Ok(())
+}
+
+/// The one way a save from RomM takes the place of `seen`, the save here. The save file, the
+/// folders it is packed from and the resume state, which the old save made, change together or
+/// not at all, after a fresh backup.
+///
 /// A PlayStation card of another size reads as a blank one, so the card here is kept instead.
-pub fn install_download(game: &GameSaves, bytes: &[u8]) -> Result<SramOutcome, Error> {
+pub fn install_download(
+    game: &GameSaves,
+    bytes: &[u8],
+    seen: Option<&[u8]>,
+) -> Result<SramOutcome, Error> {
     if PSX_CARD_EMULATORS.contains(&game.save_emulator.as_str()) && bytes.len() != PS1_CARD_BYTES {
         tracing::warn!(
             "{}'s memory card on RomM is {} bytes, not a PlayStation card's {PS1_CARD_BYTES}",
@@ -899,79 +997,88 @@ pub fn install_download(game: &GameSaves, bytes: &[u8]) -> Result<SramOutcome, E
         );
         return Ok(SramOutcome::Unreadable);
     }
-    let io_err = |e: io::Error| Error::Decode(format!("could not write the save: {e}"));
-    let azahar =
-        (game.save_emulator == "azahar").then(|| game.dir.join(crate::azahar_saves::FOLDER));
-    if azahar.is_some() {
-        crate::azahar_saves::read_zip(bytes)
-            .map_err(|e| Error::Decode(format!("the 3DS save from RomM can't be used: {e}")))?;
-        let _ = read_save(game);
+    let _held = hold();
+    let here = present(game, read_held(game))?;
+    may_replace(here.as_deref(), seen, bytes)?;
+    let unusable = |e: io::Error| {
+        Error::Decode(format!(
+            "the {} save from RomM can't be used: {e}",
+            game.save_emulator
+        ))
+    };
+    let io_err = |e: io::Error| Error::Refused(format!("could not write the save: {e}"));
+    let mut targets = vec![Target {
+        path: game.sram_path(),
+        new: New::File(bytes.to_vec()),
+    }];
+    if game.save_emulator == "azahar" {
+        let files = crate::azahar_saves::read_zip(bytes).map_err(unusable)?;
+        if files.is_empty() && here.is_some() {
+            return Err(Error::Refused("the server sent an empty save".into()));
+        }
+        let root = game.dir.join(crate::azahar_saves::FOLDER);
+        targets.extend(crate::azahar_saves::targets(&root, files).map_err(io_err)?);
     }
-    let titles = crate::title_saves::layout(&game.save_emulator);
-    if let Some(layout) = titles {
-        layout.read_zip(bytes).map_err(|e| {
-            Error::Decode(format!(
-                "the {} save from RomM can't be used: {e}",
-                game.save_emulator
-            ))
-        })?;
-        let _ = read_save(game);
-    }
-    if let Some(folder) = &game.folder {
-        folder.read_zip(bytes).map_err(|e| {
-            Error::Decode(format!(
-                "the {} save from RomM can't be used: {e}",
-                game.save_emulator
-            ))
-        })?;
-        let _ = read_save(game);
-    }
-    let backup = backup(&game.dir, &game.save_file).map_err(io_err)?;
-    install_save(game, bytes).map_err(io_err)?;
-    if let Some(azahar) = azahar {
-        crate::azahar_saves::unpack(&azahar, bytes).map_err(io_err)?;
-    }
-    if let Some(layout) = titles {
-        layout
-            .unpack(&game.dir.join(layout.folder), bytes)
-            .map_err(io_err)?;
+    if let Some(layout) = crate::title_saves::layout(&game.save_emulator) {
+        let files = layout.read_zip(bytes).map_err(unusable)?;
+        let root = game.dir.join(layout.folder);
+        targets.extend(layout.targets(&root, files).map_err(io_err)?);
     }
     if let Some(folder) = &game.folder {
-        folder.unpack(bytes).map_err(io_err)?;
+        let files = folder.read_zip(bytes).map_err(unusable)?;
+        targets.extend(folder.targets(files).map_err(io_err)?);
     }
-    Ok(SramOutcome::Downloaded { backup })
+    let states = game.states_dir();
+    let backup_path = here
+        .map(|here| backup_bytes(&game.dir, game.save_name(), &here))
+        .transpose()
+        .map_err(io_err)?;
+    if backup(&states, AUTO_STATE).map_err(io_err)?.is_some() {
+        targets.push(Target {
+            path: states.join(AUTO_STATE),
+            new: New::Nothing,
+        });
+    }
+    crate::swap::replace(&game.dir, &targets).map_err(io_err)?;
+    Ok(SramOutcome::Downloaded {
+        backup: backup_path,
+    })
 }
 
-// An interrupted install must never leave the old resume state over the new save.
-fn install_save(game: &GameSaves, bytes: &[u8]) -> io::Result<()> {
-    let save = game.sram_path();
-    let tmp = stage_file(&save, bytes)?;
+/// The one way a state from RomM, or its absence, takes the place of `seen`, the state here,
+/// which is kept as a backup.
+pub(crate) fn install_state(
+    game: &GameSaves,
+    slot: &str,
+    new: Option<(&[u8], Option<Vec<u8>>)>,
+    seen: Option<&[u8]>,
+) -> Result<(), Error> {
+    let io_err = |e: io::Error| Error::Refused(format!("could not write a save state: {e}"));
     let dir = game.states_dir();
-    let auto = dir.join(AUTO_STATE);
-    let install = || {
-        let resume = if auto.try_exists()? {
-            let path = new_backup_dir(&dir)?.join(AUTO_STATE);
-            std::fs::rename(&auto, &path)?;
-            Some(path)
-        } else {
+    let file = format!("{slot}.state");
+    let (path, picture_path) = (dir.join(&file), dir.join(format!("{slot}.png")));
+    let here = present(game, std::fs::read(&path))?;
+    may_replace(
+        here.as_deref(),
+        seen,
+        new.as_ref().map_or(b"-", |(b, _)| *b),
+    )?;
+    backup(&dir, &file).map_err(io_err)?;
+    let picture = match new {
+        Some((bytes, picture)) => {
+            replace_file(&path, bytes).map_err(io_err)?;
+            picture
+        }
+        None => {
+            crate::swap::remove(&path).map_err(io_err)?;
             None
-        };
-        if let Err(e) = std::fs::rename(&tmp, &save) {
-            if let Some(path) = resume {
-                std::fs::rename(path, auto)?;
-            }
-            return Err(e);
         }
-        if resume.is_some() {
-            prune_backups(&dir);
-        }
-        Ok(())
     };
-    let result = install();
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
+    match picture {
+        Some(png) => replace_file(&picture_path, &png),
+        None => crate::swap::remove(&picture_path),
     }
-    result
+    .map_err(io_err)
 }
 
 /// What a sync does with a game's in-game save.
@@ -1002,23 +1109,24 @@ pub fn sram_action(
     }
 }
 
-/// Syncs a game's in-game save with RomP's newest on RomM, given the one last synced.
+/// Syncs a game's in-game save with RomP's newest on RomM, and records what the two then share.
 pub async fn sync_sram(
     client: &Client,
+    store: &Mutex<Store>,
     device_id: &str,
     game: &GameSaves,
-    last_synced: Option<&InGameSaveRecord>,
 ) -> Result<SramOutcome, Error> {
-    let local = read_save(game).ok();
+    let last_synced = store
+        .lock()
+        .unwrap()
+        .in_game_save_record(game.rom_id, game.record_variant());
+    let local = present(game, read_save(game))?;
     let local_md5 = local.as_deref().map(content_hash);
-    let listed = client
-        .list_saves(game.rom_id, game.sram_slot(), device_id)
-        .await?;
-    let server = newest(for_emulator(listed, &game.save_emulator));
+    let server = newest_sram(client, device_id, game).await?;
     let action = sram_action(
         local_md5.as_deref(),
         server.as_ref().map(|s| s.content_hash.as_deref()),
-        last_synced.map(|r| r.md5.as_str()),
+        last_synced.as_ref().map(|r| r.md5.as_str()),
     );
     tracing::info!(
         rom_id = game.rom_id,
@@ -1035,47 +1143,63 @@ pub async fn sync_sram(
     };
     match (action, local, server) {
         (SramAction::Upload, Some(bytes), server) => {
-            match upload_sram(client, device_id, game, bytes, None, false).await {
+            match upload_sram(client, store, device_id, game, bytes, false).await {
                 Ok(()) => Ok(SramOutcome::Uploaded),
                 Err(Error::Conflict) => Ok(conflict(server)),
                 Err(e) => Err(e),
             }
         }
-        (SramAction::Download, _, Some(server)) => {
-            download_into(client, device_id, game, server.id).await
+        (SramAction::Download, local, Some(server)) => {
+            download_into(client, store, device_id, game, &server, local.as_deref()).await
         }
         (SramAction::Ask, _, server) => Ok(conflict(server)),
-        _ => Ok(SramOutcome::InSync),
+        _ => {
+            if let Some(md5) = local_md5 {
+                record_save(store, game, &md5);
+            }
+            Ok(SramOutcome::InSync)
+        }
     }
+}
+
+async fn newest_sram(
+    client: &Client,
+    device_id: &str,
+    game: &GameSaves,
+) -> Result<Option<crate::romm::types::RemoteSave>, Error> {
+    let listed = client
+        .list_saves(game.rom_id, game.sram_slot(), device_id)
+        .await?;
+    Ok(newest(for_emulator(listed, &game.save_emulator)))
 }
 
 pub async fn resolve_sram(
     client: &Client,
+    store: &Mutex<Store>,
     device_id: &str,
     game: &GameSaves,
-    conflict: &SramConflict,
     keep: Keep,
 ) -> Result<SramOutcome, Error> {
+    let local = present(game, read_save(game))?;
+    let server = newest_sram(client, device_id, game).await?;
     match keep {
         Keep::Local => {
-            let bytes = read_save(game)
-                .map_err(|e| Error::Decode(format!("could not read the save: {e}")))?;
-            upload_sram(client, device_id, game, bytes, None, true).await?;
+            let bytes = local.ok_or_else(|| Error::Refused("no save here to keep".into()))?;
+            if let Some(save) = server {
+                let theirs = client
+                    .download_save(save.id, device_id, None, save.content_hash.as_deref())
+                    .await?;
+                let name = format!("server-{}", game.save_name());
+                backup_bytes(&game.dir, &name, &theirs).map_err(|e| {
+                    Error::Refused(format!("could not back up the server's save: {e}"))
+                })?;
+            }
+            upload_sram(client, store, device_id, game, bytes, true).await?;
             Ok(SramOutcome::Uploaded)
         }
         Keep::Server => {
-            let save_id = match conflict.save_id {
-                Some(id) => id,
-                None => newest(for_emulator(
-                    client
-                        .list_saves(game.rom_id, game.sram_slot(), device_id)
-                        .await?,
-                    &game.save_emulator,
-                ))
-                .map(|s| s.id)
-                .ok_or_else(|| Error::Decode("no server save to use".into()))?,
-            };
-            download_into(client, device_id, game, save_id).await
+            let save = server.ok_or_else(|| Error::Decode("no server save to use".into()))?;
+            download_into(client, store, device_id, game, &save, local.as_deref()).await
         }
     }
 }
@@ -1125,15 +1249,20 @@ pub fn games_with_saves(server_saves: &Path) -> Vec<i64> {
         .collect()
 }
 
+/// Queues every save kept for a server for its next sync, as after signing in: what was not sent
+/// before signing out is still there. The library may be empty until its own sync, and a save
+/// whose game it doesn't have waits.
+pub fn queue_saves(store: &mut Store, server_saves: &Path) {
+    for id in games_with_saves(server_saves) {
+        store.add_pending(id);
+    }
+}
+
 /// Stands in for a state's checksum once it's deleted here, until RomM's copy is deleted too.
 pub const DELETED: &str = "deleted";
 
 /// Deletes a save state and its picture, keeping a backup, and marks it for deleting on RomM.
-pub fn delete_state(
-    store: &std::sync::Mutex<crate::store::Store>,
-    game: &GameSaves,
-    slot: &str,
-) -> io::Result<()> {
+pub fn delete_state(store: &Mutex<Store>, game: &GameSaves, slot: &str) -> io::Result<()> {
     let dir = &game.states_dir();
     let rom_id = game.rom_id;
     let file = format!("{slot}.state");
@@ -1270,7 +1399,7 @@ async fn remove_superseded(
 
 pub async fn sync_states(
     client: &Client,
-    store: &std::sync::Mutex<crate::store::Store>,
+    store: &Mutex<Store>,
     game: &GameSaves,
     device_id: Option<&str>,
 ) -> Result<StateReport, Error> {
@@ -1282,7 +1411,7 @@ pub async fn sync_states(
         let file = format!("{slot}.state");
         let path = dir.join(&file);
         let server = game.server_state(&remote, slot);
-        let local = std::fs::read(&path).ok();
+        let local = present(game, std::fs::read(&path))?;
         let key = game.state_key(slot);
         let record = store.lock().unwrap().state_record(game.rom_id, &key);
         if let Some(deleted) = record
@@ -1310,7 +1439,7 @@ pub async fn sync_states(
                 None => true,
             };
             if forget {
-                store.lock().unwrap().delete_state_record(game.rom_id, &key);
+                self::record(store, game, |s| s.delete_state_record(game.rom_id, &key));
                 continue;
             }
         }
@@ -1325,10 +1454,9 @@ pub async fn sync_states(
                 remote_updated_at: Some(srv.updated_at.clone()),
             };
             if record.as_ref() != Some(&same) {
-                store
-                    .lock()
-                    .unwrap()
-                    .set_state_record(game.rom_id, &key, &same);
+                self::record(store, game, |s| {
+                    s.set_state_record(game.rom_id, &key, &same);
+                });
             }
             continue;
         }
@@ -1351,7 +1479,9 @@ pub async fn sync_states(
         };
         let recorded = if upload {
             if let Some(srv) = server.filter(|_| remote_changed) {
-                let bytes = client.download_state(srv.id).await?;
+                let bytes = client
+                    .download_state(srv.id, srv.content_hash.as_deref())
+                    .await?;
                 backup_bytes(&dir, &format!("server-{file}"), &bytes).map_err(io_err)?;
             }
             let bytes = local.expect("local state to upload");
@@ -1436,20 +1566,14 @@ pub async fn sync_states(
             }
         } else {
             let srv = server.expect("remote state to download");
-            let bytes = client.download_state(srv.id).await?;
-            backup(&dir, &file).map_err(io_err)?;
-            replace_file(&path, &bytes).map_err(io_err)?;
-            let picture_path = dir.join(format!("{slot}.png"));
+            let bytes = client
+                .download_state(srv.id, srv.content_hash.as_deref())
+                .await?;
             let picture = match &srv.screenshot {
                 Some(shot) => client.download_screenshot(shot.id).await.ok(),
                 None => None,
             };
-            match picture {
-                Some(png) => replace_file(&picture_path, &png).map_err(io_err)?,
-                None => {
-                    let _ = std::fs::remove_file(&picture_path);
-                }
-            }
+            install_state(game, slot, Some((&bytes, picture)), local.as_deref())?;
             report.downloaded += 1;
             crate::store::StateRecord {
                 local_md5: md5_hex(&bytes),
@@ -1457,10 +1581,9 @@ pub async fn sync_states(
                 remote_updated_at: Some(srv.updated_at.clone()),
             }
         };
-        store
-            .lock()
-            .unwrap()
-            .set_state_record(game.rom_id, &key, &recorded);
+        self::record(store, game, |s| {
+            s.set_state_record(game.rom_id, &key, &recorded);
+        });
         // Only a state this device has just put up is known to be newer than its own older
         // ones: a state that won by ranking may have won on another device's clock.
         if upload {
@@ -1473,6 +1596,20 @@ pub async fn sync_states(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Installs over whatever is here now.
+    fn install(game: &GameSaves, bytes: &[u8]) -> Result<SramOutcome, Error> {
+        install_download(game, bytes, read_save(game).ok().as_deref())
+    }
+
+    /// A store in which a game's in-game save was last synced as `last`.
+    fn synced_store(last: Option<&InGameSaveRecord>) -> Mutex<Store> {
+        let mut store = Store::open_in_memory().unwrap();
+        if let Some(last) = last {
+            store.set_in_game_save_record(5, "", &last.md5, last.synced_at);
+        }
+        Mutex::new(store)
+    }
 
     fn state_game(dir: &Path, variant: Option<&str>, states_core: Option<&str>) -> GameSaves {
         GameSaves {
@@ -1491,6 +1628,7 @@ mod tests {
             platform_slug: String::new(),
             folder: None,
             channel_file_name: None,
+            library: 0,
         }
     }
 
@@ -1501,7 +1639,7 @@ mod tests {
         let auto = game.states_dir().join(AUTO_STATE);
         std::fs::write(&auto, b"resume").unwrap();
         std::fs::create_dir_all(game.sram_path()).unwrap();
-        assert!(install_save(&game, b"server").is_err());
+        assert!(install(&game, &vec![2; PS1_CARD_BYTES]).is_err());
         assert_eq!(std::fs::read(auto).unwrap(), b"resume");
     }
 
@@ -1512,10 +1650,10 @@ mod tests {
         game.save_emulator = "swanstation".into();
         let card = dir.path().join(&game.save_file);
         std::fs::write(&card, b"mine").unwrap();
-        let outcome = install_download(&game, &[1; 1000]).unwrap();
+        let outcome = install(&game, &[1; 1000]).unwrap();
         assert_eq!(outcome, SramOutcome::Unreadable);
         assert_eq!(std::fs::read(&card).unwrap(), b"mine");
-        let outcome = install_download(&game, &vec![2; PS1_CARD_BYTES]).unwrap();
+        let outcome = install(&game, &vec![2; PS1_CARD_BYTES]).unwrap();
         assert!(matches!(outcome, SramOutcome::Downloaded { .. }));
         assert_eq!(std::fs::read(&card).unwrap(), vec![2; PS1_CARD_BYTES]);
     }
@@ -1723,6 +1861,7 @@ mod tests {
             id: 6,
             emulator: "GBA".into(),
             at: 50,
+            hash: None,
         };
         let theirs = ServerSaves {
             ours: false,
@@ -1785,7 +1924,8 @@ mod tests {
             Some(OtherSave {
                 id: 8,
                 emulator: "vba-m".into(),
-                at: 1_790_326_800
+                at: 1_790_326_800,
+                hash: None,
             })
         );
         let with_ours = [
@@ -1800,7 +1940,8 @@ mod tests {
             Some(OtherSave {
                 id: 9,
                 emulator: "another emulator".into(),
-                at: 1_790_758_800
+                at: 1_790_758_800,
+                hash: None,
             })
         );
         assert_eq!(server_saves(&server, "n64", "mupen64plus_next").other, None);
@@ -1899,36 +2040,6 @@ mod tests {
         );
         assert_eq!(matching_server_save("old", &server), None);
         assert_eq!(matching_server_save("abc", &[]), None);
-    }
-
-    #[test]
-    fn a_synced_save_is_remembered_as_it_is_now() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = std::sync::Mutex::new(crate::store::Store::open_in_memory().unwrap());
-        let game = GameSaves {
-            rom_id: 5,
-            dir: dir.path().to_path_buf(),
-            title: "Zelda".into(),
-            emulator: "snes9x".into(),
-            save_file: SRAM_FILE.into(),
-            save_emulator: "snes9x".into(),
-            patched: false,
-            playthrough: None,
-            variant: None,
-            states_core: None,
-            state_base: "Zelda".into(),
-            channel_file_id: None,
-            platform_slug: String::new(),
-            folder: None,
-            channel_file_name: None,
-        };
-        remember_synced(&store, &game);
-        assert_eq!(store.lock().unwrap().in_game_save_record(5, ""), None);
-        std::fs::write(dir.path().join(SRAM_FILE), b"save").unwrap();
-        remember_synced(&store, &game);
-        let record = store.lock().unwrap().in_game_save_record(5, "").unwrap();
-        assert_eq!(record.md5, md5_hex(b"save"));
-        assert_eq!(local_md5(&game).as_deref(), Some(record.md5.as_str()));
     }
 
     fn dsv(raw: &[u8]) -> Vec<u8> {
@@ -2242,6 +2353,7 @@ mod tests {
             platform_slug: String::new(),
             folder: None,
             channel_file_name: None,
+            library: 0,
         }
     }
 
@@ -2303,7 +2415,7 @@ mod tests {
         let game = azahar_game(dir.path());
         put(dir.path(), AZAHAR_SAVE, b"old");
         local_md5(&game);
-        install_download(&game, &azahar_zip(b"new")).unwrap();
+        install(&game, &azahar_zip(b"new")).unwrap();
         assert_eq!(std::fs::read(dir.path().join(AZAHAR_SAVE)).unwrap(), b"new");
         assert_eq!(local_md5(&game), Some(content_hash(&azahar_zip(b"new"))));
     }
@@ -2357,7 +2469,7 @@ mod tests {
         let there = tempfile::tempdir().unwrap();
         let other = outside_game(elsewhere.path(), there.path());
         put(there.path(), "0100ABCD12345000/stale.dat", b"stale");
-        install_download(&other, &zip).unwrap();
+        install(&other, &zip).unwrap();
         assert_eq!(
             std::fs::read(there.path().join("0100ABCD12345000/save.dat")).unwrap(),
             b"played"
@@ -2374,7 +2486,7 @@ mod tests {
             z.finish().unwrap();
             out.into_inner()
         };
-        assert!(install_download(&other, &outside).is_err());
+        assert!(install(&other, &outside).is_err());
         assert!(there.path().join("0100ABCD12345000/save.dat").is_file());
     }
 
@@ -2398,6 +2510,7 @@ mod tests {
             platform_slug: String::new(),
             folder: None,
             channel_file_name: None,
+            library: 0,
         }
     }
 
@@ -2436,7 +2549,7 @@ mod tests {
             2
         );
         put(dir.path(), "scummvm/atlantis.s03", b"newer");
-        install_download(&game, &archive).unwrap();
+        install(&game, &archive).unwrap();
         assert!(!dir.path().join("scummvm/atlantis.s03").exists());
         assert_eq!(
             std::fs::read(dir.path().join("scummvm/atlantis.s02")).unwrap(),
@@ -2467,7 +2580,7 @@ mod tests {
         put(dir.path(), path, b"saved");
         let archive = read_save(&game).unwrap();
         put(dir.path(), path, b"changed");
-        install_download(&game, &archive).unwrap();
+        install(&game, &archive).unwrap();
         assert_eq!(std::fs::read(dir.path().join(path)).unwrap(), b"saved");
         assert_eq!(local_md5(&game), Some(content_hash(&archive)));
     }
@@ -2493,7 +2606,7 @@ mod tests {
         let game = vita_game(dir.path());
         put(dir.path(), VITA_SAVE, b"old");
         local_md5(&game);
-        install_download(&game, &vita_zip(b"new")).unwrap();
+        install(&game, &vita_zip(b"new")).unwrap();
         assert_eq!(std::fs::read(dir.path().join(VITA_SAVE)).unwrap(), b"new");
         assert_eq!(local_md5(&game), Some(content_hash(&vita_zip(b"new"))));
     }
@@ -2512,7 +2625,7 @@ mod tests {
         io::Write::write_all(&mut zip, b"from another RomP").unwrap();
         zip.finish().unwrap();
         let theirs = out.into_inner();
-        install_download(&game, &theirs).unwrap();
+        install(&game, &theirs).unwrap();
         assert_eq!(local_md5(&game), Some(content_hash(&theirs)));
     }
 
@@ -2528,7 +2641,7 @@ mod tests {
             .unwrap();
         io::Write::write_all(&mut zip, b"x").unwrap();
         zip.finish().unwrap();
-        assert!(install_download(&game, &out.into_inner()).is_err());
+        assert!(install(&game, &out.into_inner()).is_err());
         assert_eq!(
             std::fs::read(dir.path().join(AZAHAR_SAVE)).unwrap(),
             b"mine"
@@ -2561,6 +2674,7 @@ mod tests {
             platform_slug: String::new(),
             folder: None,
             channel_file_name: None,
+            library: 0,
         };
         assert_eq!(game.remote_sram_name(), "Strike Commander (1993).zip");
     }
@@ -2592,6 +2706,7 @@ mod tests {
             platform_slug: String::new(),
             folder: None,
             channel_file_name: None,
+            library: 0,
         };
         make_save_folder(&card).unwrap();
         assert!(root.path().join("7/pcsx2/memcards").is_dir());
@@ -2612,8 +2727,729 @@ mod tests {
         assert_eq!(ids, [7, 8]);
     }
 
+    /// What must hold whatever breaks: the save here is the old one or the new one, whole, and
+    /// a record names the bytes that were sent or put in place.
+    mod safety {
+        use super::super::*;
+        use super::{
+            azahar_game, content_hash, outside_game, put, synced_store, vita_game, zipped,
+        };
+        use crate::romm::client::tests::base_of;
+        use crate::swap::fault::{self, Kind};
+        use serde_json::json;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        fn plain_game(dir: &Path) -> GameSaves {
+            GameSaves {
+                rom_id: 5,
+                save_file: SRAM_FILE.into(),
+                emulator: "snes9x".into(),
+                save_emulator: "snes9x".into(),
+                ..azahar_game(dir)
+            }
+        }
+
+        /// Every file under a folder but the backups.
+        fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+            let mut found = BTreeMap::new();
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    found.insert(path.clone(), std::fs::read(&path).unwrap());
+                } else if !path.ends_with("backup") {
+                    found.extend(tree(&path));
+                }
+            }
+            found
+        }
+
+        fn backups(dir: &Path) -> Vec<(String, Vec<u8>)> {
+            stamped_backups(dir)
+                .into_iter()
+                .flat_map(|(_, folder)| tree(&folder))
+                .map(|(path, bytes)| {
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    (name, bytes)
+                })
+                .collect()
+        }
+
+        const SAVEDATA: &str = "vita3k/ux0/user/00/savedata";
+        const TITLES: &str = "sdmc/Nintendo 3DS/0000/0000/title/00040000";
+
+        type Setup = fn(&Path) -> GameSaves;
+
+        /// One game of each kind of save, with what is here and what RomM has.
+        fn games() -> [(&'static str, Setup, Vec<u8>); 4] {
+            let titles = |body: &[u8], ids: &[&str]| {
+                let files: Vec<(String, &[u8])> = ids
+                    .iter()
+                    .flat_map(|id| {
+                        ["main", "deep/more"]
+                            .map(|name| (format!("{TITLES}/{id}/data/00000001/{name}"), body))
+                    })
+                    .collect();
+                let files: Vec<(&str, &[u8])> =
+                    files.iter().map(|(n, b)| (n.as_str(), *b)).collect();
+                zipped(&files)
+            };
+            [
+                (
+                    "one file",
+                    |dir| {
+                        put(dir, SRAM_FILE, b"old");
+                        plain_game(dir)
+                    },
+                    b"new".to_vec(),
+                ),
+                (
+                    "3DS titles, one gone and one added",
+                    |dir| {
+                        for id in ["00055d00", "000aaa00"] {
+                            put(
+                                dir,
+                                &format!("Azahar/{TITLES}/{id}/data/00000001/main"),
+                                b"old",
+                            );
+                        }
+                        azahar_game(dir)
+                    },
+                    titles(b"new", &["00055d00", "000bbb00"]),
+                ),
+                (
+                    "Vita titles",
+                    |dir| {
+                        put(dir, &format!("{SAVEDATA}/PCSE00286/a.bin"), b"old");
+                        put(dir, &format!("{SAVEDATA}/PCSE00286/sub/b.bin"), b"old");
+                        vita_game(dir)
+                    },
+                    zipped(&[("ux0/user/00/savedata/PCSE00286/a.bin", b"new")]),
+                ),
+                (
+                    "kept outside RomP",
+                    |dir| {
+                        let nand = dir.join("nand");
+                        put(&nand, "0100ABCD12345000/save.dat", b"old");
+                        put(&nand, "0100ABCD12345000/slot/2.bin", b"old");
+                        put(&nand, "options.ini", b"old");
+                        outside_game(dir, &nand)
+                    },
+                    zipped(&[
+                        ("0100ABCD12345000/save.dat", b"new"),
+                        ("options.ini", b"new"),
+                    ]),
+                ),
+            ]
+        }
+
+        #[test]
+        fn a_save_is_the_old_one_or_the_new_one_wherever_replacing_it_breaks() {
+            for (name, setup, new) in games() {
+                for kind in [Kind::Once, Kind::DiskFull, Kind::Crash] {
+                    let mut steps = 0;
+                    loop {
+                        let dir = tempfile::tempdir().unwrap();
+                        let at = dir.path();
+                        let game = setup(at);
+                        put(at, AUTO_STATE, b"resume");
+                        let seen = read_save(&game).unwrap();
+                        let old = tree(at);
+                        let (result, hit) =
+                            fault::at(steps, kind, || install_download(&game, &new, Some(&seen)));
+                        let here = format!("{name}, {kind:?} after {steps}: {result:?}");
+                        // The next start is cut short as well, at every step.
+                        for again in 0.. {
+                            let (_, hit) =
+                                fault::at(again, Kind::Crash, || make_save_folder(&game));
+                            if !hit {
+                                break;
+                            }
+                        }
+                        let now = tree(at);
+                        if result.is_err() && now == old {
+                            assert_eq!(read_save(&game).unwrap(), seen, "{here}");
+                        } else {
+                            assert!(result.is_ok(), "{here}: {now:?}");
+                            assert_eq!(
+                                content_hash(&read_save(&game).unwrap()),
+                                content_hash(&new),
+                                "{here}"
+                            );
+                            assert!(
+                                now.values().all(|b| b != b"old" && b != b"resume"),
+                                "{here}"
+                            );
+                            assert!(!at.join(AUTO_STATE).exists(), "{here}");
+                            assert!(
+                                backups(at).iter().any(|(_, b)| *b == seen),
+                                "{here}: no backup"
+                            );
+                        }
+                        if !hit {
+                            assert!(result.is_ok(), "{here}");
+                            break;
+                        }
+                        steps += 1;
+                    }
+                    assert!(steps > 5, "{name}: only {steps} steps");
+                }
+            }
+        }
+
+        #[test]
+        fn a_game_does_not_start_on_a_save_that_is_half_replaced() {
+            let dir = tempfile::tempdir().unwrap();
+            let (_, setup, new) = &games()[1];
+            let game = setup(dir.path());
+            let seen = read_save(&game).unwrap();
+            let old = tree(dir.path());
+            for after in 0.. {
+                let _ = fault::at(after, Kind::Crash, || {
+                    install_download(&game, new, Some(&seen))
+                });
+                let aside = |path: &PathBuf| path.to_string_lossy().contains(".romp-old");
+                if tree(dir.path()).keys().any(aside) {
+                    break;
+                }
+                make_save_folder(&game).unwrap();
+            }
+            let (blocked, _) = fault::at(0, Kind::Crash, || make_save_folder(&game));
+            assert!(blocked.is_err(), "the game would start on half a save");
+            let (read, _) = fault::at(0, Kind::Crash, || read_save(&game));
+            assert!(read.is_err(), "half a save would sync");
+            make_save_folder(&game).unwrap();
+            assert_eq!(tree(dir.path()), old);
+        }
+
+        #[test]
+        fn a_state_is_the_old_one_or_the_new_one_wherever_replacing_it_breaks() {
+            for kind in [Kind::Once, Kind::DiskFull, Kind::Crash] {
+                for new in [None, Some(&b"new"[..])] {
+                    for steps in 0.. {
+                        let dir = tempfile::tempdir().unwrap();
+                        let game = plain_game(dir.path());
+                        put(dir.path(), "slot-1.state", b"old");
+                        let (_, hit) = fault::at(steps, kind, || {
+                            let new = new.map(|bytes| (bytes, None));
+                            install_state(&game, "slot-1", new, Some(b"old"))
+                        });
+                        let now = std::fs::read(dir.path().join("slot-1.state")).ok();
+                        assert!(
+                            now.as_deref() == Some(b"old") || now.as_deref() == new,
+                            "{kind:?} after {steps}: {now:?}"
+                        );
+                        if now.as_deref() != Some(b"old") {
+                            assert!(backups(dir.path()).iter().any(|(_, b)| b == b"old"));
+                        }
+                        if !hit {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        fn client(server: &MockServer) -> Client {
+            Client::new(base_of(server, "/")).with_token("t".into())
+        }
+
+        fn remote(id: i64, hash: Option<&str>, emulator: &str) -> serde_json::Value {
+            json!({"id": id, "rom_id": 5, "file_name": "x.srm", "slot": "autosave",
+                   "updated_at": "2026-10-08T09:00:00+00:00", "content_hash": hash,
+                   "emulator": emulator})
+        }
+
+        async fn answers(
+            server: &MockServer,
+            verb: &str,
+            at: &str,
+            answer: impl Fn(&Request) -> ResponseTemplate + Send + Sync + 'static,
+        ) {
+            Mock::given(method(verb))
+                .and(path(at))
+                .respond_with(answer)
+                .mount(server)
+                .await;
+        }
+
+        async fn lists(server: &MockServer, saves: serde_json::Value) {
+            answers(server, "GET", "/api/saves", move |_| {
+                ResponseTemplate::new(200).set_body_json(&saves)
+            })
+            .await;
+        }
+
+        async fn sent(server: &MockServer, verb: &str) -> usize {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|r| r.method.as_str() == verb)
+                .count()
+        }
+
+        fn last(store: &Mutex<Store>) -> Option<String> {
+            let record = store.lock().unwrap().in_game_save_record(5, "");
+            record.map(|r| r.md5)
+        }
+
+        fn synced(bytes: &[u8]) -> Mutex<Store> {
+            synced_store(Some(&InGameSaveRecord {
+                md5: content_hash(bytes),
+                synced_at: 1,
+            }))
+        }
+
+        #[tokio::test]
+        async fn a_save_written_while_it_uploads_is_not_recorded_as_sent() {
+            let server = MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let game = plain_game(dir.path());
+            put(dir.path(), SRAM_FILE, b"sent");
+            lists(&server, json!([])).await;
+            let file = game.sram_path();
+            answers(&server, "POST", "/api/saves", move |_| {
+                std::fs::write(&file, b"played on").unwrap();
+                ResponseTemplate::new(200).set_body_json(remote(1, None, "snes9x"))
+            })
+            .await;
+            let store = synced_store(None);
+            sync_sram(&client(&server), &store, "dev", &game)
+                .await
+                .unwrap();
+            assert_eq!(last(&store), Some(md5_hex(b"sent")));
+            assert_eq!(
+                sram_action(
+                    local_md5(&game).as_deref(),
+                    Some(Some(&md5_hex(b"sent"))),
+                    last(&store).as_deref()
+                ),
+                SramAction::Upload,
+                "what was played on still has to go up"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_save_written_while_romms_comes_down_is_not_replaced() {
+            let server = MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let game = plain_game(dir.path());
+            put(dir.path(), SRAM_FILE, b"old");
+            put(dir.path(), AUTO_STATE, b"resume");
+            lists(&server, json!([remote(4, None, "snes9x")])).await;
+            let file = game.sram_path();
+            answers(&server, "GET", "/api/saves/4/content", move |_| {
+                std::fs::write(&file, b"played on").unwrap();
+                ResponseTemplate::new(200).set_body_bytes(b"theirs".to_vec())
+            })
+            .await;
+            let store = synced(b"old");
+            let result = sync_sram(&client(&server), &store, "dev", &game).await;
+            assert!(matches!(result, Err(Error::Refused(_))), "{result:?}");
+            assert_eq!(std::fs::read(game.sram_path()).unwrap(), b"played on");
+            assert_eq!(
+                std::fs::read(dir.path().join(AUTO_STATE)).unwrap(),
+                b"resume"
+            );
+            assert_eq!(last(&store), Some(md5_hex(b"old")));
+        }
+
+        /// What a server may send in place of a save, and whether RomM gave the save's hash.
+        fn bad_answers() -> Vec<(&'static str, ResponseTemplate, bool)> {
+            let ok = |body: &[u8]| ResponseTemplate::new(200).set_body_bytes(body.to_vec());
+            vec![
+                (
+                    "a sign-in page",
+                    ResponseTemplate::new(200).set_body_raw("<p>Sign in</p>", "text/html"),
+                    false,
+                ),
+                (
+                    "a page with no type",
+                    ok(b"\n<!DOCTYPE html><html></html>"),
+                    false,
+                ),
+                ("nothing", ok(b""), false),
+                ("other bytes", ok(b"the"), true),
+                ("nothing, with a hash", ok(b""), true),
+                ("an error", ResponseTemplate::new(502), true),
+            ]
+        }
+
+        #[tokio::test]
+        async fn a_bad_download_changes_nothing_and_says_so() {
+            for (name, answer, hashed) in bad_answers() {
+                for keep in [None, Some(Keep::Server)] {
+                    let server = MockServer::start().await;
+                    let dir = tempfile::tempdir().unwrap();
+                    let game = plain_game(dir.path());
+                    put(dir.path(), SRAM_FILE, b"old");
+                    put(dir.path(), AUTO_STATE, b"resume");
+                    let before = tree(dir.path());
+                    let hash = hashed.then(|| md5_hex(b"theirs"));
+                    lists(&server, json!([remote(4, hash.as_deref(), "snes9x")])).await;
+                    let answer = answer.clone();
+                    answers(&server, "GET", "/api/saves/4/content", move |_| {
+                        answer.clone()
+                    })
+                    .await;
+                    let store = synced(b"old");
+                    let client = client(&server);
+                    let result = match keep {
+                        None => sync_sram(&client, &store, "dev", &game).await,
+                        Some(keep) => resolve_sram(&client, &store, "dev", &game, keep).await,
+                    };
+                    let error = result.expect_err(name).to_string();
+                    assert!(!error.is_empty(), "{name}");
+                    assert_eq!(tree(dir.path()), before, "{name}");
+                    assert_eq!(backups(dir.path()), [], "{name}");
+                    assert_eq!(last(&store), Some(md5_hex(b"old")), "{name}");
+                    assert_eq!(sent(&server, "POST").await, 0, "{name}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_bad_state_download_changes_nothing_and_says_so() {
+            for (name, answer, hashed) in bad_answers() {
+                let server = MockServer::start().await;
+                let dir = tempfile::tempdir().unwrap();
+                let game = plain_game(dir.path());
+                put(dir.path(), "slot-1.state", b"old");
+                put(dir.path(), "slot-1.png", b"picture");
+                let before = tree(dir.path());
+                let hash = hashed.then(|| md5_hex(b"theirs"));
+                answers(&server, "GET", "/api/states", move |_| {
+                    ResponseTemplate::new(200).set_body_json(json!([{
+                        "id": 9, "rom_id": 5, "emulator": "snes9x", "content_hash": hash,
+                        "file_name": "slot-1.snes9x.1-63.state",
+                        "updated_at": "2026-10-08T09:00:00+00:00"
+                    }]))
+                })
+                .await;
+                answers(&server, "GET", "/api/states/9/content", move |_| {
+                    answer.clone()
+                })
+                .await;
+                let store = synced_store(None);
+                let old = crate::store::StateRecord {
+                    local_md5: md5_hex(b"old"),
+                    remote_id: Some(9),
+                    remote_updated_at: Some("2026-10-01T09:00:00+00:00".into()),
+                };
+                store.lock().unwrap().set_state_record(5, "slot-1", &old);
+                let result = sync_states(&client(&server), &store, &game, None).await;
+                assert!(result.is_err(), "{name}");
+                assert_eq!(tree(dir.path()), before, "{name}");
+                assert_eq!(
+                    store.lock().unwrap().state_record(5, "slot-1"),
+                    Some(old),
+                    "{name}"
+                );
+            }
+        }
+
+        /// A server that answers `requests` requests, then drops the connection halfway through
+        /// each answer.
+        fn dropping(save: &'static [u8], listed: bool, requests: usize) -> Client {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for (n, stream) in listener.incoming().enumerate() {
+                    let mut stream = stream.unwrap();
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 4096];
+                    let ends = |request: &[u8]| {
+                        let text = String::from_utf8_lossy(request).to_ascii_lowercase();
+                        let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                            return false;
+                        };
+                        let length = head
+                            .split_once("content-length: ")
+                            .and_then(|(_, rest)| rest.lines().next()?.trim().parse().ok())
+                            .unwrap_or(0);
+                        request.len() >= head.len() + 4 + length
+                    };
+                    while !ends(&request) {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => request.extend_from_slice(&buffer[..n]),
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let line = request.lines().next().unwrap_or_default();
+                    let hash = md5_hex(save);
+                    let body = if line.contains("/content") {
+                        save.to_vec()
+                    } else if line.starts_with("GET") {
+                        let saves = listed.then(|| remote(4, None, "snes9x"));
+                        serde_json::to_vec(&saves.into_iter().collect::<Vec<_>>()).unwrap()
+                    } else {
+                        serde_json::to_vec(&remote(4, Some(&hash), "snes9x")).unwrap()
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let mut answer = head.into_bytes();
+                    answer.extend(&body);
+                    if n >= requests {
+                        answer.truncate(answer.len() - body.len() / 2 - 1);
+                    }
+                    let _ = stream.write_all(&answer);
+                }
+            });
+            Client::new(url::Url::parse(&base).unwrap()).with_token("t".into())
+        }
+
+        #[tokio::test]
+        async fn a_dropped_connection_leaves_the_save_and_its_record_together() {
+            for (listed, here, there) in
+                [(true, &b"old"[..], &b"theirs"[..]), (false, b"old", b"old")]
+            {
+                for requests in 0..4 {
+                    let dir = tempfile::tempdir().unwrap();
+                    let game = plain_game(dir.path());
+                    put(dir.path(), SRAM_FILE, here);
+                    let store = if listed {
+                        synced(here)
+                    } else {
+                        synced(b"older")
+                    };
+                    let before = last(&store);
+                    let client = dropping(b"theirs", listed, requests);
+                    let result = sync_sram(&client, &store, "dev", &game).await;
+                    let now = std::fs::read(game.sram_path()).unwrap();
+                    let name = format!("listed {listed}, dropped after {requests}: {result:?}");
+                    if result.is_ok() {
+                        assert_eq!(now, there, "{name}");
+                        assert_eq!(last(&store), Some(md5_hex(there)), "{name}");
+                    } else {
+                        assert_eq!(now, here, "{name}");
+                        assert_eq!(last(&store), before, "{name}");
+                    }
+                    assert_eq!(result.is_ok(), requests >= 2, "{name}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_save_that_cant_be_read_never_passes_for_none() {
+            let blocked: [(&str, Setup); 4] = [
+                ("one file", |dir| {
+                    std::fs::create_dir(dir.join(SRAM_FILE)).unwrap();
+                    plain_game(dir)
+                }),
+                ("3DS titles", |dir| {
+                    put(
+                        dir,
+                        "Azahar/sdmc/Nintendo 3DS/0000/0000/title",
+                        b"not a folder",
+                    );
+                    azahar_game(dir)
+                }),
+                ("Vita titles", |dir| {
+                    put(dir, SAVEDATA, b"not a folder");
+                    vita_game(dir)
+                }),
+                ("outside RomP", |dir| {
+                    put(dir, "nand", b"not a folder");
+                    outside_game(dir, &dir.join("nand"))
+                }),
+            ];
+            for (name, setup) in blocked {
+                let server = MockServer::start().await;
+                let dir = tempfile::tempdir().unwrap();
+                let game = GameSaves {
+                    rom_id: 5,
+                    ..setup(dir.path())
+                };
+                let before = tree(dir.path());
+                lists(&server, json!([remote(4, None, &game.save_emulator)])).await;
+                let store = synced(b"old");
+                let client = client(&server);
+                let result = sync_sram(&client, &store, "dev", &game).await;
+                assert!(
+                    matches!(result, Err(Error::Refused(_))),
+                    "{name}: {result:?}"
+                );
+                for keep in [Keep::Server, Keep::Local] {
+                    let result = resolve_sram(&client, &store, "dev", &game, keep).await;
+                    assert!(
+                        matches!(result, Err(Error::Refused(_))),
+                        "{name}: {result:?}"
+                    );
+                }
+                assert!(install_download(&game, b"theirs", None).is_err(), "{name}");
+                assert_eq!(tree(dir.path()), before, "{name}");
+                assert_eq!(last(&store), Some(md5_hex(b"old")), "{name}");
+                let asked = server.received_requests().await.unwrap();
+                assert!(asked.iter().all(|r| r.url.path() == "/api/saves"), "{name}");
+            }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_folder_no_one_may_read_never_passes_for_none() {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let game = vita_game(dir.path());
+            put(dir.path(), &format!("{SAVEDATA}/PCSE00286/a.bin"), b"mine");
+            let title = dir.path().join(SAVEDATA).join("PCSE00286");
+            for folder in [title.clone(), dir.path().join(SAVEDATA)] {
+                let open = folder.metadata().unwrap().permissions();
+                std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let privileged = std::fs::read_dir(&folder).is_ok();
+                let read = read_save(&game);
+                let installed = install_download(&game, b"theirs", None);
+                std::fs::set_permissions(&folder, open).unwrap();
+                if privileged {
+                    return;
+                }
+                assert!(present(&game, read).is_err());
+                assert!(installed.is_err());
+                assert_eq!(std::fs::read(title.join("a.bin")).unwrap(), b"mine");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_state_that_cant_be_read_never_passes_for_none() {
+            let server = MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let game = plain_game(dir.path());
+            std::fs::create_dir(dir.path().join("slot-1.state")).unwrap();
+            answers(&server, "GET", "/api/states", |_| {
+                ResponseTemplate::new(200).set_body_json(json!([]))
+            })
+            .await;
+            let result = sync_states(&client(&server), &synced_store(None), &game, None).await;
+            assert!(matches!(result, Err(Error::Refused(_))), "{result:?}");
+        }
+
+        #[tokio::test]
+        async fn a_sync_that_ends_after_signing_out_records_nothing() {
+            for listed in [false, true] {
+                let server = MockServer::start().await;
+                let dir = tempfile::tempdir().unwrap();
+                let game = plain_game(dir.path());
+                put(dir.path(), SRAM_FILE, b"mine");
+                let store = Arc::new(synced(if listed { b"mine" } else { b"older" }));
+                let saves = if listed {
+                    json!([remote(4, None, "snes9x")])
+                } else {
+                    json!([])
+                };
+                lists(&server, saves).await;
+                let signed_out = store.clone();
+                answers(&server, "GET", "/api/saves/4/content", move |_| {
+                    signed_out.lock().unwrap().clear_library();
+                    ResponseTemplate::new(200).set_body_bytes(b"theirs".to_vec())
+                })
+                .await;
+                let signed_out = store.clone();
+                answers(&server, "POST", "/api/saves", move |_| {
+                    signed_out.lock().unwrap().clear_library();
+                    ResponseTemplate::new(200).set_body_json(remote(1, None, "snes9x"))
+                })
+                .await;
+                sync_sram(&client(&server), &store, "dev", &game)
+                    .await
+                    .unwrap();
+                assert_eq!(last(&store), None, "listed {listed}");
+            }
+        }
+
+        #[tokio::test]
+        async fn keeping_this_computers_save_first_backs_up_romms() {
+            for reachable in [true, false] {
+                let server = MockServer::start().await;
+                let dir = tempfile::tempdir().unwrap();
+                let game = plain_game(dir.path());
+                put(dir.path(), SRAM_FILE, b"mine");
+                let hash = md5_hex(b"theirs");
+                lists(&server, json!([remote(4, Some(&hash), "snes9x")])).await;
+                answers(&server, "GET", "/api/saves/4/content", move |_| {
+                    if reachable {
+                        ResponseTemplate::new(200).set_body_bytes(b"theirs".to_vec())
+                    } else {
+                        ResponseTemplate::new(500)
+                    }
+                })
+                .await;
+                answers(&server, "POST", "/api/saves", |_| {
+                    ResponseTemplate::new(200).set_body_json(remote(1, None, "snes9x"))
+                })
+                .await;
+                let store = synced_store(None);
+                let result =
+                    resolve_sram(&client(&server), &store, "dev", &game, Keep::Local).await;
+                let uploads = sent(&server, "POST").await;
+                if reachable {
+                    assert_eq!(result.unwrap(), SramOutcome::Uploaded);
+                    let kept = ("server-game.srm".to_string(), b"theirs".to_vec());
+                    assert_eq!(backups(dir.path()), [kept]);
+                    assert_eq!(uploads, 1);
+                    assert_eq!(last(&store), Some(md5_hex(b"mine")));
+                } else {
+                    assert!(result.is_err());
+                    assert_eq!(uploads, 0, "RomM's save would be gone without a backup");
+                }
+            }
+        }
+
+        #[test]
+        fn a_save_not_sent_before_signing_out_is_queued_when_signing_in_again() {
+            let saves = tempfile::tempdir().unwrap();
+            put(&saves.path().join("5"), SRAM_FILE, b"not sent");
+            let store = synced(b"older");
+            let mut store = store.lock().unwrap();
+            store.add_pending(5);
+            store.clear_library();
+            assert!(
+                store.pending().is_empty(),
+                "another server may have a game 5"
+            );
+            queue_saves(&mut store, saves.path());
+            assert_eq!(store.pending(), [5]);
+            assert_eq!(store.in_game_save_record(5, ""), None);
+        }
+
+        #[test]
+        fn a_save_marked_as_not_synced_is_asked_about() {
+            let dir = tempfile::tempdir().unwrap();
+            let game = plain_game(dir.path());
+            let store = synced(b"old");
+            store.lock().unwrap().set_channel_record(
+                5,
+                "",
+                "snes9x",
+                &crate::store::ChannelRecord {
+                    channel_id: "c1".into(),
+                    held_save_hash: Some("h".into()),
+                    local_save_hash: Some("h".into()),
+                    ..Default::default()
+                },
+            );
+            forget_synced(&store, &game);
+            assert_eq!(last(&store), None);
+            let held = store
+                .lock()
+                .unwrap()
+                .channel_record(5, "", "snes9x")
+                .unwrap();
+            assert_eq!((held.held_save_hash, held.local_save_hash), (None, None));
+            assert_eq!(
+                sram_action(Some("half"), Some(Some("theirs")), None),
+                SramAction::Ask
+            );
+        }
+    }
+
     mod sram {
         use super::super::*;
+        use super::synced_store;
         use crate::romm::client::tests::base_of;
         use serde_json::json;
         use wiremock::matchers::{method, path, query_param};
@@ -2636,6 +3472,7 @@ mod tests {
                 platform_slug: String::new(),
                 folder: None,
                 channel_file_name: None,
+                library: 0,
             }
         }
 
@@ -2728,6 +3565,24 @@ mod tests {
                 .await;
         }
 
+        async fn sync_sram(
+            client: &Client,
+            device_id: &str,
+            game: &GameSaves,
+            last: Option<&InGameSaveRecord>,
+        ) -> Result<SramOutcome, Error> {
+            super::super::sync_sram(client, &synced_store(last), device_id, game).await
+        }
+
+        async fn resolve_sram(
+            client: &Client,
+            device_id: &str,
+            game: &GameSaves,
+            keep: Keep,
+        ) -> Result<SramOutcome, Error> {
+            super::super::resolve_sram(client, &synced_store(None), device_id, game, keep).await
+        }
+
         fn synced(bytes: &[u8]) -> InGameSaveRecord {
             InGameSaveRecord {
                 md5: md5_hex(bytes),
@@ -2804,7 +3659,7 @@ mod tests {
                 &server,
                 json!([
                     remote(19, "a", "2026-10-01T09:00:00+00:00"),
-                    remote(20, "b", "2026-10-08T09:42:18+00:00"),
+                    remote(20, &md5_hex(b"from romm"), "2026-10-08T09:42:18+00:00"),
                     other(6, "2026-10-09T09:00:00+00:00"),
                 ]),
             )
@@ -2850,7 +3705,7 @@ mod tests {
             let server = MockServer::start().await;
             listed(
                 &server,
-                json!([remote(4, "newer", "2026-10-08T09:00:00+00:00")]),
+                json!([remote(4, &md5_hex(b"new"), "2026-10-08T09:00:00+00:00")]),
             )
             .await;
             content(&server, 4, b"new", 1).await;
@@ -2973,7 +3828,7 @@ mod tests {
             listed(
                 &server,
                 json!([{"id": 4, "rom_id": 5, "file_name": "Zelda.ps2", "slot": "autosave",
-                    "updated_at": "2026-10-08T09:00:00+00:00", "content_hash": "new", "emulator": "pcsx2"}]),
+                    "updated_at": "2026-10-08T09:00:00+00:00", "content_hash": md5_hex(b"new card"), "emulator": "pcsx2"}]),
             )
             .await;
             content(&server, 4, b"new card", 1).await;
@@ -3014,6 +3869,12 @@ mod tests {
         #[tokio::test]
         async fn refused_card_keeps_the_local_game_and_resume() {
             let server = MockServer::start().await;
+            listed(
+                &server,
+                json!([{"id": 7, "rom_id": 5, "file_name": "Zelda.srm", "slot": "autosave",
+                    "updated_at": "2026-10-08T09:00:00+00:00", "emulator": "swanstation"}]),
+            )
+            .await;
             content(&server, 7, b"wrong size", 1).await;
             let dir = tempfile::tempdir().unwrap();
             let game = GameSaves {
@@ -3022,12 +3883,7 @@ mod tests {
             };
             std::fs::write(game.sram_path(), b"local").unwrap();
             std::fs::write(dir.path().join(AUTO_STATE), b"resume").unwrap();
-            let conflict = SramConflict {
-                save_id: Some(7),
-                server_updated_at: None,
-                local_updated_at: None,
-            };
-            let result = resolve_sram(&client(&server), "dev", &game, &conflict, Keep::Server)
+            let result = resolve_sram(&client(&server), "dev", &game, Keep::Server)
                 .await
                 .unwrap();
             assert_eq!(result, SramOutcome::Unreadable);
@@ -3044,7 +3900,7 @@ mod tests {
             let server = MockServer::start().await;
             listed(
                 &server,
-                json!([remote(7, "server", "2026-09-26T10:00:00+00:00")]),
+                json!([remote(7, &md5_hex(b"server"), "2026-09-26T10:00:00+00:00")]),
             )
             .await;
             content(&server, 7, b"server", 2).await;
@@ -3060,8 +3916,7 @@ mod tests {
             std::fs::write(&auto, b"resume").unwrap();
             let c = client(&server);
             let last = synced(b"old");
-            let SramOutcome::Conflict(conflict) =
-                sync_sram(&c, "dev", &game, Some(&last)).await.unwrap()
+            let SramOutcome::Conflict(_) = sync_sram(&c, "dev", &game, Some(&last)).await.unwrap()
             else {
                 panic!("expected a conflict");
             };
@@ -3086,7 +3941,7 @@ mod tests {
                 }
                 (original, blocked)
             };
-            let result = resolve_sram(&c, "dev", &game, &conflict, Keep::Server).await;
+            let result = resolve_sram(&c, "dev", &game, Keep::Server).await;
             #[cfg(unix)]
             {
                 std::fs::set_permissions(&states, original).unwrap();
@@ -3103,9 +3958,7 @@ mod tests {
                 sync_sram(&c, "dev", &game, Some(&last)).await.unwrap(),
                 SramOutcome::Conflict(_)
             ));
-            resolve_sram(&c, "dev", &game, &conflict, Keep::Server)
-                .await
-                .unwrap();
+            resolve_sram(&c, "dev", &game, Keep::Server).await.unwrap();
             assert!(!auto.exists());
             assert_eq!(std::fs::read(game.sram_path()).unwrap(), b"server");
         }
@@ -3118,7 +3971,7 @@ mod tests {
                 .and(query_param("slot", "autosave"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(json!([
                     remote(6, "a", "2026-09-25T10:00:00+00:00"),
-                    remote(7, "b", "2026-09-26T10:00:00+00:00"),
+                    remote(7, &md5_hex(b"server"), "2026-09-26T10:00:00+00:00"),
                     other(9, "2026-09-27T10:00:00+00:00")
                 ])))
                 .mount(&server)
@@ -3137,25 +3990,16 @@ mod tests {
                 .await;
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join(SRAM_FILE), b"local").unwrap();
-            let conflict = SramConflict {
-                save_id: None,
-                server_updated_at: None,
-                local_updated_at: None,
-            };
             let c = client(&server);
             let g = game(dir.path());
             let auto = dir.path().join(AUTO_STATE);
             std::fs::write(&auto, b"resume").unwrap();
             assert_eq!(
-                resolve_sram(&c, "dev", &g, &conflict, Keep::Local)
-                    .await
-                    .unwrap(),
+                resolve_sram(&c, "dev", &g, Keep::Local).await.unwrap(),
                 SramOutcome::Uploaded
             );
             assert_eq!(std::fs::read(&auto).unwrap(), b"resume");
-            let outcome = resolve_sram(&c, "dev", &g, &conflict, Keep::Server)
-                .await
-                .unwrap();
+            let outcome = resolve_sram(&c, "dev", &g, Keep::Server).await.unwrap();
             let SramOutcome::Downloaded {
                 backup: Some(backup),
             } = outcome
@@ -3235,7 +4079,7 @@ mod tests {
             romm_5_5(&server).await;
             converted(&server, GBA_CORE, as_file("saves/Zelda.srm", b"converted")).await;
             plain(&server, b"plain", 0).await;
-            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8)
+            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8, None)
                 .await
                 .unwrap();
             assert_eq!(bytes.as_deref(), Some(&b"converted"[..]));
@@ -3247,7 +4091,7 @@ mod tests {
             romm_5_5(&server).await;
             converted(&server, "picodrive", as_file("Chaotix.srm", b"converted")).await;
             plain(&server, b"plain", 0).await;
-            let bytes = other_save_bytes(&client(&server), "dev", "sega32", "picodrive", 8)
+            let bytes = other_save_bytes(&client(&server), "dev", "sega32", "picodrive", 8, None)
                 .await
                 .unwrap();
             assert_eq!(bytes.as_deref(), Some(&b"converted"[..]));
@@ -3259,7 +4103,7 @@ mod tests {
             romm_5_5(&server).await;
             converted(&server, GBA_CORE, as_file("Zelda.SRM", b"converted")).await;
             plain(&server, b"plain", 0).await;
-            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8)
+            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8, None)
                 .await
                 .unwrap();
             assert_eq!(bytes.as_deref(), Some(&b"converted"[..]));
@@ -3271,7 +4115,7 @@ mod tests {
             romm_5_5(&server).await;
             converted(&server, GBA_CORE, as_file("Zelda.dsv", b"converted")).await;
             plain(&server, b"plain", 1).await;
-            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8)
+            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8, None)
                 .await
                 .unwrap();
             assert_eq!(bytes, adapt_other_save("gba", b"plain".to_vec()));
@@ -3289,7 +4133,7 @@ mod tests {
             )
             .await;
             plain(&server, b"plain", 1).await;
-            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8)
+            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8, None)
                 .await
                 .unwrap();
             assert_eq!(bytes, adapt_other_save("gba", b"plain".to_vec()));
@@ -3305,7 +4149,7 @@ mod tests {
             romm_5_5(&server).await;
             converted(&server, "melonds", as_file("Zelda.srm", &body)).await;
             plain(&server, b"plain", 0).await;
-            let bytes = other_save_bytes(&client(&server), "dev", "nds", "melonds", 8)
+            let bytes = other_save_bytes(&client(&server), "dev", "nds", "melonds", 8, None)
                 .await
                 .unwrap();
             assert_eq!(bytes, Some(body));
@@ -3316,7 +4160,7 @@ mod tests {
             let server = MockServer::start().await;
             heartbeat(&server, json!({"SYSTEM": {"VERSION": "5.4.0"}})).await;
             plain(&server, b"plain", 1).await;
-            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8)
+            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8, None)
                 .await
                 .unwrap();
             assert_eq!(bytes, adapt_other_save("gba", b"plain".to_vec()));
@@ -3329,7 +4173,7 @@ mod tests {
                 romm_5_5(&server).await;
                 converted(&server, GBA_CORE, ResponseTemplate::new(status)).await;
                 plain(&server, b"plain", 1).await;
-                let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8)
+                let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8, None)
                     .await
                     .unwrap();
                 assert_eq!(
@@ -3352,7 +4196,7 @@ mod tests {
                 )
                 .await;
                 plain(&server, b"plain", 1).await;
-                let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8)
+                let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8, None)
                     .await
                     .unwrap();
                 assert_eq!(bytes, adapt_other_save("gba", b"plain".to_vec()));
@@ -3366,7 +4210,7 @@ mod tests {
                 let server = MockServer::start().await;
                 romm_5_5(&server).await;
                 plain(&server, &card, 1).await;
-                let bytes = other_save_bytes(&client(&server), "dev", platform, core, 8)
+                let bytes = other_save_bytes(&client(&server), "dev", platform, core, 8, None)
                     .await
                     .unwrap();
                 assert_eq!(bytes, adapt_other_save(platform, card.clone()));
@@ -3382,7 +4226,7 @@ mod tests {
                 .mount(&server)
                 .await;
             plain(&server, b"plain", 1).await;
-            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8)
+            let bytes = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8, None)
                 .await
                 .unwrap();
             assert_eq!(bytes, adapt_other_save("gba", b"plain".to_vec()));
@@ -3394,7 +4238,7 @@ mod tests {
             romm_5_5(&server).await;
             converted(&server, GBA_CORE, ResponseTemplate::new(404)).await;
             plain(&server, b"plain", 0).await;
-            let result = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8).await;
+            let result = other_save_bytes(&client(&server), "dev", "gba", GBA_CORE, 8, None).await;
             assert!(matches!(result, Err(Error::Status(404))));
         }
     }
@@ -3425,6 +4269,7 @@ mod tests {
                 platform_slug: String::new(),
                 folder: None,
                 channel_file_name: None,
+                library: 0,
             }
         }
 

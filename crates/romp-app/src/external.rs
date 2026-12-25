@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const LOG_TAIL: usize = 40;
 
@@ -407,22 +406,8 @@ impl Spawn {
     }
 }
 
-pub struct Running {
-    child: Arc<Mutex<std::process::Child>>,
-}
-
-impl Running {
-    pub fn wait_exit(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if !matches!(self.child.lock().unwrap().try_wait(), Ok(None)) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
-    }
-}
+/// A program that was started. It counts as running until it has ended by itself.
+pub struct Running;
 
 /// Starts the emulator and calls `on_exit` with its exit code and the last lines it printed.
 pub fn launch(
@@ -438,8 +423,6 @@ pub fn launch(
         .stderr(std::process::Stdio::piped());
     let mut child = command.spawn()?;
     let stderr = child.stderr.take().expect("stderr is piped");
-    let child = Arc::new(Mutex::new(child));
-    let waiter = child.clone();
     std::thread::spawn(move || {
         let mut tail = std::collections::VecDeque::new();
         for line in std::io::BufReader::new(stderr)
@@ -452,22 +435,16 @@ pub fn launch(
             }
             tail.push_back(line);
         }
-        let code = loop {
-            match waiter.lock().unwrap().try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) => {}
-                Err(_) => break None,
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let code = child.wait().ok().and_then(|status| status.code());
         on_exit(code, tail.into());
     });
-    Ok(Running { child })
+    Ok(Running)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

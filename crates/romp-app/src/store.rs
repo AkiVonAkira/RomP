@@ -140,6 +140,7 @@ pub struct GameFilter {
 
 pub struct Store {
     conn: Connection,
+    library: u64,
 }
 
 /// Whether any version of `g`'s game is downloaded, for counts under "downloaded only".
@@ -452,7 +453,7 @@ impl Store {
                  COMMIT;",
             )?;
         }
-        Ok(Self { conn })
+        Ok(Self { conn, library: 0 })
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -1266,6 +1267,15 @@ impl Store {
             .expect("write in-game save record");
     }
 
+    pub fn delete_in_game_save_record(&mut self, rom_id: i64, variant: &str) {
+        self.conn
+            .execute(
+                "DELETE FROM in_game_save_sync WHERE rom_id = ?1 AND variant = ?2",
+                params![rom_id, variant],
+            )
+            .expect("delete in-game save record");
+    }
+
     pub fn channel_record(
         &self,
         rom_id: i64,
@@ -1410,16 +1420,25 @@ impl Store {
             .unwrap_or(0) as usize
     }
 
+    /// Which sign-in the library is from: it changes whenever the library is cleared, so work
+    /// begun before then can tell its game ids are another server's.
+    pub fn library(&self) -> u64 {
+        self.library
+    }
+
     pub fn clear_library(&mut self) {
+        self.library += 1;
         self.conn
             .execute_batch(
-                "DELETE FROM games; DELETE FROM platforms; DELETE FROM state_sync; DELETE FROM channel_sync; DELETE FROM pending_saves;
+                "BEGIN; DELETE FROM in_game_save_sync;
+                 DELETE FROM games; DELETE FROM platforms; DELETE FROM state_sync; DELETE FROM channel_sync; DELETE FROM pending_saves;
                  DELETE FROM play_sessions; DELETE FROM recommendations;
                  DELETE FROM pending_screenshots;
                  DELETE FROM collections; DELETE FROM collection_roms; DELETE FROM siblings;
                  DELETE FROM kv WHERE key = 'last_sync_at';
                  DELETE FROM kv WHERE key GLOB 'playthrough:*' OR key GLOB 'patch:*' OR key GLOB 'patches:*';
-                 DELETE FROM kv WHERE key LIKE 'channel\\_file:%' ESCAPE '\\';",
+                 DELETE FROM kv WHERE key LIKE 'channel\\_file:%' ESCAPE '\\';
+                 COMMIT;",
             )
             .expect("clear library");
     }
@@ -1773,7 +1792,11 @@ mod tests {
     fn clear_library_drops_games_and_platforms_but_keeps_kv() {
         let mut s = seeded();
         s.set("device_id", "x");
+        s.set_in_game_save_record(7, "", "aaa", 100);
+        let library = s.library();
         s.clear_library();
+        assert_eq!(s.in_game_save_record(7, ""), None);
+        assert_ne!(s.library(), library);
         assert!(s.games(&GameFilter::default()).is_empty());
         assert!(s.platforms(false).is_empty());
         assert_eq!(s.get("device_id").as_deref(), Some("x"));

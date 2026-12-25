@@ -1,4 +1,5 @@
 //! In-game saves made up of several files inside a game’s private storage.
+use crate::swap::{New, Target};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -62,37 +63,37 @@ impl Layout {
         self.valid_title(id) && (!self.user_only || file.starts_with("user/"))
     }
 
-    fn title_folders(self, root: &Path) -> Vec<PathBuf> {
-        let Some(titles) = self.titles else {
-            return if root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                vec![root.to_owned()]
-            } else {
-                Vec::new()
-            };
+    fn title_folders(self, root: &Path) -> io::Result<Vec<PathBuf>> {
+        let wanted = match self.titles {
+            None => vec![root.to_owned()],
+            Some(titles) => crate::azahar_saves::dirs(&root.join(titles))?
+                .into_iter()
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|id| self.valid_title(&id.to_string_lossy()))
+                })
+                .map(|path| {
+                    if self.user_only {
+                        path.join("user")
+                    } else {
+                        path
+                    }
+                })
+                .collect(),
         };
-        std::fs::read_dir(root.join(titles))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| {
-                e.file_type().is_ok_and(|t| t.is_dir())
-                    && self.valid_title(&e.file_name().to_string_lossy())
-            })
-            .map(|e| {
-                if self.user_only {
-                    e.path().join("user")
-                } else {
-                    e.path()
-                }
-            })
-            .filter(|path| path.symlink_metadata().is_ok_and(|m| m.is_dir()))
-            .collect()
+        let mut found = Vec::new();
+        for path in wanted {
+            if meta_of(&path)?.is_some_and(|m| m.is_dir()) {
+                found.push(path);
+            }
+        }
+        Ok(found)
     }
 
     /// The game's save files, by their names in a zip, sorted.
     fn save_files(self, root: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
         let mut files = Vec::new();
-        for folder in self.title_folders(root) {
+        for folder in self.title_folders(root)? {
             crate::azahar_saves::files_in(&folder, &mut files)?;
         }
         let mut named: Vec<(String, PathBuf)> = files
@@ -165,21 +166,22 @@ impl Layout {
         Ok(files)
     }
 
-    /// Puts a save zip's files in place of the game's saves. Other system files stay; a
-    /// zip with anything other than saves changes nothing.
-    pub fn unpack(self, root: &Path, bytes: &[u8]) -> io::Result<()> {
-        let files = self.read_zip(bytes)?;
-        for folder in self.title_folders(root) {
-            std::fs::remove_dir_all(folder)?;
-        }
-        for (name, body) in files {
-            let path = root.join(name);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, body)?;
-        }
-        Ok(())
+    /// What a save zip's files replace: the game's saves, all of them. Other system files stay.
+    pub fn targets(self, root: &Path, files: Vec<(String, Vec<u8>)>) -> io::Result<Vec<Target>> {
+        let live = self.title_folders(root)?;
+        let depth = self.titles.map_or(0, |titles| {
+            titles.split('/').count() + if self.user_only { 2 } else { 1 }
+        });
+        Ok(crate::swap::folders(root, live, files, |_| depth))
+    }
+}
+
+/// What is at a path, or None when nothing is.
+fn meta_of(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -212,7 +214,7 @@ impl Folder {
     fn save_files(&self) -> io::Result<Vec<(String, Vec<u8>)>> {
         let mut named = Vec::new();
         for (prefix, path) in &self.entries {
-            let Ok(meta) = path.symlink_metadata() else {
+            let Some(meta) = meta_of(path)? else {
                 continue;
             };
             if meta.is_file() {
@@ -287,31 +289,32 @@ impl Folder {
         Ok(files)
     }
 
-    /// Puts a save zip's files in place. Each entry the zip has is replaced whole; one it lacks
+    /// What a save zip's files replace. Each entry the zip has is replaced whole; one it lacks
     /// is left as it is.
-    pub fn unpack(&self, bytes: &[u8]) -> io::Result<()> {
-        let files = self.read_zip(bytes)?;
-        let mut cleared: Vec<&str> = Vec::new();
+    pub fn targets(&self, files: Vec<(String, Vec<u8>)>) -> io::Result<Vec<Target>> {
+        let mut targets: Vec<Target> = Vec::new();
         for (name, body) in files {
             let (prefix, path) = self.entry_of(&name).expect("read_zip checked every entry");
-            if !cleared.contains(&prefix.as_str()) {
-                cleared.push(prefix);
-                match path.symlink_metadata() {
-                    Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path)?,
-                    Ok(_) => std::fs::remove_file(path)?,
-                    Err(_) => {}
+            let at = targets.iter().position(|t| t.path == *path);
+            let new = match name[prefix.len()..].strip_prefix('/') {
+                None => New::File(body),
+                Some(rest) => New::Folder(vec![(rest.split('/').collect(), body)]),
+            };
+            match (at.map(|i| &mut targets[i].new), new) {
+                (None, new) => targets.push(Target {
+                    path: path.clone(),
+                    new,
+                }),
+                (Some(New::Folder(files)), New::Folder(more)) => files.extend(more),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{name} is there twice"),
+                    ))
                 }
             }
-            let target = name[prefix.len()..]
-                .split('/')
-                .filter(|part| !part.is_empty())
-                .fold(path.clone(), |dir, part| dir.join(part));
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(target, body)?;
         }
-        Ok(())
+        Ok(targets)
     }
 }
 
@@ -330,6 +333,10 @@ mod tests {
     const SAVE: &str = "ux0/user/00/savedata/PCSE00286/MainData.bin";
     const TROPHY: &str = "ux0/user/00/trophy/data/NPWR04600_00/TROPUSR.DAT";
     const REGISTRY: &str = "vd0/registry/system.dreg";
+
+    fn unpack(layout: Layout, root: &Path, zip: &[u8]) -> io::Result<()> {
+        crate::swap::replace(root, &layout.targets(root, layout.read_zip(zip)?)?)
+    }
 
     fn put(root: &Path, name: &str, body: &[u8]) {
         let path = root.join(name);
@@ -372,10 +379,10 @@ mod tests {
             "mlc01/usr/save/00050000/1010ed00/user/../bad",
             "mlc01/usr/save/00050000/invalid/user/data",
         ] {
-            assert!(CEMU.unpack(root, &zip_of(&[(bad, b"bad")])).is_err());
+            assert!(unpack(CEMU, root, &zip_of(&[(bad, b"bad")])).is_err());
         }
         put(root, user, b"new");
-        CEMU.unpack(root, &zip).unwrap();
+        unpack(CEMU, root, &zip).unwrap();
         assert_eq!(std::fs::read(root.join(user)).unwrap(), b"progress");
         assert_eq!(std::fs::read(root.join(meta)).unwrap(), b"local");
         assert_eq!(CEMU.pack(root).unwrap().unwrap(), zip);
@@ -413,7 +420,7 @@ mod tests {
             "ux0/user/00/savedata/PCSE00286/Old.bin",
             b"stale",
         );
-        VITA.unpack(there.path(), &zip).unwrap();
+        unpack(VITA, there.path(), &zip).unwrap();
         assert_eq!(std::fs::read(there.path().join(SAVE)).unwrap(), b"progress");
         assert_eq!(std::fs::read(there.path().join(TROPHY)).unwrap(), b"theirs");
         assert!(!there.path().join(REGISTRY).exists());
@@ -433,7 +440,7 @@ mod tests {
             assert!(VITA.read_zip(&zip).is_err(), "{name}");
             let dir = tempfile::tempdir().unwrap();
             put(dir.path(), SAVE, b"kept");
-            assert!(VITA.unpack(dir.path(), &zip).is_err());
+            assert!(unpack(VITA, dir.path(), &zip).is_err());
             assert_eq!(std::fs::read(dir.path().join(SAVE)).unwrap(), b"kept");
         }
     }

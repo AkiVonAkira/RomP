@@ -121,6 +121,8 @@ impl LibrarySession {
 
 struct Controller {
     library_session: Cell<LibrarySession>,
+    /// The sync begun for the game whose emulator is still finishing after its window closed.
+    closing: Cell<Option<u64>>,
     shared: Shared,
     ui: Weak<AppWindow>,
     pairing: RefCell<Pairing>,
@@ -291,6 +293,7 @@ fn new_controller(
     );
     Rc::new(Controller {
         library_session: Cell::default(),
+        closing: Cell::default(),
         shared,
         ui: ui.as_weak(),
         pairing: RefCell::default(),
@@ -441,6 +444,7 @@ fn run_window(
     slint::run_event_loop()?;
     controller.save_session();
     ui.hide()?;
+    controller.stop_running();
     CONTROLLER.with(|c| c.borrow_mut().take());
     Ok(controller.restart_into.take())
 }
@@ -759,11 +763,7 @@ impl Controller {
                     let saves = paths::data_dir()
                         .join("saves")
                         .join(paths::server_key(&server));
-                    for id in crate::saves::games_with_saves(&saves) {
-                        if store.game(id).is_some() {
-                            store.add_pending(id);
-                        }
-                    }
+                    crate::saves::queue_saves(&mut store, &saves);
                 }
                 self.enter_library(client.with_token(token));
                 return;
@@ -811,6 +811,7 @@ impl Controller {
         self.clear_conflict();
         self.game.borrow_mut().take();
         self.playing.borrow_mut().take();
+        self.close_dialog();
         self.game_retry.take();
         self.game_statuses.borrow_mut().clear();
     }

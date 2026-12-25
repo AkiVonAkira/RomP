@@ -68,12 +68,14 @@ impl Controller {
             );
             let ours = saves::for_emulator(server, &game.save_emulator);
             if let Some(record) = local.and_then(|md5| saves::matching_server_save(&md5, &ours)) {
-                store.lock().unwrap().set_in_game_save_record(
-                    game.rom_id,
-                    game.record_variant(),
-                    &record.md5,
-                    record.synced_at,
-                );
+                saves::record(&store, &game, |store| {
+                    store.set_in_game_save_record(
+                        game.rom_id,
+                        game.record_variant(),
+                        &record.md5,
+                        record.synced_at,
+                    );
+                });
             }
             on_ui(move |c| {
                 if c.current_game_id() == Some(detail.id)
@@ -155,6 +157,19 @@ impl Controller {
         ) else {
             return;
         };
+        if self.syncs.borrow().syncing(detail.id) {
+            return self.game_status(
+                detail.id,
+                tr!("Still syncing your saves. Try again in a moment."),
+            );
+        }
+        if !self.can_modify_saves(detail.id) {
+            return;
+        }
+        let token = self
+            .syncs
+            .borrow_mut()
+            .begin(detail.id, detail.title.clone());
         let emulator = other.emulator.clone();
         self.game_status(detail.id, tr!("Copying the save from {}…", emulator));
         let store = self.shared.store.clone();
@@ -167,19 +182,21 @@ impl Controller {
                     &detail.platform_slug,
                     &game.save_emulator,
                     other.id,
+                    other.hash.as_deref(),
                 )
                 .await?
                 else {
                     return Ok(false);
                 };
-                if matches!(saves::install_download(&game, &bytes)?, saves::SramOutcome::Unreadable) {
+                // It is offered only where there is no save here.
+                if matches!(saves::install_download(&game, &bytes, None)?, saves::SramOutcome::Unreadable) {
                     return Ok(false);
                 }
-                let outcome = saves::sync_sram(&client, &device, &game, None).await?;
-                saves::remember_outcome(&store, &game, &outcome);
+                saves::sync_sram(&client, &store, &device, &game).await?;
                 Ok::<_, Error>(true)
             }
             .await;
+            on_ui(move |c| c.sync_ended(token));
             library_session.on_ui(move |c| {
                 let status = match result {
                     Ok(true) => tr!("Using the save from {}. It becomes RomP's own the first time the game saves.", emulator),

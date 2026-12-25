@@ -62,10 +62,16 @@ impl StateManager {
         self.save_dir.join("game.srm")
     }
 
-    pub fn load_initial_sram(&mut self, core: &mut lr::Core, frontend: &mut Frontend) {
+    /// Fails when there is a save that can't be read: the game would start without it, and then
+    /// write over it.
+    pub fn load_initial_sram(
+        &mut self,
+        core: &mut lr::Core,
+        frontend: &mut Frontend,
+    ) -> std::io::Result<()> {
         let Some(region) = (unsafe { core.memory_region(lr::RETRO_MEMORY_SAVE_RAM, frontend) })
         else {
-            return;
+            return Ok(());
         };
         match std::fs::read(self.sram_path()) {
             Ok(bytes) if bytes.len() == region.len() => {
@@ -78,9 +84,10 @@ impl StateManager {
                 "SRAM size mismatch; ignoring file"
             ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => warn!("read SRAM: {e}"),
+            Err(e) => return Err(e),
         }
         self.last_saved_sram = Some(region.to_vec());
+        Ok(())
     }
 
     pub fn tick_sram(&mut self, core: &mut lr::Core, frontend: &mut Frontend) -> bool {
@@ -161,6 +168,18 @@ impl StateManager {
         self.flush_sram(core, frontend);
         if auto_state {
             self.save_state(0, core, frontend);
+        }
+    }
+
+    /// Waits until the disk has what was written, as RomP syncs it next. Not on each write, as
+    /// that would hold up the game.
+    pub fn reach_disk(&self) {
+        for path in [self.sram_path(), self.states_dir.join(slot_file_name(0))] {
+            if let Ok(file) = std::fs::File::options().write(true).open(path) {
+                if let Err(e) = file.sync_all() {
+                    warn!("sync a save to disk: {e}");
+                }
+            }
         }
     }
 }

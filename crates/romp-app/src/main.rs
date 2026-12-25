@@ -63,6 +63,7 @@ mod smoke;
 mod state_names;
 mod storage;
 mod store;
+mod swap;
 mod sync;
 mod title_saves;
 mod updates;
