@@ -69,8 +69,7 @@ impl Controller {
     }
 
     pub(super) fn can_switch_saves(&self, id: i64) -> bool {
-        if self.running.borrow().is_some() || self.preparing.get() {
-            self.game_status(id, tr!("Close the running game first."));
+        if !self.can_modify_saves(id) {
             return false;
         }
         if self.syncing_game.get() == Some(id)

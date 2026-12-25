@@ -732,6 +732,17 @@ impl Controller {
         same
     }
 
+    pub(super) fn can_modify_saves(&self, id: i64) -> bool {
+        if self.pending_launch.borrow().is_some() {
+            return false;
+        }
+        if self.running.borrow().is_some() || self.preparing.get() {
+            self.game_status(id, tr!("Close the running game first."));
+            return false;
+        }
+        true
+    }
+
     pub(super) fn clear_conflict(&self) {
         if self.pending_launch.borrow_mut().take().is_some() {
             self.preparing.set(false);
@@ -1030,12 +1041,8 @@ impl Controller {
 mod tests {
     use super::*;
 
-    #[test]
-    fn conflicts_stay_on_the_launching_page() {
-        let (c, ui, _dir) = super::super::test_ui::controller();
-        c.open_game(1);
-        let detail = c.current_game().unwrap();
-        let pending = || PendingLaunch {
+    fn pending_launch(detail: &GameDetail) -> PendingLaunch {
+        PendingLaunch {
             launch: Launch {
                 detail: detail.clone(),
                 rom: PathBuf::new(),
@@ -1049,7 +1056,15 @@ mod tests {
                 server_updated_at: None,
                 local_updated_at: None,
             }),
-        };
+        }
+    }
+
+    #[test]
+    fn conflicts_stay_on_the_launching_page() {
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        c.open_game(1);
+        let detail = c.current_game().unwrap();
+        let pending = || pending_launch(&detail);
         c.preparing.set(true);
         c.game_status(1, "Syncing".into());
         c.show_conflict(pending());
@@ -1068,17 +1083,35 @@ mod tests {
         assert!(!c.preparing.get());
         c.open_game(1);
         assert_eq!(ui.get_game_status(), conflict_notice());
+    }
 
+    #[test]
+    fn failed_answers_keep_the_save_target_locked_until_dismissed() {
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        c.open_game(1);
+        let detail = c.current_game().unwrap();
         for result in [
             Err(Error::Status(500)),
             Ok(Synced::Sram(SramOutcome::Unreadable)),
         ] {
+            c.shared.store.lock().unwrap().set(
+                "patch:1",
+                r#"{"base":1,"id":2,"name":"Translation","extension":"sfc","revision":1}"#,
+            );
+            let original = c.game_saves(&detail).unwrap().dir;
             c.preparing.set(true);
-            c.answered(pending(), result);
+            c.answered(pending_launch(&detail), result);
             assert!(!c.preparing.get());
             assert!(!ui.get_game_status().is_empty());
             assert!(ui.get_save_conflict());
+            let message = ui.get_game_status();
+            c.choose_patch(0);
+            assert_eq!(c.game_saves(&detail).unwrap().dir, original);
+            assert_eq!(ui.get_game_status(), message);
+            assert!(ui.get_save_conflict());
             c.clear_conflict();
+            c.choose_patch(0);
+            assert_ne!(c.game_saves(&detail).unwrap().dir, original);
         }
     }
 

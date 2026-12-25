@@ -210,9 +210,8 @@ impl Controller {
         let Some(detail) = self.current_game() else {
             return;
         };
-        // Where you left off is saved again when the game closes, which would bring it back.
-        if self.running.borrow().is_some() || self.preparing.get() {
-            return self.game_status(detail.id, tr!("Close the running game first."));
+        if !self.can_modify_saves(detail.id) {
+            return;
         }
         let Some(game) = self.game_saves(&detail) else {
             return;

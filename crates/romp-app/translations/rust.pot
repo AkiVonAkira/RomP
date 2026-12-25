@@ -272,10 +272,6 @@ msgstr ""
 msgid "{name}'s Vulkan graphics stopped working, so it now uses OpenGL. You can change it back under Graphics in the Consoles part of Settings."
 msgstr ""
 
-#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/history.rs crates/romp-app/src/app/playthroughs.rs crates/romp-app/src/app/settings.rs crates/romp-app/src/app/slots.rs
-msgid "Close the running game first."
-msgstr ""
-
 #: crates/romp-app/src/app/game.rs
 msgid "Updating {name}…"
 msgstr ""
@@ -310,6 +306,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/history.rs
 msgid "Couldn't go back to that save: {e}."
+msgstr ""
+
+#: crates/romp-app/src/app/history.rs crates/romp-app/src/app/save_sync.rs crates/romp-app/src/app/settings.rs
+msgid "Close the running game first."
 msgstr ""
 
 #: crates/romp-app/src/app/history.rs

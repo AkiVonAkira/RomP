@@ -1988,8 +1988,8 @@ impl Controller {
         let Some(detail) = self.current_game() else {
             return;
         };
-        if self.running.borrow().is_some() || self.preparing.get() {
-            return self.game_status(detail.id, tr!("Close the running game first."));
+        if !self.can_modify_saves(detail.id) {
+            return;
         }
         // RomM's own files are never RomP's to delete, whatever asked for it.
         if self.plays_from_library(&detail) {

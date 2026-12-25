@@ -270,9 +270,8 @@ impl Controller {
         let Some(detail) = self.current_game().filter(|d| d.id == rom_id) else {
             return;
         };
-        // The emulator writes the save again when the game closes, over the one brought back.
-        if self.running.borrow().is_some() || self.preparing.get() {
-            return self.game_status(rom_id, tr!("Close the running game first."));
+        if !self.can_modify_saves(rom_id) {
+            return;
         }
         if self.syncing_game.get() == Some(rom_id) || self.syncs.borrow().syncing(rom_id) {
             return self.game_status(
