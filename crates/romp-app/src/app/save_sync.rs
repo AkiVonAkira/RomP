@@ -1231,10 +1231,11 @@ mod tests {
 
     #[test]
     fn another_emulators_save_is_not_copied_while_a_question_is_open() {
-        let (c, ui, _dir) = super::super::test_ui::controller();
+        let (c, ui, dir) = super::super::test_ui::controller();
         c.open_game(1);
         let detail = c.current_game().unwrap();
         *c.client.borrow_mut() = Some(Client::new("http://localhost/".parse().unwrap()));
+        *c.save_root.borrow_mut() = Some(dir.path().join("saves"));
         {
             let store = c.shared.store.lock().unwrap();
             store.set("scopes", "devices.write");
@@ -1255,6 +1256,24 @@ mod tests {
         c.clear_conflict();
         c.use_other_save();
         assert!(c.syncs.borrow().syncing(1));
+    }
+
+    #[test]
+    fn nothing_starts_or_syncs_while_it_is_not_known_whose_the_saves_here_are() {
+        let (c, ui, dir) = super::super::test_ui::controller();
+        c.open_game(1);
+        {
+            let store = c.shared.store.lock().unwrap();
+            store.set("scopes", "devices.write");
+            store.set("device_uuid", "dev");
+        }
+        c.play_game();
+        assert_eq!(ui.get_game_status(), unknown_account_text());
+        assert_eq!(c.sync_device(), None);
+        let theirs = dir.path().join("saves").join("server-1-2");
+        *c.save_root.borrow_mut() = Some(theirs.clone());
+        assert_eq!(c.save_dir(1), theirs.join("1"));
+        assert_eq!(c.sync_device().as_deref(), Some("dev"));
     }
 
     #[test]
