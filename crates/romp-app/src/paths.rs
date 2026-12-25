@@ -114,11 +114,17 @@ pub fn server_roms_dir(server: &str) -> PathBuf {
     roms_dir().join(server_key(server))
 }
 
-pub fn game_save_dir(data: &std::path::Path, server: &str, rom_id: i64) -> PathBuf {
-    let saves = data.join("saves");
-    let dir = saves.join(server_key(server)).join(rom_id.to_string());
-    let legacy = saves.join(rom_id.to_string());
-    if !dir.exists() && legacy.is_dir() {
+/// Where a server's saves are for the first account that used it here (see `accounts`).
+pub fn server_saves_dir(data: &std::path::Path, server: &str) -> PathBuf {
+    data.join("saves").join(server_key(server))
+}
+
+/// A game's folder in its account's saves. Saves from before RomP told servers apart are the
+/// first account's.
+pub fn game_save_dir(first: &std::path::Path, account: &std::path::Path, rom_id: i64) -> PathBuf {
+    let dir = account.join(rom_id.to_string());
+    let legacy = first.with_file_name(rom_id.to_string());
+    if account == first && !dir.exists() && legacy.is_dir() {
         if let Some(parent) = dir.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -198,7 +204,11 @@ mod tests {
         let legacy = data.path().join("saves/7");
         std::fs::create_dir_all(&legacy).unwrap();
         std::fs::write(legacy.join("game.srm"), b"s").unwrap();
-        let dir = game_save_dir(data.path(), "http://a/", 7);
+        let first = server_saves_dir(data.path(), "http://a/");
+        let second = first.with_file_name("server-a-2");
+        assert_eq!(game_save_dir(&first, &second, 7), second.join("7"));
+        assert!(legacy.exists(), "not the second account's");
+        let dir = game_save_dir(&first, &first, 7);
         assert_eq!(
             dir,
             data.path()
@@ -208,12 +218,5 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.join("game.srm")).unwrap(), b"s");
         assert!(!legacy.exists());
-        assert_eq!(
-            game_save_dir(data.path(), "http://b/", 7),
-            data.path()
-                .join("saves")
-                .join(server_key("http://b/"))
-                .join("7")
-        );
     }
 }

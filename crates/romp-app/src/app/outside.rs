@@ -3,6 +3,7 @@
 use super::game::{downloaded_path, fetching_status};
 use super::save_sync::{outside_saves_for, sync_before_play, Launch, Start};
 use super::{with_controller, Controller};
+use crate::accounts::Account;
 use crate::bios;
 use crate::external::Spawn;
 use crate::lichii;
@@ -37,11 +38,18 @@ pub(super) struct OutsideStart {
     pub saves: Option<GameSaves>,
 }
 
-fn lichii_home() -> lichii::Home {
-    lichii::Home(paths::data_dir().join("lichii"))
+/// Lichii's folder for whoever is signed in, as it keeps the saves of all its games in one.
+fn lichii_home(who: Option<&Account>) -> std::io::Result<lichii::Home> {
+    let home = crate::accounts::folder(&paths::data_dir().join("lichii"), who)?
+        .ok_or_else(|| std::io::Error::other(super::save_sync::unknown_account_text()))?;
+    if let Some(who) = who {
+        crate::accounts::claim(&home, who)?;
+    }
+    Ok(lichii::Home(home))
 }
 
 fn save_folder(
+    who: Option<&Account>,
     outside: &Outside,
     rom: &Path,
     save_dir: &Path,
@@ -50,7 +58,7 @@ fn save_folder(
     match outside {
         Outside::Lichii => {
             let title = lichii::title_id(&rom.file_name()?.to_string_lossy())?;
-            Some(("lichii".into(), lichii_home().save_folder(&title)?))
+            Some(("lichii".into(), lichii_home(who).ok()?.save_folder(&title)?))
         }
         Outside::Runner(choice) => {
             let vars = runners::Vars {
@@ -64,10 +72,21 @@ fn save_folder(
     }
 }
 
+async fn fetch_switch_system(client: &Client, detail: &GameDetail) {
+    let system = paths::system_dir();
+    if bios::missing(&detail.platform_slug, &system).is_empty() {
+        return;
+    }
+    let (platform, slug) = (detail.platform_id, &detail.platform_slug);
+    if let Err(e) = bios::ensure(client, platform, slug, &system, &AtomicBool::new(false)).await {
+        tracing::warn!("fetching the Switch keys and firmware: {e}");
+    }
+}
+
 async fn prepare_lichii(
     library_session: super::LibrarySession,
+    who: Option<&Account>,
     http: &reqwest::Client,
-    client: Option<&Client>,
     offline: bool,
     detail: &GameDetail,
     rom: &Path,
@@ -84,22 +103,13 @@ async fn prepare_lichii(
         )
         .await?;
     let system = paths::system_dir();
-    if let (Some(client), false) = (client, offline) {
-        if !bios::missing(&detail.platform_slug, &system).is_empty() {
-            let fetched = bios::ensure(
-                client,
-                detail.platform_id,
-                &detail.platform_slug,
-                &system,
-                &AtomicBool::new(false),
-            )
-            .await;
-            if let Err(e) = fetched {
-                tracing::warn!("fetching the Switch keys and firmware: {e}");
-            }
-        }
-    }
-    let home = lichii_home();
+    let home = lichii_home(who).map_err(|e| {
+        tr!(
+            "Could not set up {name}'s user: {e}",
+            name = lichii::NAME,
+            e
+        )
+    })?;
     let rom = rom.to_path_buf();
     let name = lichii::NAME;
     tokio::task::spawn_blocking(move || {
@@ -141,8 +151,14 @@ impl Controller {
     pub(super) fn outside_saves(&self, detail: &GameDetail) -> Option<GameSaves> {
         let rom = downloaded_path(detail)?;
         let outside = outside_for(detail, Some(&rom))?;
-        let save_dir = paths::game_save_dir(&paths::data_dir(), &self.server(), detail.id);
-        let (emulator, folder) = save_folder(&outside, &rom, &save_dir, detail.id)?;
+        let save_dir = self.save_dir(detail.id);
+        let (emulator, folder) = save_folder(
+            self.account().as_ref(),
+            &outside,
+            &rom,
+            &save_dir,
+            detail.id,
+        )?;
         let store = self.shared.store.lock().unwrap();
         Some(outside_saves_for(
             &store, detail, &emulator, folder, save_dir,
@@ -157,18 +173,22 @@ impl Controller {
         let client = self.client.borrow().clone();
         let offline = self.offline.get();
         let fullscreen = self.prefs.get().fullscreen;
-        let save_dir = paths::game_save_dir(&paths::data_dir(), &self.server(), detail.id);
+        let save_dir = self.save_dir(detail.id);
         let device = self.sync_device().filter(|_| !offline);
         let store = self.sync_store();
         let known = self.channels.get();
+        let who = self.account();
         let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let id = detail.id;
+            if let (Outside::Lichii, Some(client), false) = (&outside, &client, offline) {
+                fetch_switch_system(client, &detail).await;
+            }
             let ready = match &outside {
                 Outside::Lichii => prepare_lichii(
                     library_session,
+                    who.as_ref(),
                     &http,
-                    client.as_ref(),
                     offline,
                     &detail,
                     &rom,

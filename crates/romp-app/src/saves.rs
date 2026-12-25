@@ -405,7 +405,8 @@ pub fn variant_dir(base: &Path, variant: &str) -> PathBuf {
         .join(folder_name(variant, cfg!(windows)))
 }
 
-/// Windows opens a device by these names, whatever follows a dot, so no folder can have one.
+/// Windows opens a device by these names, whatever follows a dot, so no folder can have one. No
+/// variant starts with a dot, so the folder is never another file's.
 fn folder_name(variant: &str, windows: bool) -> String {
     let stem = variant.split('.').next().unwrap_or_default().trim_end();
     let stem = stem.to_ascii_uppercase();
@@ -419,7 +420,7 @@ fn folder_name(variant: &str, windows: bool) -> String {
     });
     let device = numbered || matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$");
     if windows && device {
-        format!("_{variant}")
+        format!(".{variant}")
     } else {
         variant.to_string()
     }
@@ -438,6 +439,125 @@ pub fn adopt_unmarked(base: &Path, file: &str, variant: &str) {
             tracing::warn!("moving {} to {}: {e}", from.display(), to.display());
         }
     }
+}
+
+/// Names the file whose saves a folder holds, where several of a game's files have one name.
+const FILE_OF: &str = ".romp-file";
+
+/// `variant_of`, and a mark for all but one of the files with exactly the same name, in
+/// different folders of a game. They shared one folder of saves before, so each other file gets
+/// a copy of it once: nothing says whose they are, and an older RomP still finds them there.
+pub fn file_variant(base: &Path, file: &str, files: &[String]) -> String {
+    let shared = variant_of(file, files);
+    adopt_unmarked(base, file, &shared);
+    // The same on every computer, whatever separates its folders.
+    let known = |file: &str| file.replace('\\', "/");
+    let marked = |file: &str| {
+        let mark = crate::paths::fnv1a(file.as_bytes()) as u32;
+        format!("{shared} ({mark:08x})")
+    };
+    let mut alike: Vec<String> = files
+        .iter()
+        .filter(|other| plain_variant(other) == plain_variant(file))
+        .map(|other| known(other))
+        .collect();
+    alike.sort();
+    alike.dedup();
+    let file = known(file);
+    let folder = variant_dir(base, &shared);
+    let owner = std::fs::read_to_string(folder.join(FILE_OF)).ok();
+    if alike.len() < 2 {
+        if owner.as_ref() != Some(&file) {
+            if variant_dir(base, &marked(&file)).is_dir() {
+                return marked(&file);
+            }
+            if folder.is_dir() {
+                note_file(&folder, &file);
+            }
+        }
+        return shared;
+    }
+    let owner = match owner {
+        Some(owner) if alike.contains(&owner) => owner,
+        gone => {
+            let own = |file: &String| variant_dir(base, &marked(file)).is_dir();
+            let Some(first) = alike.iter().position(|file| !own(file)) else {
+                return marked(&file);
+            };
+            let first = alike.remove(first);
+            if gone.is_none() && folder.is_dir() {
+                for other in &alike {
+                    if let Err(e) = copy_saves(&folder, &variant_dir(base, &marked(other))) {
+                        tracing::warn!("giving {other} saves of its own: {e}");
+                        return shared;
+                    }
+                }
+            }
+            note_file(&folder, &first);
+            first
+        }
+    };
+    if owner == file {
+        shared
+    } else {
+        marked(&file)
+    }
+}
+
+fn note_file(folder: &Path, file: &str) {
+    let noted = romp_proto::save_file::create_dirs(folder)
+        .and_then(|()| replace_file(&folder.join(FILE_OF), file.as_bytes()));
+    if let Err(e) = noted {
+        tracing::warn!("noting whose saves {} has: {e}", folder.display());
+    }
+}
+
+/// Copies a folder of saves whole or not at all, and never over another. Backups stay behind.
+fn copy_saves(from: &Path, to: &Path) -> io::Result<()> {
+    fn copy(from: &Path, to: &Path, depth: u8) -> io::Result<()> {
+        if depth == 0 {
+            return Err(io::Error::other("its folders go too deep"));
+        }
+        romp_proto::save_file::create_dirs(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let (path, name) = entry.map(|e| (e.path(), e.file_name()))?;
+            if std::fs::metadata(&path)?.is_dir() {
+                copy(&path, &to.join(name), depth - 1)?;
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            let copied = to.join(name);
+            crate::swap::write(&copied, &bytes)?;
+            if std::fs::read(&copied)? != bytes {
+                return Err(io::Error::other("the copy is not the same"));
+            }
+        }
+        Ok(())
+    }
+    if to.exists() {
+        return Ok(());
+    }
+    let _held = hold();
+    crate::swap::recover(from)?;
+    let mut part = to.as_os_str().to_os_string();
+    part.push(".romp-part");
+    let part = PathBuf::from(part);
+    if part.exists() {
+        std::fs::remove_dir_all(&part)?;
+    }
+    romp_proto::save_file::create_dirs(&part)?;
+    for entry in std::fs::read_dir(from)? {
+        let (path, name) = entry.map(|e| (e.path(), e.file_name()))?;
+        if name == "backup" || name == FILE_OF {
+            continue;
+        }
+        if std::fs::metadata(&path)?.is_dir() {
+            copy(&path, &part.join(name), 32)?;
+        } else {
+            crate::swap::write(&part.join(name), &std::fs::read(&path)?)?;
+        }
+    }
+    crate::swap::rename(&part, to)
 }
 
 /// There from before an emulator that writes its saves itself starts until it is known how it
@@ -4108,11 +4228,92 @@ mod tests {
             for name in [
                 "CON", "nul", "Aux.v2", "com1", "LPT9.x", "COM²", "conin$", "PRN ",
             ] {
-                assert_eq!(folder_name(name, true), format!("_{name}"));
+                assert_eq!(folder_name(name, true), format!(".{name}"));
                 assert_eq!(folder_name(name, false), name);
             }
             for name in ["Contra", "COM10", "COM", "LPT", "Nullify", "_CON"] {
                 assert_eq!(folder_name(name, true), name);
+            }
+        }
+
+        fn saved_by(base: &Path, file: &str, files: &[String]) -> PathBuf {
+            variant_dir(base, &file_variant(base, file, files))
+        }
+
+        #[test]
+        fn files_of_one_name_in_different_folders_keep_saves_of_their_own() {
+            let dir = tempfile::tempdir().unwrap();
+            let files = ["b/Hack.smc", "a/Hack.smc", "Other.smc"].map(String::from);
+            for file in &files {
+                put(
+                    &saved_by(dir.path(), file, &files),
+                    SRAM_FILE,
+                    file.as_bytes(),
+                );
+            }
+            let here = |file: &str| file.replace('/', std::path::MAIN_SEPARATOR_STR);
+            let turned = ["Other.smc", "a/Hack.smc", "b/Hack.smc"].map(here);
+            for (file, listed) in [(&files[0], &turned[2]), (&files[1], &turned[1])] {
+                let folder = saved_by(dir.path(), listed, &turned);
+                let save = std::fs::read(folder.join(SRAM_FILE)).unwrap();
+                assert_eq!(
+                    save,
+                    file.as_bytes(),
+                    "on another computer, in another order"
+                );
+            }
+            assert_eq!(file_variant(dir.path(), &files[1], &files), "Hack");
+            let left = &files[..1];
+            let save = std::fs::read(saved_by(dir.path(), &left[0], left).join(SRAM_FILE));
+            assert_eq!(save.unwrap(), b"b/Hack.smc", "the other file is gone");
+        }
+
+        #[test]
+        fn a_file_added_later_never_takes_over_the_saves_of_the_one_before() {
+            let dir = tempfile::tempdir().unwrap();
+            let both = ["a/Hack.smc", "b/Hack.smc"].map(String::from);
+            put(
+                &saved_by(dir.path(), &both[1], &both[1..]),
+                SRAM_FILE,
+                b"mine",
+            );
+            saved_by(dir.path(), &both[1], &both[1..]);
+            let new = saved_by(dir.path(), &both[0], &both);
+            assert!(!new.join(SRAM_FILE).exists());
+            let mine = saved_by(dir.path(), &both[1], &both);
+            assert_eq!(std::fs::read(mine.join(SRAM_FILE)).unwrap(), b"mine");
+        }
+
+        #[test]
+        fn saves_that_files_of_one_name_shared_go_to_each_whole_even_after_a_kill() {
+            let files = ["a/Hack.smc", "b/Hack.smc"].map(String::from);
+            for step in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let shared = variant_dir(dir.path(), "Hack");
+                put(&shared, SRAM_FILE, b"played");
+                put(&shared, "savedata/PCSE00286/slot0", b"folder");
+                let (_, hit) = fault::at(step, Kind::Crash, || {
+                    saved_by(dir.path(), &files[1], &files)
+                });
+                let folders = files.each_ref().map(|f| saved_by(dir.path(), f, &files));
+                assert_ne!(folders[0], folders[1]);
+                assert_eq!(folders[0], shared, "an older version finds it");
+                for folder in &folders {
+                    let save = |name: &str| std::fs::read(folder.join(name)).unwrap();
+                    assert_eq!(save(SRAM_FILE), b"played", "step {step}");
+                    assert_eq!(save("savedata/PCSE00286/slot0"), b"folder", "step {step}");
+                }
+                put(&folders[1], SRAM_FILE, b"only b");
+                saved_by(dir.path(), &files[1], &files);
+                assert_eq!(std::fs::read(shared.join(SRAM_FILE)).unwrap(), b"played");
+                assert_eq!(
+                    std::fs::read(folders[1].join(SRAM_FILE)).unwrap(),
+                    b"only b"
+                );
+                if !hit {
+                    assert!(step > 3);
+                    return;
+                }
             }
         }
 

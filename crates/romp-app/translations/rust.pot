@@ -415,6 +415,10 @@ msgid "Notification"
 msgstr ""
 
 #: crates/romp-app/src/app/outside.rs
+msgid "Could not set up {name}'s user: {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/outside.rs
 msgid "Setting up {name}…"
 msgstr ""
 
@@ -424,10 +428,6 @@ msgstr ""
 
 #: crates/romp-app/src/app/outside.rs
 msgid "{name} needs files your server doesn't have: {}. Add them to the Switch platform's firmware in RomM."
-msgstr ""
-
-#: crates/romp-app/src/app/outside.rs
-msgid "Could not set up {name}'s user: {e}"
 msgstr ""
 
 #: crates/romp-app/src/app/patches.rs
@@ -504,6 +504,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
 msgid "This game's saves aren't synced: {} is a link, and RomP doesn't follow links to saves. Put the folder itself there to sync them."
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "Connect to RomM once first, so your saves don't mix with another account's."
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs

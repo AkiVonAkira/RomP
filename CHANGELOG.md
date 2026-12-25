@@ -38,6 +38,8 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - When RomP or the computer goes down while an emulator writes a save made of folders, the last whole save goes to the backups and RomP asks before it syncs what was left.
 - A save with a file that can't be synced under its name is no longer sent without that file.
 - A power cut no longer leaves a save half replaced.
+- Another user of the same RomM server no longer gets the saves of whoever played on this computer before. The first one to sign in keeps the saves already here. An older version of RomP asks anyone else to sign in again.
+- Files of one game with the same name in different folders keep their own saves. Each of them gets a copy of the saves they shared.
 - Signing in finds every save kept for that server, also those of patched games, playthroughs, other files of a game and emulators outside RomP.
 
 ## [0.25.0] - 2026-12-20

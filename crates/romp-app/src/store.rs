@@ -2,6 +2,7 @@ mod collections;
 
 pub use collections::{CollectionItem, CollectionKind, CollectionRecord};
 
+use crate::accounts::Account;
 use crate::romm::client::Error;
 use crate::romm::types::{Platform, PlayStatus, Progress, Rom, RomMetadata, ServerFile};
 use crate::versions;
@@ -202,6 +203,13 @@ fn json_column<T: serde::de::DeserializeOwned + Default>(text: Option<String>) -
 
 fn non_empty(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
+}
+
+const OTHER_SERVER: &str = "other_account_server";
+
+/// Tells a token from the one before it without keeping it.
+fn token_mark(token: &str) -> u32 {
+    crate::paths::fnv1a(token.as_bytes()) as u32
 }
 
 fn library_folder_key(server: &str) -> String {
@@ -1409,11 +1417,61 @@ impl Store {
         tx.commit().expect("commit");
     }
 
-    pub fn switch_server(&mut self, server: &str) {
-        if self.get("server").as_deref() != Some(server) {
+    /// The server signed in to.
+    pub fn server(&self) -> Option<String> {
+        self.get("server").or_else(|| self.get(OTHER_SERVER))
+    }
+
+    /// Who is signed in, when that was with this token: an older version of RomP signs in
+    /// without saying who it is.
+    pub fn account(&self, token: &str) -> Option<Account> {
+        let (account, mark): (Account, u32) = serde_json::from_str(&self.get("account")?).ok()?;
+        (mark == token_mark(token)).then_some(account)
+    }
+
+    /// Signs in to a server. The library, and what is known of saves synced, stays only when it
+    /// is certain that the account does.
+    pub fn sign_in(&mut self, server: &str, who: Option<&Account>, token: &str, first: bool) {
+        let before = self
+            .get("account")
+            .and_then(|json| serde_json::from_str::<(Account, u32)>(&json).ok());
+        let same = self.server().as_deref() == Some(server)
+            && before
+                .zip(who)
+                .is_some_and(|((before, _), who)| before.is(who));
+        if !same {
             self.clear_library();
-            self.set("server", server);
         }
+        self.set_account(server, who, token, first);
+    }
+
+    /// An older version of RomP knows one folder of saves for each server, the first account's.
+    /// It finds no one signed in while another account is, so it can't sync that folder for it.
+    pub fn set_account(&mut self, server: &str, who: Option<&Account>, token: &str, first: bool) {
+        self.forget_account();
+        self.set(if first { "server" } else { OTHER_SERVER }, server);
+        if let Some(who) = who {
+            let json = serde_json::to_string(&(who, token_mark(token)));
+            self.set("account", &json.expect("an account serializes"));
+        }
+    }
+
+    pub fn forget_account(&mut self) {
+        for key in ["server", OTHER_SERVER, "account"] {
+            self.remove(key);
+        }
+    }
+
+    /// Forgets what was synced and what waits, as the saves here turned out to be another
+    /// account's. Syncs already begun end as cancelled.
+    pub fn forget_synced_saves(&mut self) {
+        self.library += 1;
+        self.conn
+            .execute_batch(
+                "BEGIN; DELETE FROM in_game_save_sync; DELETE FROM state_sync;
+                 DELETE FROM channel_sync; DELETE FROM pending_saves; COMMIT;",
+            )
+            .expect("forget synced saves");
     }
 
     pub fn game_count(&self) -> usize {
@@ -1540,6 +1598,36 @@ mod tests {
 
     fn ids(s: &Store, f: GameFilter) -> Vec<i64> {
         s.games(&f).into_iter().map(|g| g.id).collect()
+    }
+
+    #[test]
+    fn another_account_on_the_same_server_starts_with_nothing_synced() {
+        let who = |id: i64, name: &str| Account {
+            server: "server-1".into(),
+            id,
+            name: name.into(),
+        };
+        let (ada, bo) = (who(1, "ada"), who(2, "bo"));
+        let mut s = Store::open_in_memory().unwrap();
+        s.sign_in("http://a/", Some(&ada), "t1", true);
+        s.set_in_game_save_record(7, "", "hash", 1);
+        s.add_pending(7);
+        s.sign_in("http://a/", Some(&ada), "t2", true);
+        assert!(s.in_game_save_record(7, "").is_some(), "paired again");
+        assert_eq!(s.account("t2"), Some(ada));
+        assert_eq!(s.account("t3"), None, "signed in by an older version");
+
+        s.sign_in("http://a/", Some(&bo), "t3", false);
+        assert_eq!(s.in_game_save_record(7, ""), None);
+        assert_eq!(s.pending(), Vec::<i64>::new());
+        assert_eq!(s.server().as_deref(), Some("http://a/"));
+        assert_eq!(s.get("server"), None, "an older version asks to sign in");
+
+        s.set_in_game_save_record(7, "", "hash", 1);
+        s.sign_in("http://a/", None, "t4", true);
+        assert_eq!(s.in_game_save_record(7, ""), None, "it may be anyone");
+        s.forget_account();
+        assert_eq!(s.server(), None);
     }
 
     #[test]
@@ -1873,14 +1961,19 @@ mod tests {
     #[test]
     fn switching_server_clears_the_library_only_when_it_changes() {
         let mut s = seeded();
+        let who = Account {
+            server: "server-1".into(),
+            id: 1,
+            name: "ada".into(),
+        };
         s.set("last_sync_at", "t");
-        s.switch_server("http://a/");
+        s.sign_in("http://a/", Some(&who), "", true);
         assert_eq!(s.game_count(), 0);
         assert_eq!(s.get("server").as_deref(), Some("http://a/"));
         assert_eq!(s.get("last_sync_at"), None);
         s.upsert_games(&[rom(1, 1, "A", "x")]);
         s.set("last_sync_at", "t");
-        s.switch_server("http://a/");
+        s.sign_in("http://a/", Some(&who), "", true);
         assert_eq!(s.game_count(), 1);
         assert_eq!(s.get("last_sync_at").as_deref(), Some("t"));
     }

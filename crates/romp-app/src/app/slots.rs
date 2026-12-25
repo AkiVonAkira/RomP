@@ -109,10 +109,9 @@ impl Controller {
         let game = self.game_saves(detail);
         let chosen = self.console_choices();
         let core = crate::console_settings::chosen_core(&chosen, &detail.platform_slug);
-        let states_dir = game.as_ref().map_or_else(
-            || crate::paths::game_save_dir(&crate::paths::data_dir(), &self.server(), detail.id),
-            saves::GameSaves::states_dir,
-        );
+        let states_dir = game
+            .as_ref()
+            .map_or_else(|| self.save_dir(detail.id), saves::GameSaves::states_dir);
         let now = std::time::SystemTime::now();
         let paired = self.sync_device().is_some();
         let (record, pending) = {

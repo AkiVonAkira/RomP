@@ -83,6 +83,11 @@ pub(super) fn from_channel(outcome: Outcome) -> Result<Synced, Error> {
     })
 }
 
+/// Why nothing starts while it isn't known whose the saves here are (see `accounts`).
+pub(super) fn unknown_account_text() -> String {
+    tr!("Connect to RomM once first, so your saves don't mix with another account's.")
+}
+
 pub(super) fn unreadable_text() -> String {
     tr!("This save can't be read by this emulator")
 }
@@ -552,11 +557,9 @@ fn selected_saves(
     base: PathBuf,
     allow_channels: bool,
 ) -> GameSaves {
-    let mut variant = store.chosen_file(detail.id).map(|file| {
-        let variant = saves::variant_of(&file, &store.file_choices(detail.id)[1..]);
-        saves::adopt_unmarked(&base, &file, &variant);
-        variant
-    });
+    let mut variant = store
+        .chosen_file(detail.id)
+        .map(|file| saves::file_variant(&base, &file, &store.file_choices(detail.id)[1..]));
     let mut base_dir = base;
     let mut playthrough = None;
     let mut patched = false;
@@ -656,6 +659,9 @@ impl Controller {
     }
 
     pub(super) fn sync_device(&self) -> Option<String> {
+        if !self.knows_saves() {
+            return None;
+        }
         let store = self.shared.store.lock().unwrap();
         let scopes = store.get("scopes")?;
         scopes
@@ -709,7 +715,7 @@ impl Controller {
 
     /// A game's saves as `core` keeps them, whichever emulator is chosen now.
     pub(super) fn game_saves_for(&self, detail: &GameDetail, core: &'static CoreInfo) -> GameSaves {
-        let base = paths::game_save_dir(&paths::data_dir(), &self.server(), detail.id);
+        let base = self.save_dir(detail.id);
         selected_saves(
             &self.shared.store.lock().unwrap(),
             detail,

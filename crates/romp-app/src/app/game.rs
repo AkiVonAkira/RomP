@@ -888,6 +888,10 @@ impl Controller {
             );
             return;
         }
+        if !self.knows_saves() {
+            self.game_status(detail.id, super::save_sync::unknown_account_text());
+            return;
+        }
         if self.syncs.borrow().syncing(detail.id) {
             self.game_status(
                 detail.id,
@@ -1128,7 +1132,7 @@ impl Controller {
         let (Some(bootrom), Some(flash)) = (bios.bootrom, bios.flash) else {
             return;
         };
-        let save_dir = paths::game_save_dir(&paths::data_dir(), &self.server(), detail.id);
+        let save_dir = self.save_dir(detail.id);
         let hdd = match xemu::prepare_hdd(&template, &save_dir) {
             Ok(hdd) => hdd,
             Err(e) => {
@@ -2112,11 +2116,7 @@ impl Controller {
         }
         let _ = std::fs::remove_dir_all(super::patches::cache_dir(&self.server(), detail.id));
         let _ = std::fs::remove_dir_all(paths::unpacked_dir().join(detail.id.to_string()));
-        crate::azahar_saves::remove_installed_for_game(&paths::game_save_dir(
-            &paths::data_dir(),
-            &self.server(),
-            detail.id,
-        ));
+        crate::azahar_saves::remove_installed_for_game(&self.save_dir(detail.id));
         self.shared
             .store
             .lock()
