@@ -35,6 +35,10 @@ pub fn open_scummvm(
     session: &str,
     unpacking: &mut dyn FnMut(u8),
 ) -> Result<LoadedRom> {
+    unpack_scummvm(path, session, unpacking).inspect_err(|_| discard(session, None))
+}
+
+fn unpack_scummvm(path: &Path, session: &str, unpacking: &mut dyn FnMut(u8)) -> Result<LoadedRom> {
     let ext = path
         .extension()
         .unwrap_or_default()
@@ -79,6 +83,35 @@ pub fn open_scummvm(
 }
 
 pub fn open_rom(
+    rom_path: &Path,
+    session_id: &str,
+    disc_cache: Option<&Path>,
+    need_fullpath: bool,
+    valid_extensions: &str,
+    opens_zips: bool,
+    unpacking: &mut dyn FnMut(u8),
+) -> Result<LoadedRom> {
+    unpack_rom(
+        rom_path,
+        session_id,
+        disc_cache,
+        need_fullpath,
+        valid_extensions,
+        opens_zips,
+        unpacking,
+    )
+    .inspect_err(|_| discard(session_id, disc_cache))
+}
+
+/// Removes what a game that can't be opened left unpacked, so it doesn't keep the disk full.
+fn discard(session_id: &str, disc_cache: Option<&Path>) {
+    let _ = std::fs::remove_dir_all(scratch_dir(session_id));
+    if let Some(cache) = disc_cache.filter(|dir| UnpackedMarker::read(dir).is_none()) {
+        let _ = empty_dir(cache);
+    }
+}
+
+fn unpack_rom(
     rom_path: &Path,
     session_id: &str,
     disc_cache: Option<&Path>,
@@ -216,10 +249,8 @@ fn open_zip(
     let mut entry = archive
         .by_index(idx)
         .with_context(|| format!("decompress zip entry {name}"))?;
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("decompress zip entry {name}"))?;
+    let mut bytes =
+        read_entry(&mut entry, size).with_context(|| format!("decompress zip entry {name}"))?;
     settle(&mut bytes);
 
     if !need_fullpath {
@@ -242,6 +273,7 @@ fn open_zip(
         .file_name()
         .ok_or_else(|| anyhow!("invalid entry name in archive: {name}"))?;
     let out_path = base.join(file_name);
+    Room::for_bytes(&base, bytes.len() as u64)?;
     std::fs::write(&out_path, &bytes).with_context(|| format!("write {}", out_path.display()))?;
     let canon = dunce::canonicalize(&out_path).unwrap_or(out_path);
     Ok(LoadedRom {
@@ -327,12 +359,12 @@ fn open_7z(
         info!(archive = %archive_path.display(), entry = %name, size, "extracted ROM from 7z archive");
     }
 
-    let mut bytes: Vec<u8> = Vec::with_capacity(size as usize);
+    let mut bytes: Vec<u8> = Vec::new();
     let chosen_name = name.clone();
     reader
         .for_each_entries(|entry, reader| {
             if entry.name() == chosen_name {
-                std::io::copy(reader, &mut bytes)?;
+                bytes = read_entry(reader, size)?;
                 return Ok(false);
             }
             Ok(true)
@@ -360,6 +392,7 @@ fn open_7z(
         .file_name()
         .ok_or_else(|| anyhow!("invalid entry name in archive: {name}"))?;
     let out_path = base.join(file_name);
+    Room::for_bytes(&base, bytes.len() as u64)?;
     std::fs::write(&out_path, &bytes).with_context(|| format!("write {}", out_path.display()))?;
     let canon = dunce::canonicalize(&out_path).unwrap_or(out_path);
     Ok(LoadedRom {
@@ -696,9 +729,10 @@ fn extract_entries_single_pass(
                     .by_index(i)
                     .with_context(|| format!("read zip entry {i}"))?;
                 if !entry.is_dir() && wanted(&entry.name()?) {
-                    total += entry.size();
+                    total = total.saturating_add(entry.size());
                 }
             }
+            let mut room = Room::for_bytes(base, total)?;
             for i in 0..archive.len() {
                 let mut entry = archive
                     .by_index(i)
@@ -716,7 +750,7 @@ fn extract_entries_single_pass(
                 }
                 let mut out = std::fs::File::create(&out_path)
                     .with_context(|| format!("create {}", out_path.display()))?;
-                copy_counted(&mut entry, &mut out, &mut done, total, unpacking)
+                copy_counted(&mut entry, &mut out, &mut done, total, &mut room, unpacking)
                     .with_context(|| format!("decompress zip entry {name}"))?;
                 extracted.push((name, out_path));
             }
@@ -731,7 +765,8 @@ fn extract_entries_single_pass(
                 .iter()
                 .filter(|e| !e.is_directory() && wanted(e.name()))
                 .map(sevenz_rust2::ArchiveEntry::size)
-                .sum();
+                .fold(0, u64::saturating_add);
+            let mut room = Room::for_bytes(base, total)?;
             reader
                 .for_each_entries(|entry, r| {
                     let name = entry.name().to_string();
@@ -746,7 +781,7 @@ fn extract_entries_single_pass(
                     let mut out = std::fs::File::create(&out_path).map_err(|e| {
                         std::io::Error::other(format!("create {}: {e}", out_path.display()))
                     })?;
-                    copy_counted(r, &mut out, &mut done, total, unpacking)?;
+                    copy_counted(r, &mut out, &mut done, total, &mut room, unpacking)?;
                     extracted.push((name, out_path));
                     Ok(true)
                 })
@@ -757,12 +792,101 @@ fn extract_entries_single_pass(
     Ok(extracted)
 }
 
+/// All of an entry of `size` bytes. A size too big for this computer is an error and not a crash.
+fn read_entry(from: &mut dyn Read, size: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(usize::try_from(size).unwrap_or(usize::MAX))?;
+    from.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// The free space unpacking may use. Some is always left for saves and other programs.
+struct Room {
+    free: Box<dyn Fn() -> Option<u64>>,
+    /// Bytes to write before the free space is read again, as other programs use it too.
+    until_checked: u64,
+}
+
+impl Room {
+    const KEPT_FREE: u64 = 256 << 20;
+    const CHECK_EVERY: u64 = 64 << 20;
+
+    /// Fails when `bytes` don't fit in `dir`. Where the free space can't be read they are tried.
+    fn for_bytes(dir: &Path, bytes: u64) -> std::io::Result<Self> {
+        let dir = dir.to_path_buf();
+        Self::with(Box::new(move || free_space(&dir)), bytes)
+    }
+
+    fn with(free: Box<dyn Fn() -> Option<u64>>, bytes: u64) -> std::io::Result<Self> {
+        let room = Self {
+            free,
+            until_checked: Self::CHECK_EVERY,
+        };
+        room.check(bytes)?;
+        Ok(room)
+    }
+
+    fn check(&self, bytes: u64) -> std::io::Result<()> {
+        let needed = bytes.saturating_add(Self::KEPT_FREE);
+        match (self.free)() {
+            Some(free) if free < needed => {
+                let mb = |bytes: u64| bytes.div_ceil(1 << 20);
+                Err(std::io::Error::other(format!(
+                    "not enough free disk space to unpack the game: it needs {} MB and {} MB is free",
+                    mb(needed),
+                    free >> 20
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn wrote(&mut self, bytes: u64) -> std::io::Result<()> {
+        self.until_checked = self.until_checked.saturating_sub(bytes);
+        if self.until_checked == 0 {
+            self.until_checked = Self::CHECK_EVERY;
+            self.check(0)?;
+        }
+        Ok(())
+    }
+}
+
+// The widths of these fields differ between Linux and macOS.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `dir` ends with a zero byte, and `stat` is read only once the call has filled it.
+    let stat = unsafe {
+        if libc::statvfs(dir.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+#[cfg(windows)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let dir: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    let none = std::ptr::null_mut();
+    // SAFETY: `dir` ends with a zero, and `free` outlives the call.
+    let read = unsafe { GetDiskFreeSpaceExW(dir.as_ptr(), &mut free, none, none) };
+    (read != 0).then_some(free)
+}
+
 /// Copies one entry out, saying each new whole percent of the disc's bytes that is now unpacked.
 fn copy_counted(
     from: &mut dyn Read,
     to: &mut dyn Write,
     done: &mut u64,
     total: u64,
+    room: &mut Room,
     unpacking: &mut dyn FnMut(u8),
 ) -> std::io::Result<()> {
     let percent = |done: u64| (done.min(total) * 100).checked_div(total).unwrap_or(100) as u8;
@@ -773,6 +897,7 @@ fn copy_counted(
             return Ok(());
         }
         to.write_all(&buf[..n])?;
+        room.wrote(n as u64)?;
         let before = percent(*done);
         *done += n as u64;
         if percent(*done) != before {
@@ -1425,6 +1550,111 @@ mod tests {
         let (third, said) = launch(&archive, &cache);
         assert!(!said.is_empty());
         assert_eq!(std::fs::read(&third).unwrap(), b"a bigger disc than before");
+    }
+
+    /// A zip whose `name` holds `body` but says it is `size` bytes long.
+    fn understating_zip(path: &Path, name: &str, body: &[u8], size: u32) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, body).unwrap();
+        zip.finish().unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        assert!(bytes.len() < body.len() / 100, "it inflates");
+        let real = (body.len() as u32).to_le_bytes();
+        let mut changed = 0;
+        for (header, at) in [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)] {
+            let starts: Vec<usize> = bytes
+                .windows(4)
+                .enumerate()
+                .filter(|(_, w)| w == header)
+                .map(|(i, _)| i + at)
+                .collect();
+            for start in starts {
+                let field = &mut bytes[start..start + 4];
+                if field == real {
+                    field.copy_from_slice(&size.to_le_bytes());
+                    changed += 1;
+                }
+            }
+        }
+        assert_eq!(changed, 2, "a size in each header");
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn an_archive_that_holds_more_than_it_says_is_not_unpacked_and_leaves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let body = vec![0; 3_000_000];
+        for (name, whole_path) in [("Game.iso", true), ("Game.sfc", true), ("Game.sfc", false)] {
+            let archive = tmp.path().join("Game.zip");
+            understating_zip(&archive, name, &body, 1000);
+            let session = format!("test-bomb-{}-{name}-{whole_path}", std::process::id());
+            let opened = open_rom(
+                &archive,
+                &session,
+                None,
+                whole_path,
+                "iso|sfc",
+                false,
+                &mut |_| {},
+            );
+            let error = format!("{:#}", opened.err().expect(name));
+            assert!(error.contains("declared"), "{error}");
+            assert!(!scratch_dir(&session).exists(), "{name}");
+        }
+        let archive = tmp.path().join("Game.zip");
+        understating_zip(&archive, "Game/play.scummvm", &body, 1000);
+        let session = format!("test-bomb-scummvm-{}", std::process::id());
+        assert!(open_scummvm(&archive, &session, &mut |_| {}).is_err());
+        assert!(!scratch_dir(&session).exists());
+
+        understating_zip(&archive, "Game.iso", &body, 1000);
+        let cache = tmp.path().join("kept");
+        std::fs::create_dir(&cache).unwrap();
+        let kept = open_rom(
+            &archive,
+            "test-bomb-kept",
+            Some(&cache),
+            true,
+            "iso",
+            false,
+            &mut |_| {},
+        );
+        assert!(kept.is_err());
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn unpacking_stops_before_the_disk_is_full() {
+        const MB: u64 = 1 << 20;
+        let disk = |free: u64| -> Box<dyn Fn() -> Option<u64>> { Box::new(move || Some(free)) };
+        assert!(Room::with(disk(300 * MB), 44 * MB).is_ok());
+        let error = Room::with(disk(300 * MB), 45 * MB).err().unwrap();
+        assert!(
+            error.to_string().contains("needs 301 MB and 300 MB"),
+            "{error}"
+        );
+        assert!(Room::with(disk(300 * MB), u64::MAX).is_err());
+        assert!(Room::with(Box::new(|| None), u64::MAX).is_ok());
+
+        // Another program fills the disk meanwhile.
+        let left = std::cell::Cell::new(1000 * MB);
+        let free = move || Some(left.replace(left.get().saturating_sub(400 * MB)));
+        let mut room = Room::with(Box::new(free), 500 * MB).unwrap();
+        let (mut out, mut done) = (std::io::sink(), 0);
+        let mut endless = std::io::repeat(0).take(500 * MB);
+        let copied = copy_counted(
+            &mut endless,
+            &mut out,
+            &mut done,
+            500 * MB,
+            &mut room,
+            &mut |_| {},
+        );
+        assert!(copied.unwrap_err().to_string().contains("free disk space"));
+        assert!(done < 200 * MB, "{done}");
+        assert!(free_space(&std::env::temp_dir()).unwrap() > 0);
     }
 
     #[test]

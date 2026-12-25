@@ -936,6 +936,21 @@ mod tests {
     }
 
     #[test]
+    fn a_download_that_holds_more_than_it_says_is_refused() {
+        let mut bytes = zip_with("core.so", &[0; 100_000]);
+        let real = 100_000u32.to_le_bytes();
+        for at in 0..bytes.len() - 4 {
+            if bytes[at..at + 4] == real {
+                bytes[at..at + 4].copy_from_slice(&1000u32.to_le_bytes());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let error = extract_into(&bytes, dir.path(), "core.so".as_ref()).unwrap_err();
+        assert!(error.contains("declared"), "{error}");
+        assert!(dir.path().join("core.so").metadata().unwrap().len() < 2000);
+    }
+
+    #[test]
     fn dosbox_pure_keeps_a_games_changes_apart_except_when_installing_a_system() {
         let kept = |options: &[(String, String)]| {
             options
