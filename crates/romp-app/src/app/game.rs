@@ -1056,7 +1056,7 @@ impl Controller {
             let xemu = Xemu::new(paths::cores_dir().join("xemu"));
             let exe = xemu
                 .ensure(&http, offline, |f| {
-                    fetching_status(library_session, id, "xemu", f)
+                    fetching_status(library_session, id, "xemu", f);
                 })
                 .await;
             let hdd = match exe {
