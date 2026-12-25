@@ -1143,6 +1143,55 @@ mod tests {
     }
 
     #[test]
+    fn opening_settings_ends_an_open_question_until_the_game_starts_again() {
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        c.open_game(1);
+        let detail = c.current_game().unwrap();
+        for _ in 0..2 {
+            c.preparing.set(true);
+            c.show_conflict(pending_launch(&detail));
+            assert!(ui.get_save_conflict());
+            c.open_settings();
+            assert!(!ui.get_save_conflict());
+            assert!(!c.preparing.get(), "updates and other games still wait");
+            assert!(
+                c.pending_launch.borrow().is_none(),
+                "queued saves still wait"
+            );
+            c.back_to_library();
+            c.open_game(1);
+        }
+    }
+
+    #[test]
+    fn another_emulators_save_is_not_copied_while_a_question_is_open() {
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        c.open_game(1);
+        let detail = c.current_game().unwrap();
+        *c.client.borrow_mut() = Some(Client::new("http://localhost/".parse().unwrap()));
+        {
+            let store = c.shared.store.lock().unwrap();
+            store.set("scopes", "devices.write");
+            store.set("device_uuid", "dev");
+        }
+        let other = saves::OtherSave {
+            id: 8,
+            emulator: "bsnes".into(),
+            at: 0,
+            hash: None,
+        };
+        *c.other_save.borrow_mut() = Some((1, other));
+        c.show_conflict(pending_launch(&detail));
+        c.use_other_save();
+        assert!(!c.syncs.borrow().syncing(1));
+        assert_eq!(ui.get_game_status(), "");
+        assert!(ui.get_save_conflict());
+        c.clear_conflict();
+        c.use_other_save();
+        assert!(c.syncs.borrow().syncing(1));
+    }
+
+    #[test]
     fn failed_answers_keep_the_save_target_locked_until_dismissed() {
         let (c, ui, _dir) = super::super::test_ui::controller();
         c.open_game(1);

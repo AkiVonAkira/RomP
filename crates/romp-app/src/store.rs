@@ -89,7 +89,7 @@ pub struct ChannelRecord {
     pub held_snapshot_id: Option<i64>,
     pub held_save_hash: Option<String>,
     pub local_save_hash: Option<String>,
-    /// core, then slot, to content hash.
+    /// core, then slot, to content hash, marked (`channels::absent`) when only RomM has it.
     pub states: BTreeMap<String, BTreeMap<String, String>>,
     pub adopted: bool,
 }

@@ -461,16 +461,32 @@ fn save_record(store: &Mutex<Store>, game: &GameSaves, record: &ChannelRecord) {
     });
 }
 
+const ABSENT: &str = "absent:";
+
+/// Marks a state RomM still has and this device doesn't. The resume state goes when a save is
+/// taken, as the old save made it, and that is no deletion to send, no reason to ask, and no
+/// reason to bring the old one back.
+fn absent(hash: &str) -> String {
+    format!("{ABSENT}{hash}")
+}
+
 fn held_contents(record: &ChannelRecord, core: &str) -> (Content, Content) {
-    let states = record.states.get(core).cloned().unwrap_or_default();
-    let remote = Content {
+    let mut remote = Content {
         save: record.held_save_hash.clone(),
-        states: states.clone(),
+        ..Content::default()
     };
-    let local = Content {
+    let mut local = Content {
         save: record.local_save_hash.clone(),
-        states,
+        ..Content::default()
     };
+    for (slot, hash) in record.states.get(core).into_iter().flatten() {
+        let there = hash.strip_prefix(ABSENT);
+        if there.is_none() {
+            local.states.insert(slot.clone(), hash.clone());
+        }
+        let there = there.unwrap_or(hash).to_string();
+        remote.states.insert(slot.clone(), there);
+    }
     (remote, local)
 }
 
@@ -561,7 +577,12 @@ async fn take(
                     return Ok(Taken::Unreadable);
                 }
                 record.held_save_hash = save.content_hash.clone();
-                set_slot(record, core, "auto", None);
+                let auto = Item::State("auto".into());
+                let kept_there = current.states.get(core).and_then(|bank| bank.get("auto"));
+                let kept_there = kept_there
+                    .filter(|_| !items.contains(&auto))
+                    .and_then(|state| state.content_hash.as_deref());
+                set_slot(record, core, "auto", kept_there.map(absent));
                 record.local_save_hash = Some(romm_hash(&bytes));
                 local.save = Some(bytes);
                 local.states.remove("auto");
@@ -673,9 +694,13 @@ fn settle(
     if hardcore {
         return;
     }
+    let held = held_contents(record, core).1;
     for slot in STATE_SLOTS {
         if !push.contains(&Item::State(slot.to_string())) {
-            set_slot(record, core, slot, current.states.get(slot).cloned());
+            let gone = !here.states.contains_key(slot) && !held.states.contains_key(slot);
+            let there = current.states.get(slot);
+            let hash = there.map(|hash| if gone { absent(hash) } else { hash.clone() });
+            set_slot(record, core, slot, hash);
         }
     }
 }
@@ -868,7 +893,7 @@ fn theirs_of(current: Option<&Snapshot>, record: &ChannelRecord, core: &str) -> 
     let mut theirs = content_of(current, core);
     if current.is_some_and(|c| c.is_hardcore) {
         // RomM drops states from a hardcore snapshot; that is not RomP's slots changing there.
-        theirs.states = record.states.get(core).cloned().unwrap_or_default();
+        theirs.states = held_contents(record, core).0.states;
     }
     theirs
 }
@@ -3010,6 +3035,92 @@ mod sync_tests {
         let record = record(&store).unwrap();
         assert_eq!(record.held_snapshot_id, Some(4));
         assert!(slots(&record).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_resume_state_a_new_save_retires_is_neither_deleted_on_romm_nor_asked_about() {
+        for (played, moved) in [(false, false), (true, false), (false, true)] {
+            let server = MockServer::start().await;
+            let one = snap(4, Some(b"S1"), &[("auto", b"A0")]);
+            let listing = |current: Value| json!([channel("c1", "default", Some(current))]);
+            Mock::given(method("GET"))
+                .and(path("/api/channels"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(listing(one)))
+                .up_to_n_times(3)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            let two = snap(5, Some(b"S2"), &[("auto", b"A2")]);
+            listed(&server, listing(two)).await;
+            serves(&server, b"S1", 1).await;
+            serves(&server, b"A0", 0).await;
+            serves(&server, b"S2", u64::from(moved)).await;
+            serves(&server, b"A2", u64::from(moved)).await;
+            // The first take breaks off once the save is in place.
+            Mock::given(method("GET"))
+                .and(path("/api/snapshots/4"))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/api/snapshots/4"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(snap(4, None, &[])))
+                .mount(&server)
+                .await;
+            holds(&server, 5, u64::from(moved)).await;
+            push_answers(&server, 201, snap(6, Some(b"S3"), &[("auto", b"A3")])).await;
+            let dir = tempfile::tempdir().unwrap();
+            put(dir.path(), SRAM_FILE, b"S0");
+            put(dir.path(), "auto.state", b"A0");
+            let store = store();
+            held(&store, "c1", 3, Some(b"S0"), &[("auto", b"A0")]);
+            let broken = sync(&server, &store, dir.path()).await;
+            assert!(matches!(broken, Err(Error::Status(500))), "{broken:?}");
+            if played {
+                assert_eq!(
+                    sync(&server, &store, dir.path()).await.unwrap(),
+                    Outcome::InSync
+                );
+                put(dir.path(), SRAM_FILE, b"S3");
+                put(dir.path(), "auto.state", b"A3");
+                let after = sync(&server, &store, dir.path()).await.unwrap();
+                assert_eq!(after, Outcome::Uploaded);
+                assert_eq!(pushes(&server).await.len(), 1);
+                continue;
+            }
+            for _ in 0..2 {
+                let again = sync(&server, &store, dir.path()).await.unwrap();
+                assert_eq!(again, Outcome::InSync);
+                assert_eq!(read(dir.path(), "auto.state"), None);
+            }
+            if moved {
+                let after = sync(&server, &store, dir.path()).await.unwrap();
+                assert_eq!(after, Outcome::Downloaded);
+                assert_eq!(read(dir.path(), "auto.state").unwrap(), b"A2");
+            }
+            assert!(pushes(&server).await.is_empty(), "a deletion went to RomM");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_left_unanswered_comes_back_with_the_next_sync() {
+        let server = MockServer::start().await;
+        let current = snap(4, Some(b"S2"), &[]);
+        listed(&server, json!([channel("c1", "default", Some(current))])).await;
+        no_push(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), SRAM_FILE, b"S1");
+        let store = store();
+        held(&store, "c1", 3, Some(b"S0"), &[]);
+        let before = record(&store);
+        for _ in 0..2 {
+            let result = sync(&server, &store, dir.path()).await.unwrap();
+            assert!(matches!(result, Outcome::Conflict(_)), "{result:?}");
+            assert_eq!(record(&store), before);
+            assert_eq!(read(dir.path(), SRAM_FILE).unwrap(), b"S1");
+        }
     }
 
     #[tokio::test]

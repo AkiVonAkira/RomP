@@ -20,6 +20,8 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - Replacing a save that is a folder, as for Nintendo 3DS, PS Vita and Wii U, no longer risks losing it when the disk is full or RomP is closed halfway.
 - Playing on while a save uploads no longer marks the newer save as synced.
 - Signing out or changing server forgets which saves were synced, so another server's game can't take their place. Saves not sent yet stay on this computer and sync when you sign in to the same server again.
+- Opening Settings while RomP asks which save to keep no longer holds up other syncs and updates. RomP asks again when the game next syncs or starts.
+- Taking a newer save from RomM 5.5 no longer deletes its resume state there, or asks about it, at the next sync.
 - The question whether to play without syncing closes with its game's page, and a download cancelled at the last moment stays cancelled.
 
 ## [0.25.0] - 2026-12-20
