@@ -1,7 +1,7 @@
 use crate::frontend::Frontend;
 use romp_libretro as lr;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 
 const SRAM_CHECK: Duration = Duration::from_secs(2);
@@ -41,10 +41,30 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// Copies a file into the backups RomP keeps beside it, in a folder named after the time as its
+/// others are, and waits until the disk has it.
+fn back_up(path: &Path) -> std::io::Result<PathBuf> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let folder = path.with_file_name("backup").join(format!("{now:015}"));
+    std::fs::create_dir_all(&folder)?;
+    let copy = folder.join(path.file_name().unwrap_or_default());
+    std::fs::copy(path, &copy)?;
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)?
+        .sync_all()?;
+    Ok(copy)
+}
+
 pub struct StateManager {
     save_dir: PathBuf,
     states_dir: PathBuf,
     last_saved_sram: Option<Vec<u8>>,
+    /// Whether the save file is one this core couldn't take, which no backup has yet.
+    unread: bool,
     last_check: Instant,
 }
 
@@ -54,6 +74,7 @@ impl StateManager {
             save_dir: save_dir.to_path_buf(),
             states_dir: states_dir.to_path_buf(),
             last_saved_sram: None,
+            unread: false,
             last_check: Instant::now(),
         }
     }
@@ -73,21 +94,33 @@ impl StateManager {
         else {
             return Ok(());
         };
+        self.load_sram(region)
+    }
+
+    fn load_sram(&mut self, region: &mut [u8]) -> std::io::Result<()> {
         match std::fs::read(self.sram_path()) {
             Ok(bytes) if bytes.len() == region.len() => {
                 region.copy_from_slice(&bytes);
                 info!(len = bytes.len(), "SRAM loaded");
             }
-            Ok(bytes) => warn!(
-                file = bytes.len(),
-                core = region.len(),
-                "SRAM size mismatch; ignoring file"
-            ),
+            Ok(bytes) => {
+                warn!(
+                    file = bytes.len(),
+                    core = region.len(),
+                    "the save is another size than this core's, so the game starts without it"
+                );
+                self.unread = true;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
         self.last_saved_sram = Some(region.to_vec());
         Ok(())
+    }
+
+    /// Whether there is a save the game had to start without.
+    pub fn save_not_read(&self) -> bool {
+        self.unread
     }
 
     pub fn tick_sram(&mut self, core: &mut lr::Core, frontend: &mut Frontend) -> bool {
@@ -104,8 +137,23 @@ impl StateManager {
         else {
             return false;
         };
+        self.write_sram(snapshot)
+    }
+
+    fn write_sram(&mut self, snapshot: Vec<u8>) -> bool {
         if self.last_saved_sram.as_deref() == Some(&snapshot[..]) {
             return false;
+        }
+        if self.unread {
+            match back_up(&self.sram_path()) {
+                Ok(copy) => info!(copy = %copy.display(), "kept the save that wasn't read"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    warn!("the save that wasn't read stays, as it can't be backed up: {e}");
+                    return false;
+                }
+            }
+            self.unread = false;
         }
         match write_atomic(&self.sram_path(), &snapshot) {
             Ok(()) => {
@@ -258,6 +306,59 @@ mod tests {
             std::fs::read(dir.path().join("Doom.pure.zip")).unwrap(),
             b"save"
         );
+    }
+
+    #[test]
+    fn a_save_of_another_size_is_backed_up_before_the_first_write_over_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = dir.path().join("game.srm");
+        std::fs::write(&save, b"another emulator's").unwrap();
+        let mut saves = StateManager::new(dir.path(), dir.path());
+        let mut region = [0u8; 4];
+        saves.load_sram(&mut region).unwrap();
+        assert!(saves.save_not_read());
+        assert_eq!(region, [0; 4]);
+        // Nothing saved in the game yet, so nothing is written and no backup made.
+        assert!(!saves.write_sram(region.to_vec()));
+        assert!(!dir.path().join("backup").exists());
+        // No backup, no write.
+        std::fs::write(dir.path().join("backup"), b"in the way").unwrap();
+        assert!(!saves.write_sram(vec![1; 4]));
+        assert_eq!(std::fs::read(&save).unwrap(), b"another emulator's");
+        std::fs::remove_file(dir.path().join("backup")).unwrap();
+        for played in [vec![1; 4], vec![2; 4]] {
+            assert!(saves.write_sram(played.clone()));
+            assert_eq!(std::fs::read(&save).unwrap(), played);
+        }
+        let backups: Vec<_> = std::fs::read_dir(dir.path().join("backup"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let stamp = backups[0].file_name().unwrap().to_str().unwrap();
+        assert!(stamp.len() == 15 && stamp.bytes().all(|b| b.is_ascii_digit()));
+        assert_eq!(
+            std::fs::read(backups[0].join("game.srm")).unwrap(),
+            b"another emulator's"
+        );
+    }
+
+    #[test]
+    fn a_save_that_was_read_or_absent_needs_no_backup() {
+        for before in [Some([7u8; 4]), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let save = dir.path().join("game.srm");
+            if let Some(bytes) = before {
+                std::fs::write(&save, bytes).unwrap();
+            }
+            let mut saves = StateManager::new(dir.path(), dir.path());
+            let mut region = [0u8; 4];
+            saves.load_sram(&mut region).unwrap();
+            assert!(!saves.save_not_read());
+            assert_eq!(region, before.unwrap_or_default());
+            assert!(saves.write_sram(vec![1; 4]));
+            assert!(!dir.path().join("backup").exists());
+        }
     }
 
     #[test]

@@ -386,6 +386,9 @@ fn run(args: &Args, frontend: &mut Frontend, link: &Link) -> anyhow::Result<()> 
         sample_rate: av.timing.sample_rate,
     });
     let mut rotation = lr::rotation();
+    if saves.save_not_read() {
+        link.send(&RunnerMsg::SaveNotRead);
+    }
     link.send(&RunnerMsg::Rotation(rotation as u8));
     link.send(&RunnerMsg::Controllers {
         ports: lr::controller_info()

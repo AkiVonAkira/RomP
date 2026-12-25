@@ -187,4 +187,7 @@ pub enum RunnerMsg {
     Unpacking {
         percent: u8,
     },
+    /// The save file is another size than this emulator's saves, so the game started without it.
+    /// It is copied to the backups before the game first saves over it.
+    SaveNotRead,
 }
