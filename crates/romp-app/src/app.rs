@@ -149,7 +149,6 @@ struct Controller {
     history: RefCell<Option<(i64, Vec<crate::channels::HistoryRow>, String)>>,
     history_generation: Cell<u64>,
     playing: RefCell<Option<crate::store::GameDetail>>,
-    syncing_game: Cell<Option<i64>>,
     syncs: RefCell<save_sync::Syncs>,
     /// Quit was asked for while saves were syncing: RomP quits once they're done.
     quitting: Cell<bool>,
@@ -157,6 +156,10 @@ struct Controller {
     /// The game to play again once it has closed, and the emulator when OpenGL
     /// is only being tried.
     game_retry: Cell<Option<(i64, Option<&'static str>)>>,
+    /// Shown over the game once it draws.
+    start_notice: RefCell<Option<String>>,
+    /// Said on the game's page once it has closed, with what its sync came to.
+    play_note: RefCell<Option<String>>,
     /// The save slot the running game was started from, for starting it the same way again.
     played_slot: Cell<Option<u8>>,
     /// The emulator whose next launch tries OpenGL without the choice being saved.
@@ -317,11 +320,12 @@ fn new_controller(
         history: RefCell::new(None),
         history_generation: Cell::new(0),
         playing: RefCell::new(None),
-        syncing_game: Cell::new(None),
         syncs: RefCell::default(),
         quitting: Cell::new(false),
         save_retry: Timer::default(),
         game_retry: Cell::new(None),
+        start_notice: RefCell::default(),
+        play_note: RefCell::default(),
         played_slot: Cell::new(None),
         opengl_trial: Cell::new(None),
         opengl_trying: Cell::new(None),
@@ -813,6 +817,8 @@ impl Controller {
         self.playing.borrow_mut().take();
         self.close_dialog();
         self.game_retry.take();
+        self.start_notice.take();
+        self.play_note.take();
         self.game_statuses.borrow_mut().clear();
     }
 

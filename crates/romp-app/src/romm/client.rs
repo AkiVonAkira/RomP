@@ -25,6 +25,30 @@ pub enum Error {
     /// A save or state that was not put in place or sent, and why. What is here is as it was.
     #[error("{0}")]
     Refused(String),
+    /// Saves that aren't synced, as they are behind a link.
+    #[error("{} is a link, which RomP doesn't follow", .0.display())]
+    Linked(std::path::PathBuf),
+}
+
+impl Error {
+    /// Whether RomM can't give the file it was asked for, now or later: it is gone or damaged
+    /// there, or something before RomM refuses it. Not when RomM was only away or failing.
+    pub fn is_lasting(&self) -> bool {
+        match self {
+            Error::Status(status) => *status < 500 && !matches!(status, 408 | 429),
+            Error::Decode(_) | Error::Conflict | Error::Refused(_) => true,
+            Error::Unreachable | Error::Unauthorized | Error::Cancelled | Error::Linked(_) => false,
+        }
+    }
+}
+
+/// A save or state as RomM sent it.
+pub struct SaveFile {
+    pub bytes: Vec<u8>,
+    /// The path RomM names a converted file by.
+    pub path: Option<String>,
+    /// Why this can't be what RomM holds, if it can't.
+    pub doubt: Option<&'static str>,
 }
 
 /// Why sign-in's first request to a server failed.
@@ -850,13 +874,12 @@ impl Client {
         .map(|_| ())
     }
 
-    pub async fn download_save(
+    fn save_request(
         &self,
         save_id: i64,
         device_id: &str,
         session_id: Option<i64>,
-        hash: Option<&str>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> reqwest::RequestBuilder {
         let mut query = vec![
             ("device_id", device_id.to_string()),
             ("optimistic", "true".to_string()),
@@ -865,8 +888,35 @@ impl Client {
             query.push(("session_id", session.to_string()));
         }
         let path = format!("/api/saves/{save_id}/content");
-        let req = self.request(reqwest::Method::GET, &path).query(&query);
+        self.request(reqwest::Method::GET, &path).query(&query)
+    }
+
+    pub async fn download_save(
+        &self,
+        save_id: i64,
+        device_id: &str,
+        session_id: Option<i64>,
+        hash: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
+        let req = self.save_request(save_id, device_id, session_id);
         self.save_bytes(req, hash).await.map(|(bytes, _)| bytes)
+    }
+
+    /// A save as RomM sends it, whole or not, to keep a copy before it is replaced there.
+    pub async fn save_as_sent(
+        &self,
+        save_id: i64,
+        device_id: &str,
+        hash: Option<&str>,
+    ) -> Result<SaveFile, Error> {
+        self.save_file(self.save_request(save_id, device_id, None), hash)
+            .await
+    }
+
+    pub async fn state_as_sent(&self, id: i64, hash: Option<&str>) -> Result<SaveFile, Error> {
+        let path = format!("/api/states/{id}/content");
+        self.save_file(self.request(reqwest::Method::GET, &path), hash)
+            .await
     }
 
     /// The one way a save or state is downloaded, with the path RomM names a converted file by.
@@ -877,25 +927,34 @@ impl Client {
         req: reqwest::RequestBuilder,
         hash: Option<&str>,
     ) -> Result<(Vec<u8>, Option<String>), Error> {
+        let file = self.save_file(req, hash).await?;
+        match file.doubt {
+            Some(why) => Err(Error::Refused(why.into())),
+            None => Ok((file.bytes, file.path)),
+        }
+    }
+
+    pub(crate) async fn save_file(
+        &self,
+        req: reqwest::RequestBuilder,
+        hash: Option<&str>,
+    ) -> Result<SaveFile, Error> {
         let resp = self.send(req).await?;
         let header = |name: &str| {
             let value = resp.headers().get(name)?.to_str().ok()?;
             Some(value.to_string())
         };
         let kind = header("Content-Type").unwrap_or_default();
-        let save_path = header("X-Save-Path");
+        let path = header("X-Save-Path");
         let bytes = resp.bytes().await.map_err(|_| Error::Unreachable)?.to_vec();
-        if is_web_page(&kind, &bytes) {
-            return Err(Error::Refused(
-                "the server sent a web page instead of the save".into(),
-            ));
-        }
-        if hash.is_some_and(|hash| !crate::saves::has_hash(&bytes, hash)) {
-            return Err(Error::Refused(
-                "the save arrived damaged from the server".into(),
-            ));
-        }
-        Ok((bytes, save_path))
+        let doubt = if is_web_page(&kind, &bytes) {
+            Some("the server sent a web page instead of the save")
+        } else if hash.is_some_and(|hash| !crate::saves::has_hash(&bytes, hash)) {
+            Some("the save arrived damaged from the server")
+        } else {
+            None
+        };
+        Ok(SaveFile { bytes, path, doubt })
     }
 
     /// A save as the files `core` reads, which RomM 5.5 converts it to, with the path RomM

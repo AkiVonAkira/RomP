@@ -1,4 +1,4 @@
-use super::save_sync::{Launch, PendingLaunch, Start, Synced};
+use super::save_sync::{version_key, Launch, PendingLaunch, Start, Synced};
 use super::{on_ui, with_controller, Controller, SCREEN_GAME, SCREEN_LIBRARY, SCREEN_SETTINGS};
 use crate::bios;
 use crate::cores::{core_for_platform, CoreInfo};
@@ -358,14 +358,15 @@ impl Controller {
         if self.shared.store.lock().unwrap().knows_file_choices(id) {
             return;
         }
-        let store = self.shared.store.clone();
-        let library = store.lock().unwrap().library();
+        let store = self.sync_store();
         self.shared.rt.spawn(async move {
             let rom = match client.rom_detail(id).await {
                 Ok(rom) => rom,
                 Err(e) => return tracing::warn!("files of {id}: {e}"),
             };
-            super::save_sync::remember_channel_file(&store, library, &rom);
+            if super::save_sync::remember_channel_file(&store, &rom).is_err() {
+                return;
+            }
             let Ok(files) = crate::layout::plan(&rom) else {
                 return;
             };
@@ -373,7 +374,7 @@ impl Controller {
                 .iter()
                 .map(|c| c.to_string_lossy().into_owned())
                 .collect();
-            store.lock().unwrap().set_file_choices(id, &choices);
+            let _ = store.with(|store| store.set_file_choices(id, &choices));
             on_ui(move |c| {
                 if c.current_game_id() == Some(id) {
                     c.refresh_file_controls(id);
@@ -887,7 +888,7 @@ impl Controller {
             );
             return;
         }
-        if self.syncing_game.get() == Some(detail.id) || self.syncs.borrow().syncing(detail.id) {
+        if self.syncs.borrow().syncing(detail.id) {
             self.game_status(
                 detail.id,
                 tr!("Still syncing your saves. Try again in a moment."),
@@ -953,12 +954,12 @@ impl Controller {
         }
         let id = detail.id;
         let known = self.channels.get();
-        let sync = self
-            .sync_device()
-            .map(|device| (device, self.game_saves_for(&detail, core)))
-            .filter(|_| !offline);
-        let store = self.shared.store.clone();
-        let library = store.lock().unwrap().library();
+        let sync = self.sync_device().filter(|_| !offline).map(|device| {
+            let game = self.game_saves_for(&detail, core);
+            let version = self.shared.store.lock().unwrap().get(&version_key(&game));
+            (device, game, version)
+        });
+        let store = self.sync_store();
         let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let rom = if let Some(patch) = patch {
@@ -1030,19 +1031,15 @@ impl Controller {
             }
             if let (Some(client), true) = (&client, achievements && !offline) {
                 if let Ok(rom) = client.rom_detail(id).await {
-                    super::save_sync::remember_channel_file(&store, library, &rom);
+                    let _ = super::save_sync::remember_channel_file(&store, &rom);
                     if let Some(hash) = rom.ra_hash.filter(|h| !h.is_empty()) {
                         library_session.on_ui(move |c| *c.ra_hash.borrow_mut() = Some((id, hash)));
                     }
                 }
             }
             let sram = match (&client, sync) {
-                (Some(client), Some((device, game))) => {
+                (Some(client), Some((device, game, version))) => {
                     library_session.on_ui(move |c| c.game_status(id, tr!("Syncing your save…")));
-                    let version = store
-                        .lock()
-                        .unwrap()
-                        .get(&super::save_sync::version_key(&game));
                     let (channels, result) = super::save_sync::sync_before_play(
                         client,
                         &store,
@@ -1060,8 +1057,9 @@ impl Controller {
                 }
                 _ => None,
             };
+            let synced = sram.map(|result| (result, store.told()));
             library_session
-                .on_ui(move |c| c.launch_ready(detail, rom, core, core_path, missing, sram));
+                .on_ui(move |c| c.launch_ready(detail, rom, core, core_path, missing, synced));
         });
     }
 
@@ -1551,7 +1549,7 @@ impl Controller {
         core: &'static CoreInfo,
         core_path: Result<PathBuf, String>,
         missing: Vec<String>,
-        sram: Option<Result<Synced, Error>>,
+        synced: Option<(Result<Synced, Error>, Option<String>)>,
     ) {
         let core_path = match core_path {
             Ok(path) => path,
@@ -1567,23 +1565,31 @@ impl Controller {
             return self.game_status(detail.id, bios::missing_message(&missing));
         }
         let start = Start::Core { core, core_path };
-        self.launch_synced(Launch { detail, rom, start }, sram);
+        let (sram, note) = synced.map_or((None, None), |(result, note)| (Some(result), note));
+        self.launch_synced(Launch { detail, rom, start }, sram, note);
     }
 
     /// Starts a game once its saves synced, asking first when they conflict or couldn't sync.
-    pub(super) fn launch_synced(&self, launch: Launch, sram: Option<Result<Synced, Error>>) {
+    /// `note` is what the sync has to tell the player.
+    pub(super) fn launch_synced(
+        &self,
+        launch: Launch,
+        sram: Option<Result<Synced, Error>>,
+        mut note: Option<String>,
+    ) {
         let id = launch.detail.id;
         match sram {
             Some(Ok(Synced::Sram(crate::saves::SramOutcome::Unreadable))) => {
                 // Asking again would find the same, and the save here still plays.
                 self.shared.store.lock().unwrap().remove_pending(id);
-                self.game_status(id, super::save_sync::unreadable_text());
+                note = Some(super::save_sync::unreadable_text());
             }
             Some(Ok(synced)) => {
                 if let Some(conflict) = synced.conflict() {
                     return self.show_conflict(PendingLaunch { launch, conflict });
                 }
             }
+            Some(Err(Error::Linked(link))) => note = Some(super::save_sync::linked_text(&link)),
             Some(Err(e)) if super::save_sync::asks_before_playing(&e) => {
                 tracing::warn!("save sync before launch: {e}");
                 if !self.on_game_page(id) {
@@ -1591,22 +1597,24 @@ impl Controller {
                     self.show_update();
                     return self.game_status(id, tr!("Couldn't sync saves: {e}.", e));
                 }
-                return self.open_dialog(super::collections::DialogAction::PlayUnsynced(Box::new(
-                    launch,
-                )));
+                return self.open_dialog(super::collections::DialogAction::PlayUnsynced(
+                    Box::new(launch),
+                    e.to_string(),
+                ));
             }
             Some(Err(e)) => tracing::warn!("save sync before launch: {e}"),
             _ => {}
         }
-        self.begin(launch);
+        self.begin(launch, note);
     }
 
-    pub(super) fn begin(&self, launch: Launch) {
+    /// `note` is shown on the game's page once the game has started.
+    pub(super) fn begin(&self, launch: Launch, note: Option<String>) {
         match launch.start {
             Start::Core { core, core_path } => {
-                self.start_game(launch.detail, launch.rom, core, core_path);
+                self.start_game(launch.detail, launch.rom, core, core_path, note);
             }
-            Start::Outside(start) => self.start_outside(launch.detail, *start),
+            Start::Outside(start) => self.start_outside(launch.detail, *start, note),
         }
     }
 
@@ -1645,6 +1653,7 @@ impl Controller {
         rom: PathBuf,
         core: &'static CoreInfo,
         core_path: PathBuf,
+        note: Option<String>,
     ) {
         self.preparing.set(false);
         self.show_update();
@@ -1654,21 +1663,37 @@ impl Controller {
             return self.game_status(detail.id, tr!("Could not start the game: {e}", e));
         }
         let states_dir = saves.states_dir();
-        let save_dir = saves.dir;
         let prefs = self.prefs.get();
         let states = crate::cores::saves_states(core.id);
+        let goes_on = crate::saves::may_resume(&self.shared.store.lock().unwrap(), &saves);
+        let save_dir = saves.dir;
         let reliable = states && crate::cores::resumes_reliably(core.id);
         let achievements = self.achievements_launch(&detail);
         let hardcore = achievements.as_ref().is_some_and(|a| a.hardcore);
         let requested = self.requested_slot.take().filter(|_| !hardcore && states);
         self.played_slot.set(requested);
-        let load_slot = requested.or_else(|| {
-            (reliable
-                && prefs.resume
-                && !hardcore
-                && states_dir.join(crate::saves::AUTO_STATE).exists())
-            .then_some(0)
-        });
+        let resumes = requested.is_none()
+            && reliable
+            && prefs.resume
+            && !hardcore
+            && states_dir.join(crate::saves::AUTO_STATE).exists();
+        let load_slot = requested.or((resumes && goes_on).then_some(0));
+        let mut note = note;
+        if resumes {
+            tracing::info!(
+                rom_id = detail.id,
+                "starting from {}",
+                if goes_on {
+                    "the state it left off with"
+                } else {
+                    "the in-game save, which is newer than the state it left off with"
+                }
+            );
+        }
+        if resumes && !goes_on {
+            let newer = tr!("Started from your in-game save, as it is newer than where you left off. The older state is in this game's backups.");
+            note = Some(super::save_sync::with_note(newer, note));
+        }
         let game_mappings = Rc::new(RefCell::new(
             self.mappings.borrow().for_console(&detail.platform_slug),
         ));
@@ -1799,6 +1824,15 @@ impl Controller {
             achievements,
             look: Some(self.look_options(&detail.platform_slug)),
             smoke: None,
+            save_not_read: {
+                let id = detail.id;
+                Box::new(move |text| {
+                    with_controller(|c| {
+                        c.game_status(id, text.clone());
+                        *c.play_note.borrow_mut() = Some(text);
+                    });
+                })
+            },
             screenshot_taken: {
                 let id = detail.id;
                 Box::new(move |path| {
@@ -1831,7 +1865,9 @@ impl Controller {
                 *self.running.borrow_mut() = Some(running);
                 *self.game_mappings.borrow_mut() =
                     Some((detail.platform_slug.clone(), game_mappings));
-                self.game_status(detail.id, String::new());
+                self.game_status(detail.id, note.clone().unwrap_or_default());
+                *self.start_notice.borrow_mut() = note;
+                self.play_note.take();
                 self.record_play(detail.id);
                 *self.playing.borrow_mut() = Some(detail);
                 self.show_update();
@@ -1926,7 +1962,11 @@ impl Controller {
     /// Restarts the game after a graphics or disc key failure, once nothing is still running
     /// or syncing, and only while its page is still the one open.
     pub(super) fn retry_after_close(&self) {
-        if self.running.borrow().is_some() || self.syncing_game.get().is_some() {
+        if self.running.borrow().is_some() {
+            return;
+        }
+        let retry = self.game_retry.get();
+        if retry.is_some_and(|(id, _)| self.syncs.borrow().syncing(id)) {
             return;
         }
         let Some((id, trial)) = self.game_retry.take() else {
@@ -1948,7 +1988,8 @@ impl Controller {
             );
             self.keep_on_opengl(core);
         }
-        let Some(notice) = self.graphics_notice.take() else {
+        let notice = self.graphics_notice.take();
+        let Some(notice) = notice.or(self.start_notice.take()) else {
             return;
         };
         if let Some(running) = self.running.borrow().as_ref() {
@@ -1983,6 +2024,7 @@ impl Controller {
         };
         self.shared.store.lock().unwrap().add_pending(detail.id);
         if let Some(game) = self.game_saves(&detail) {
+            crate::saves::note_left_off(&self.shared.store.lock().unwrap(), &game);
             self.trusted(&game, ending);
         }
     }
@@ -2028,6 +2070,9 @@ impl Controller {
             let game = core
                 .map(|core| self.game_saves_for(&detail, core))
                 .or(outside);
+            if let Some(game) = &game {
+                crate::saves::note_left_off(&self.shared.store.lock().unwrap(), game);
+            }
             if game.as_ref().is_none_or(|game| self.trusted(game, ending)) {
                 self.after_play(detail, game, identity, hardcore, launch_error.is_some());
             }

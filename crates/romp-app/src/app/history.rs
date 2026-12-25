@@ -1,12 +1,13 @@
-use super::save_sync::{known_or_ask, retry_later, unreadable_text, version_key};
+use super::save_sync::{
+    known_or_ask, linked_text, retry_later, unreadable_text, version_key, with_note,
+};
 use super::{on_ui, Controller};
 use crate::channels::{self, HistoryRow, Outcome, Refusal, RestoreError, Session};
 use crate::romm::client::{Client, Error};
 use crate::saves::GameSaves;
-use crate::store::{GameDetail, Store};
+use crate::store::{GameDetail, SyncStore};
 use crate::HistoryEntry;
 use slint::{ModelRc, VecModel};
-use std::sync::Mutex;
 use tr::tr;
 
 /// How far back the section lists; RomM keeps more, which its own pages show.
@@ -49,7 +50,7 @@ impl History {
 /// before 5.5 is asked nothing past its heartbeat.
 pub(super) async fn load_history(
     client: &Client,
-    store: &Mutex<Store>,
+    store: &SyncStore,
     device_id: &str,
     game: &GameSaves,
     known: Option<bool>,
@@ -76,7 +77,7 @@ fn hardcore_text() -> String {
 /// Browse the channel sync would use without adopting its current snapshot on this device.
 async fn listed_rows(
     client: &Client,
-    store: &Mutex<Store>,
+    store: &SyncStore,
     device_id: &str,
     game: &GameSaves,
 ) -> Result<History, Error> {
@@ -141,6 +142,7 @@ pub(super) fn restore_status(result: &Result<Outcome, RestoreError>) -> String {
             Refusal::HardcoreCurrent => hardcore_text(),
             Refusal::Incomplete => tr!("RomM no longer has all of that save."),
         },
+        Err(RestoreError::Failed(Error::Linked(link))) => linked_text(link),
         Err(RestoreError::Failed(Error::Conflict)) => tr!("The save on RomM changed. Try again."),
         Err(RestoreError::Failed(e)) if retry_later(e) => {
             tr!("Connect to your server to go back to an earlier save.")
@@ -204,7 +206,7 @@ impl Controller {
         if self.offline.get() {
             return self.render_history(id, History::Offline);
         }
-        let store = self.shared.store.clone();
+        let store = self.sync_store();
         self.shared.rt.spawn(async move {
             let (channels, history) = load_history(&client, &store, &device, &game, known).await;
             let base = client.base().clone();
@@ -273,7 +275,7 @@ impl Controller {
         if !self.can_modify_saves(rom_id) {
             return;
         }
-        if self.syncing_game.get() == Some(rom_id) || self.syncs.borrow().syncing(rom_id) {
+        if self.syncs.borrow().syncing(rom_id) {
             return self.game_status(
                 rom_id,
                 tr!("Still syncing your saves. Try again in a moment."),
@@ -293,8 +295,8 @@ impl Controller {
             );
         }
         self.game_status(rom_id, tr!("Going back to the earlier save…"));
-        let store = self.shared.store.clone();
-        let version = store.lock().unwrap().get(&version_key(&game));
+        let store = self.sync_store();
+        let version = self.shared.store.lock().unwrap().get(&version_key(&game));
         let token = self.syncs.borrow_mut().begin(rom_id, detail.title.clone());
         let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
@@ -328,7 +330,7 @@ impl Controller {
                 if left_for_the_queue(&result) {
                     c.shared.store.lock().unwrap().add_pending(rom_id);
                 }
-                c.game_status(rom_id, restore_status(&result));
+                c.game_status(rom_id, with_note(restore_status(&result), store.told()));
                 c.sync_ended(token);
                 if let Some(detail) = c.current_game().filter(|d| d.id == rom_id) {
                     c.show_save_slots(&detail);
@@ -383,10 +385,9 @@ mod tests {
     use crate::channels::HistoryRow;
     use crate::romm::client::tests::base_of;
     use crate::saves::{GameSaves, SRAM_FILE};
-    use crate::store::{ChannelRecord, Store};
+    use crate::store::{ChannelRecord, Store, SyncStore};
     use serde_json::json;
     use std::path::Path;
-    use std::sync::Mutex;
     use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -407,7 +408,6 @@ mod tests {
             channel_file_name: None,
             platform_slug: "nes".into(),
             folder: None,
-            library: 0,
         }
     }
 
@@ -415,7 +415,7 @@ mod tests {
         Client::new(base_of(server, "/")).with_token("t".into())
     }
 
-    fn store_holding_c1() -> Mutex<Store> {
+    fn store_holding_c1() -> SyncStore {
         let mut store = Store::open_in_memory().unwrap();
         store.set_channel_record(
             5,
@@ -428,7 +428,7 @@ mod tests {
                 ..ChannelRecord::default()
             },
         );
-        Mutex::new(store)
+        SyncStore::of(store)
     }
 
     fn snapshot(id: i64, pinned: bool) -> serde_json::Value {
@@ -499,7 +499,7 @@ mod tests {
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
-        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let store = SyncStore::of(Store::open_in_memory().unwrap());
         let (asked, history) =
             load_history(&client(&server), &store, "dev", &game(dir.path()), None).await;
         assert!(store
@@ -563,7 +563,7 @@ mod tests {
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
-        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let store = SyncStore::of(Store::open_in_memory().unwrap());
         let (_, history) = load_history(
             &client(&server),
             &store,

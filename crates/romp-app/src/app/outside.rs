@@ -159,7 +159,7 @@ impl Controller {
         let fullscreen = self.prefs.get().fullscreen;
         let save_dir = paths::game_save_dir(&paths::data_dir(), &self.server(), detail.id);
         let device = self.sync_device().filter(|_| !offline);
-        let store = self.shared.store.clone();
+        let store = self.sync_store();
         let known = self.channels.get();
         let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
@@ -203,9 +203,15 @@ impl Controller {
                     return;
                 }
             };
-            let saves = folder.map(|folder| {
-                outside_saves_for(&store.lock().unwrap(), &detail, &emulator, folder, save_dir)
-            });
+            let saves = folder
+                .map(|folder| {
+                    store.with(|store| {
+                        outside_saves_for(store, &detail, &emulator, folder, save_dir)
+                    })
+                })
+                .transpose();
+            // Signed out meanwhile, so nothing starts.
+            let Ok(saves) = saves else { return };
             let sram = match (&client, &device, &saves) {
                 (Some(client), Some(device), Some(game)) => {
                     library_session.on_ui(move |c| c.game_status(id, tr!("Syncing your save…")));
@@ -220,11 +226,18 @@ impl Controller {
                 _ => None,
             };
             let start = Start::Outside(Box::new(OutsideStart { name, spawn, saves }));
-            library_session.on_ui(move |c| c.launch_synced(Launch { detail, rom, start }, sram));
+            let note = store.told();
+            library_session
+                .on_ui(move |c| c.launch_synced(Launch { detail, rom, start }, sram, note));
         });
     }
 
-    pub(super) fn start_outside(&self, detail: GameDetail, start: OutsideStart) {
+    pub(super) fn start_outside(
+        &self,
+        detail: GameDetail,
+        start: OutsideStart,
+        note: Option<String>,
+    ) {
         self.preparing.set(false);
         self.show_update();
         let id = detail.id;
@@ -245,7 +258,7 @@ impl Controller {
             Ok(running) => {
                 *self.running.borrow_mut() = Some(play::RunningGame::External(running));
                 *self.outside_saves.borrow_mut() = start.saves;
-                self.game_status(id, String::new());
+                self.game_status(id, note.unwrap_or_default());
                 self.record_play(id);
                 *self.playing.borrow_mut() = Some(detail);
                 self.show_update();

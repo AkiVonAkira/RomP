@@ -44,7 +44,8 @@ pub(super) enum DialogAction {
         channel_id: String,
         snapshot_id: i64,
     },
-    PlayUnsynced(Box<super::save_sync::Launch>),
+    /// With why RomM's save didn't come.
+    PlayUnsynced(Box<super::save_sync::Launch>, String),
 }
 
 /// RomM 5.4 answers a name that's taken with 409 and one over 400 characters with 422.
@@ -668,9 +669,12 @@ impl Controller {
                 .unwrap_or_default()
         };
         let (title, message, asks_name, value, confirm, destructive) = match &action {
-            DialogAction::PlayUnsynced(_) => (
+            DialogAction::PlayUnsynced(_, why) => (
                 tr!("Couldn't get your save from RomM"),
-                tr!("Play with the save on this computer? It may be older than the one on RomM."),
+                tr!(
+                    "The reason: {why}. Play with the save on this computer? It may be older than the one on RomM.",
+                    why
+                ),
                 false,
                 String::new(),
                 tr!("Play"),
@@ -743,10 +747,10 @@ impl Controller {
 
     pub(super) fn close_dialog(&self) {
         let action = self.dialog.borrow_mut().take();
-        if let Some(DialogAction::PlayUnsynced(launch)) = action {
+        if let Some(DialogAction::PlayUnsynced(launch, why)) = action {
             self.preparing.set(false);
             self.show_update();
-            self.game_status(launch.detail.id, String::new());
+            self.game_status(launch.detail.id, tr!("Couldn't sync saves: {e}.", e = why));
         }
         if let Some(ui) = self.ui() {
             ui.set_dialog_open(false);
@@ -771,7 +775,7 @@ impl Controller {
                 channel_id,
                 snapshot_id,
             } => self.restore_snapshot(rom_id, channel_id, snapshot_id),
-            DialogAction::PlayUnsynced(launch) => self.begin(*launch),
+            DialogAction::PlayUnsynced(launch, _) => self.begin(*launch, None),
             _ => {}
         }
     }

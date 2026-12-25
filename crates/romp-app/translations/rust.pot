@@ -244,12 +244,16 @@ msgstr ""
 msgid "Couldn't make this your main version: {e}."
 msgstr ""
 
-#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/save_sync.rs
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/save_sync.rs crates/romp-app/src/app/collections.rs
 msgid "Couldn't sync saves: {e}."
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
 msgid "Could not start the game: {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/game.rs
+msgid "Started from your in-game save, as it is newer than where you left off. The older state is in this game's backups."
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
@@ -496,6 +500,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/playthroughs.rs
 msgid "Couldn't create the playthrough: {e}."
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "This game's saves aren't synced: {} is a link, and RomP doesn't follow links to saves. Put the folder itself there to sync them."
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
@@ -871,7 +879,7 @@ msgid "Couldn't get your save from RomM"
 msgstr ""
 
 #: crates/romp-app/src/app/collections.rs
-msgid "Play with the save on this computer? It may be older than the one on RomM."
+msgid "The reason: {why}. Play with the save on this computer? It may be older than the one on RomM."
 msgstr ""
 
 #: crates/romp-app/src/app/collections.rs
@@ -2287,6 +2295,10 @@ msgid "{} connected. Choose its player in Settings."
 msgstr ""
 
 #: crates/romp-app/src/play.rs
+msgid "The save on this computer isn't one this emulator can read, so the game started without it. It is copied to this game's backups before the game saves over it."
+msgstr ""
+
+#: crates/romp-app/src/play.rs
 msgid "The game couldn't continue from where you left off, so that automatic save was set aside. Start the game again to play from the beginning or from a save slot."
 msgstr ""
 
@@ -2414,6 +2426,10 @@ msgstr ""
 
 #: crates/romp-app/src/saves.rs
 msgid "another emulator"
+msgstr ""
+
+#: crates/romp-app/src/saves.rs
+msgid "Your save replaced the one on RomM, which couldn't be kept as a backup: {why}."
 msgstr ""
 
 #: crates/romp-app/src/self_update.rs

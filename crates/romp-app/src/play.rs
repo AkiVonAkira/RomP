@@ -88,6 +88,8 @@ pub struct GameOptions {
     pub popups_changed: PopupsChanged,
     pub placements: Vec<Option<Placement>>,
     pub save_placement: SavePlacement,
+    /// Told what to say when the game had to start without the save that is here.
+    pub save_not_read: Box<dyn Fn(String)>,
     pub screenshot_taken: ScreenshotTaken,
     pub achievements: Option<crate::achievements::popups::Launch>,
     pub look: Option<LookOptions>,
@@ -176,6 +178,7 @@ pub fn run(
         .join(paths::local_save_dir_name(&rom));
     let game = launch(
         GameOptions {
+            save_not_read: Box::new(|_| {}),
             screenshot_taken: Box::new(|_| {}),
             achievements: None,
             look: std::env::var("ROMP_PLATFORM")
@@ -1605,6 +1608,7 @@ pub fn launch(
         let states_dir = opts.states_dir.clone();
         let vulkan = opts.vulkan;
         let graphics_failed = opts.graphics_failed;
+        let save_not_read = opts.save_not_read;
         let mut missing_key = opts.missing_key;
         let first_frame = opts.first_frame;
         let mut frame_shown = false;
@@ -1798,6 +1802,12 @@ pub fn launch(
                 }
                 if let SessionEvent::Runner(RunnerMsg::Discs { count, current }) = event {
                     game.set_discs(Discs { count, current });
+                    continue;
+                }
+                if matches!(event, SessionEvent::Runner(RunnerMsg::SaveNotRead)) {
+                    let text = tr!("The save on this computer isn't one this emulator can read, so the game started without it. It is copied to this game's backups before the game saves over it.");
+                    flash_for(ui, text.clone(), NOTICE_FOR);
+                    save_not_read(text);
                     continue;
                 }
                 if let SessionEvent::Runner(RunnerMsg::Rotation(turns)) = event {

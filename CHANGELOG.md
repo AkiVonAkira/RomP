@@ -11,7 +11,7 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 ### Changed
 
-- **Use this computer's save** first backs up RomM's save on this computer, then replaces it.
+- **Use this computer's save** first backs up RomM's save on this computer, then replaces it. When RomM's copy is gone or damaged your save still goes up, and the game's page says why there is no whole backup. When the server is only away, nothing changes and you can try again.
 
 ### Fixed
 
@@ -23,6 +23,14 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - Opening Settings while RomP asks which save to keep no longer holds up other syncs and updates. RomP asks again when the game next syncs or starts.
 - Taking a newer save from RomM 5.5 no longer deletes its resume state there, or asks about it, at the next sync.
 - The question whether to play without syncing closes with its game's page, and a download cancelled at the last moment stays cancelled.
+- When a save can't be fetched before a game, the question whether to play anyway says why, and the game's page keeps the reason if you don't.
+- After a crash, a game no longer resumes from a state older than your in-game save. It starts from the save and says so, and the older state stays in the game's backups.
+- When an emulator can't read the save on this computer, RomP says so and copies it to the backups before the game saves over it.
+- When a game's saves are behind a link to another folder, its page says that they aren't synced, and why.
+- Taking a save that is a folder whose name differs only in upper and lower case no longer loses files on Windows and macOS.
+- A read-only file in an old save folder no longer keeps its game from starting or syncing.
+- Files of one game whose names differ only in upper and lower case keep their own saves, and a file named like a Windows device, such as `CON`, can have saves on Windows.
+- Signing in finds every save kept for that server, also those of patched games, playthroughs, other files of a game and emulators outside RomP.
 
 ## [0.25.0] - 2026-12-20
 

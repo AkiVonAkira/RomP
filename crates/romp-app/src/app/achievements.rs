@@ -232,13 +232,12 @@ impl Controller {
         };
         let account = self.ra_account();
         let http = self.shared.http.clone();
-        let store = self.shared.store.clone();
-        let library = store.lock().unwrap().library();
+        let store = self.sync_store();
         self.shared.rt.spawn(async move {
             let Ok(rom) = client.rom_detail(id).await else {
                 return;
             };
-            super::save_sync::remember_channel_file(&store, library, &rom);
+            let _ = super::save_sync::remember_channel_file(&store, &rom);
             super::patches::update_catalog(&client, &rom).await;
             if let Some(steam) = &rom.steam_metadata {
                 tokio::spawn(show_steam(

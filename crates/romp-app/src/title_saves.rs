@@ -1,5 +1,6 @@
 //! In-game saves made up of several files inside a game’s private storage.
-use crate::swap::{New, Target};
+use crate::azahar_saves::{is_save_folder, linked, pack_changed, Files};
+use crate::swap::{New, Target, ANY_CASE};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -64,7 +65,7 @@ impl Layout {
     }
 
     fn title_folders(self, root: &Path) -> io::Result<Vec<PathBuf>> {
-        let wanted = match self.titles {
+        let titles = match self.titles {
             None => vec![root.to_owned()],
             Some(titles) => crate::azahar_saves::dirs(&root.join(titles))?
                 .into_iter()
@@ -72,26 +73,27 @@ impl Layout {
                     path.file_name()
                         .is_some_and(|id| self.valid_title(&id.to_string_lossy()))
                 })
-                .map(|path| {
-                    if self.user_only {
-                        path.join("user")
-                    } else {
-                        path
-                    }
-                })
                 .collect(),
         };
         let mut found = Vec::new();
-        for path in wanted {
-            if meta_of(&path)?.is_some_and(|m| m.is_dir()) {
-                found.push(path);
+        for title in titles {
+            if !is_save_folder(&title)? {
+                continue;
+            }
+            if !self.user_only {
+                found.push(title);
+                continue;
+            }
+            let user = title.join("user");
+            if is_save_folder(&user)? {
+                found.push(user);
             }
         }
         Ok(found)
     }
 
     /// The game's save files, by their names in a zip, sorted.
-    fn save_files(self, root: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
+    fn save_files(self, root: &Path) -> io::Result<Files> {
         let mut files = Vec::new();
         for folder in self.title_folders(root)? {
             crate::azahar_saves::files_in(&folder, &mut files)?;
@@ -124,25 +126,11 @@ impl Layout {
 
     /// Packs the game's saves into `zip`, writing it only when they changed, as Azahar's are.
     pub fn pack_into(self, root: &Path, zip: &Path) -> io::Result<()> {
-        let files = self.save_files(root)?;
-        let unchanged = std::fs::read(zip)
-            .ok()
-            .and_then(|bytes| self.read_zip(&bytes).ok())
-            .is_some_and(|mut there| {
-                there.sort();
-                there == files
-            });
-        if unchanged {
-            return Ok(());
-        }
-        match crate::azahar_saves::zip_files(&files)? {
-            Some(bytes) => crate::saves::replace_file(zip, &bytes),
-            None => Ok(()),
-        }
+        pack_changed(zip, &self.save_files(root)?, |bytes| self.read_zip(bytes))
     }
 
     /// The files of a save zip, refused whole if any entry lies outside a game's saves.
-    pub fn read_zip(self, bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
+    pub fn read_zip(self, bytes: &[u8]) -> io::Result<Files> {
         let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
         let mut archive =
             zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| bad(e.to_string()))?;
@@ -167,12 +155,12 @@ impl Layout {
     }
 
     /// What a save zip's files replace: the game's saves, all of them. Other system files stay.
-    pub fn targets(self, root: &Path, files: Vec<(String, Vec<u8>)>) -> io::Result<Vec<Target>> {
+    pub fn targets(self, root: &Path, files: Files) -> io::Result<Vec<Target>> {
         let live = self.title_folders(root)?;
         let depth = self.titles.map_or(0, |titles| {
             titles.split('/').count() + if self.user_only { 2 } else { 1 }
         });
-        Ok(crate::swap::folders(root, live, files, |_| depth))
+        crate::swap::folders(root, live, files, |_| depth, ANY_CASE)
     }
 }
 
@@ -211,12 +199,15 @@ impl Folder {
         })
     }
 
-    fn save_files(&self) -> io::Result<Vec<(String, Vec<u8>)>> {
+    fn save_files(&self) -> io::Result<Files> {
         let mut named = Vec::new();
         for (prefix, path) in &self.entries {
             let Some(meta) = meta_of(path)? else {
                 continue;
             };
+            if meta.is_symlink() {
+                return Err(linked(path.clone()));
+            }
             if meta.is_file() {
                 named.push((prefix.clone(), path.clone()));
                 continue;
@@ -247,25 +238,11 @@ impl Folder {
     /// Packs the saves into `zip`, writing it only when they changed. With no saves, any zip
     /// there is left as it is.
     pub fn pack_into(&self, zip: &Path) -> io::Result<()> {
-        let files = self.save_files()?;
-        let unchanged = std::fs::read(zip)
-            .ok()
-            .and_then(|bytes| self.read_zip(&bytes).ok())
-            .is_some_and(|mut there| {
-                there.sort();
-                there == files
-            });
-        if unchanged {
-            return Ok(());
-        }
-        match crate::azahar_saves::zip_files(&files)? {
-            Some(bytes) => crate::saves::replace_file(zip, &bytes),
-            None => Ok(()),
-        }
+        pack_changed(zip, &self.save_files()?, |bytes| self.read_zip(bytes))
     }
 
     /// The files of a save zip, refused whole if any entry lies outside these saves.
-    pub fn read_zip(&self, bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
+    pub fn read_zip(&self, bytes: &[u8]) -> io::Result<Files> {
         let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
         let mut archive =
             zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| bad(e.to_string()))?;
@@ -291,7 +268,8 @@ impl Folder {
 
     /// What a save zip's files replace. Each entry the zip has is replaced whole; one it lacks
     /// is left as it is.
-    pub fn targets(&self, files: Vec<(String, Vec<u8>)>) -> io::Result<Vec<Target>> {
+    pub fn targets(&self, files: Files) -> io::Result<Vec<Target>> {
+        crate::swap::no_clash(&files, ANY_CASE)?;
         let mut targets: Vec<Target> = Vec::new();
         for (name, body) in files {
             let (prefix, path) = self.entry_of(&name).expect("read_zip checked every entry");

@@ -3,9 +3,8 @@ use crate::romm::snapshots::{
     Channel, Manifest, ManifestSave, Part, Pushed, Snapshot, SnapshotSave,
 };
 use crate::saves::{card_game, is_card, is_zip, owns, present, GameSaves, STATE_SLOTS};
-use crate::store::{ChannelRecord, Store};
+use crate::store::{ChannelRecord, SyncStore};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use tr::tr;
 
 /// How RomM converts a cut card for one of RomP's card cores. From sigil's layout rows
@@ -358,7 +357,7 @@ pub fn selected_channel<'a>(listed: &'a [Channel], game: &GameSaves) -> Option<&
 
 async fn find_channel(
     client: &Client,
-    store: &Mutex<Store>,
+    store: &SyncStore,
     device_id: &str,
     game: &GameSaves,
     file_id: i64,
@@ -376,7 +375,7 @@ async fn find_channel(
             )))
         }
         None => Target {
-            id: unpushed_channel(store, game, &channels).unwrap_or_else(new_channel_id),
+            id: unpushed_channel(store, game, &channels)?.unwrap_or_else(new_channel_id),
             label: sync_label(&channels, game),
             current: None,
         },
@@ -385,14 +384,20 @@ async fn find_channel(
 
 /// The id a sync that had nothing to push recorded, so the next sync does not take the channel
 /// for another and adopt it again. One RomM lists is never taken: it may be another emulator's.
-fn unpushed_channel(store: &Mutex<Store>, game: &GameSaves, listed: &[Channel]) -> Option<String> {
-    let record = store.lock().unwrap().channel_record(
-        game.rom_id,
-        game.record_variant(),
-        &game.save_emulator,
-    )?;
-    (record.held_snapshot_id.is_none() && !listed.iter().any(|c| c.id == record.channel_id))
-        .then_some(record.channel_id)
+fn unpushed_channel(
+    store: &SyncStore,
+    game: &GameSaves,
+    listed: &[Channel],
+) -> Result<Option<String>, Error> {
+    let record = held_record(store, game)?;
+    Ok(record
+        .filter(|r| r.held_snapshot_id.is_none() && !listed.iter().any(|c| c.id == r.channel_id))
+        .map(|r| r.channel_id))
+}
+
+fn held_record(store: &SyncStore, game: &GameSaves) -> Result<Option<ChannelRecord>, Error> {
+    store
+        .with(|store| store.channel_record(game.rom_id, game.record_variant(), &game.save_emulator))
 }
 
 /// RomP's save and state files for a game, read once for each sync: what it decides on is what
@@ -427,38 +432,36 @@ impl Local {
     }
 }
 
-fn load_record(store: &Mutex<Store>, game: &GameSaves, channel_id: &str) -> ChannelRecord {
-    let (rom_id, variant, emulator) = (game.rom_id, game.record_variant(), &game.save_emulator);
-    let found = store
-        .lock()
-        .unwrap()
-        .channel_record(rom_id, variant, emulator);
-    match found {
-        Some(record) if record.channel_id == channel_id => record,
-        found => {
-            // What was held on another channel says nothing about this one.
-            if found.is_some() {
-                crate::saves::record(store, game, |store| {
-                    store.delete_channel_record(rom_id, variant, emulator);
-                });
-            }
-            ChannelRecord {
-                channel_id: channel_id.to_string(),
-                ..ChannelRecord::default()
-            }
+fn load_record(
+    store: &SyncStore,
+    game: &GameSaves,
+    channel_id: &str,
+) -> Result<ChannelRecord, Error> {
+    let found = held_record(store, game)?;
+    if let Some(record) = &found {
+        if record.channel_id == channel_id {
+            return Ok(record.clone());
         }
+        // What was held on another channel says nothing about this one.
+        store.with(|store| {
+            store.delete_channel_record(game.rom_id, game.record_variant(), &game.save_emulator);
+        })?;
     }
+    Ok(ChannelRecord {
+        channel_id: channel_id.to_string(),
+        ..ChannelRecord::default()
+    })
 }
 
-fn save_record(store: &Mutex<Store>, game: &GameSaves, record: &ChannelRecord) {
-    crate::saves::record(store, game, |store| {
+fn save_record(store: &SyncStore, game: &GameSaves, record: &ChannelRecord) -> Result<(), Error> {
+    store.with(|store| {
         store.set_channel_record(
             game.rom_id,
             game.record_variant(),
             &game.save_emulator,
             record,
         );
-    });
+    })
 }
 
 const ABSENT: &str = "absent:";
@@ -616,7 +619,7 @@ async fn take(
                 set_slot(record, core, slot, hash);
             }
         }
-        save_record(store, game, record);
+        save_record(store, game, record)?;
     }
     Ok(Taken::Done)
 }
@@ -939,7 +942,7 @@ async fn bring_down(
         record.held_snapshot_id = Some(current.id);
     }
     if *record != before {
-        save_record(store, game, record);
+        save_record(store, game, record)?;
     }
     Ok(Taken::Done)
 }
@@ -963,7 +966,7 @@ fn unknown_file(e: &Error) -> bool {
 /// What one sync or answer works on.
 struct Run<'a> {
     client: &'a Client,
-    store: &'a Mutex<Store>,
+    store: &'a SyncStore,
     device_id: &'a str,
     game: &'a GameSaves,
     session: Session<'a>,
@@ -972,7 +975,7 @@ struct Run<'a> {
 
 pub async fn sync_channel(
     client: &Client,
-    store: &Mutex<Store>,
+    store: &SyncStore,
     device_id: &str,
     game: &GameSaves,
     session: Session<'_>,
@@ -987,7 +990,7 @@ pub async fn sync_channel(
     };
     // Before the channel is read, as an upload on the old routes can move its current.
     let mut old_synced = false;
-    if !adopted(store, game) {
+    if !held_record(store, game)?.is_some_and(|r| r.adopted) {
         if let Some(outcome) = old_sync(&run).await? {
             return Ok(outcome);
         }
@@ -999,7 +1002,7 @@ pub async fn sync_channel(
             Err(e) if unknown_file(&e) => return Ok(Outcome::UnknownFile),
             found => found?,
         };
-        let record = load_record(store, game, &target.id);
+        let record = load_record(store, game, &target.id)?;
         if !record.adopted && !old_synced {
             // The record was for another channel, so this one has not been adopted yet.
             if let Some(outcome) = old_sync(&run).await? {
@@ -1015,14 +1018,6 @@ pub async fn sync_channel(
             None => return Err(Error::Conflict),
         }
     }
-}
-
-fn adopted(store: &Mutex<Store>, game: &GameSaves) -> bool {
-    store
-        .lock()
-        .unwrap()
-        .channel_record(game.rom_id, game.record_variant(), &game.save_emulator)
-        .is_some_and(|r| r.adopted)
 }
 
 /// The old routes' sync, once, so what an older RomP put on RomM is here before adoption. The
@@ -1079,12 +1074,17 @@ fn decision_for(
 }
 
 /// Marks the channel adopted once a sync or answer on it has gone through.
-fn adopt(store: &Mutex<Store>, game: &GameSaves, record: &mut ChannelRecord, outcome: &Outcome) {
+fn adopt(
+    store: &SyncStore,
+    game: &GameSaves,
+    record: &mut ChannelRecord,
+    outcome: &Outcome,
+) -> Result<(), Error> {
     if record.adopted || matches!(outcome, Outcome::Conflict(_) | Outcome::OldConflict(_)) {
-        return;
+        return Ok(());
     }
     record.adopted = true;
-    save_record(store, game, record);
+    save_record(store, game, record)
 }
 
 /// One sync against the channel as read; None when the push landed as a branch.
@@ -1106,7 +1106,7 @@ async fn sync_target(
     }
     let outcome = carry_out(run, target, decision, &mut record, local, false).await?;
     if let Some(outcome) = &outcome {
-        adopt(run.store, game, &mut record, outcome);
+        adopt(run.store, game, &mut record, outcome)?;
     }
     Ok(outcome)
 }
@@ -1173,7 +1173,7 @@ async fn carry_out(
     match push(client, device_id, game, &manifest, &local, sent).await? {
         Pushing::Done(snapshot, created) => {
             record_pushed(record, game, &snapshot, &local);
-            save_record(store, game, record);
+            save_record(store, game, record)?;
             Ok(Some(match (created, took) {
                 (true, _) => Outcome::Uploaded,
                 (false, true) => Outcome::Downloaded,
@@ -1189,7 +1189,7 @@ async fn carry_out(
 /// items only one side changed merge as in a sync.
 pub async fn resolve_channel(
     client: &Client,
-    store: &Mutex<Store>,
+    store: &SyncStore,
     device_id: &str,
     game: &GameSaves,
     session: Session<'_>,
@@ -1208,7 +1208,7 @@ pub async fn resolve_channel(
         Err(e) if unknown_file(&e) => return Ok(Outcome::UnknownFile),
         found => found?,
     };
-    let mut record = load_record(store, game, &target.id);
+    let mut record = load_record(store, game, &target.id)?;
     let local = Local::read(game)?;
     let decision = decision_for(game, &target, &record, &local.content());
     let joined = |mut a: Vec<Item>, b: Vec<Item>| {
@@ -1234,7 +1234,7 @@ pub async fn resolve_channel(
             .await?
             {
                 Some(outcome) => {
-                    adopt(store, game, &mut record, &outcome);
+                    adopt(store, game, &mut record, &outcome)?;
                     Ok(outcome)
                 }
                 // The channel moved again; what is here is on RomM as a branch, and the next
@@ -1266,7 +1266,7 @@ pub async fn resolve_channel(
             {
                 record_pushed(&mut record, game, &snapshot, &local);
                 record.adopted = true;
-                save_record(store, game, &record);
+                save_record(store, game, &record)?;
                 return Ok(Outcome::Uploaded);
             }
             // An empty channel has nothing to take; the next sync pushes what is here.
@@ -1295,7 +1295,7 @@ pub async fn resolve_channel(
                     // The channel moved again; the change made only here stays here for the next sync.
                     None => return Err(Error::Conflict),
                 };
-            adopt(store, game, &mut record, &outcome);
+            adopt(store, game, &mut record, &outcome)?;
             Ok(outcome)
         }
     }
@@ -1424,7 +1424,7 @@ impl From<Error> for RestoreError {
 /// here replaced. `channel_id` is the channel the snapshot was listed from.
 pub async fn restore(
     client: &Client,
-    store: &Mutex<Store>,
+    store: &SyncStore,
     device_id: &str,
     game: &GameSaves,
     session: Session<'_>,
@@ -1440,7 +1440,7 @@ pub async fn restore(
     }
     let file_id = channel_file_id(game)?;
     let target = find_channel(client, store, device_id, game, file_id).await?;
-    let mut record = load_record(store, game, &target.id);
+    let mut record = load_record(store, game, &target.id)?;
     // RomM moved on since the sync, so going back now would pass over a save this device never saw.
     let Some(current) = target
         .current
@@ -2011,7 +2011,7 @@ mod sync_tests {
     use super::*;
     use crate::romm::client::tests::base_of;
     use crate::saves::{md5_hex, SRAM_FILE};
-    use crate::store::ChannelRecord;
+    use crate::store::{ChannelRecord, Store};
     use serde_json::{json, Value};
     use std::path::Path;
     use wiremock::matchers::{method, path, query_param};
@@ -2037,7 +2037,6 @@ mod sync_tests {
             channel_file_name: None,
             platform_slug: "nes".into(),
             folder: None,
-            library: 0,
         }
     }
 
@@ -2045,8 +2044,8 @@ mod sync_tests {
         Client::new(base_of(server, "/")).with_token("t".into())
     }
 
-    fn store() -> Mutex<Store> {
-        Mutex::new(Store::open_in_memory().unwrap())
+    fn store() -> SyncStore {
+        SyncStore::of(Store::open_in_memory().unwrap())
     }
 
     fn h(bytes: &[u8]) -> String {
@@ -2237,12 +2236,12 @@ mod sync_tests {
             .collect()
     }
 
-    fn record(store: &Mutex<Store>) -> Option<ChannelRecord> {
+    fn record(store: &SyncStore) -> Option<ChannelRecord> {
         store.lock().unwrap().channel_record(5, "", CORE)
     }
 
     fn held(
-        store: &Mutex<Store>,
+        store: &SyncStore,
         channel: &str,
         snapshot: i64,
         save: Option<&[u8]>,
@@ -2280,13 +2279,13 @@ mod sync_tests {
             })
     }
 
-    async fn sync(server: &MockServer, store: &Mutex<Store>, dir: &Path) -> Result<Outcome, Error> {
+    async fn sync(server: &MockServer, store: &SyncStore, dir: &Path) -> Result<Outcome, Error> {
         sync_with(server, store, dir, Session::default()).await
     }
 
     async fn sync_with(
         server: &MockServer,
-        store: &Mutex<Store>,
+        store: &SyncStore,
         dir: &Path,
         session: Session<'_>,
     ) -> Result<Outcome, Error> {
@@ -2305,6 +2304,49 @@ mod sync_tests {
             sync_channel(&client(&server), &store(), "dev", &game, Session::default()).await;
         assert!(matches!(result, Err(Error::Decode(_))), "{result:?}");
         assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// The next server's game 5 is in step with the save here, so it would be taken over.
+    #[tokio::test]
+    async fn a_sync_that_outlives_its_sign_in_reads_nothing_of_the_next() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), SRAM_FILE, b"mine");
+        let store = store();
+        let held = ChannelRecord {
+            channel_id: "c1".into(),
+            held_snapshot_id: Some(3),
+            held_save_hash: Some("before".into()),
+            local_save_hash: Some(h(b"mine")),
+            adopted: true,
+            ..ChannelRecord::default()
+        };
+        let set = |held: &ChannelRecord| {
+            let mut store = store.lock().unwrap();
+            store.set_channel_record(5, "", CORE, held);
+        };
+        set(&held);
+        let current = snap(9, Some(b"theirs"), &[]);
+        let (next, there) = (store.clone(), held.clone());
+        Mock::given(method("GET"))
+            .and(path("/api/channels"))
+            .respond_with(move |_: &wiremock::Request| {
+                let mut store = next.lock().unwrap();
+                store.clear_library();
+                store.set_channel_record(5, "", CORE, &there);
+                ResponseTemplate::new(200).set_body_json(json!([channel(
+                    "c1",
+                    "default",
+                    Some(current.clone())
+                )]))
+            })
+            .mount(&server)
+            .await;
+        let result = sync(&server, &store, dir.path()).await;
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+        assert_eq!(std::fs::read(dir.path().join(SRAM_FILE)).unwrap(), b"mine");
+        assert_eq!(record(&store), Some(held));
+        assert!(pushes(&server).await.is_empty());
     }
 
     #[tokio::test]
@@ -3146,7 +3188,7 @@ mod sync_tests {
 
     async fn resolve(
         server: &MockServer,
-        store: &Mutex<Store>,
+        store: &SyncStore,
         dir: &Path,
         hardcore: bool,
         keep: crate::saves::Keep,
@@ -4035,7 +4077,7 @@ mod sync_tests {
 
     async fn restore_to(
         server: &MockServer,
-        store: &Mutex<Store>,
+        store: &SyncStore,
         dir: &Path,
         snapshot_id: i64,
     ) -> Result<Outcome, RestoreError> {
@@ -4052,7 +4094,7 @@ mod sync_tests {
     }
 
     /// A device in sync with current 5: save S1 and auto A1 here and on RomM.
-    async fn in_sync_at_five(server: &MockServer) -> (tempfile::TempDir, Mutex<Store>) {
+    async fn in_sync_at_five(server: &MockServer) -> (tempfile::TempDir, SyncStore) {
         let current = snap(5, Some(b"S1"), &[("auto", b"A1")]);
         listed(server, json!([channel("c1", "default", Some(current))])).await;
         let dir = tempfile::tempdir().unwrap();
@@ -4316,7 +4358,7 @@ mod sync_tests {
         }
 
         fn held_card(
-            store: &Mutex<Store>,
+            store: &SyncStore,
             snapshot: i64,
             held: Option<String>,
             local: Option<String>,
@@ -4325,7 +4367,7 @@ mod sync_tests {
         }
 
         fn held_as(
-            store: &Mutex<Store>,
+            store: &SyncStore,
             emulator: &str,
             snapshot: i64,
             held: Option<String>,
@@ -4345,13 +4387,13 @@ mod sync_tests {
                 .set_channel_record(5, "", emulator, &record);
         }
 
-        fn card_record(store: &Mutex<Store>) -> Option<ChannelRecord> {
+        fn card_record(store: &SyncStore) -> Option<ChannelRecord> {
             store.lock().unwrap().channel_record(5, "", PSX)
         }
 
         async fn card_sync(
             server: &MockServer,
-            store: &Mutex<Store>,
+            store: &SyncStore,
             dir: &Path,
         ) -> Result<Outcome, Error> {
             sync_channel(

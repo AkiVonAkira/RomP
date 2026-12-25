@@ -2,11 +2,13 @@ mod collections;
 
 pub use collections::{CollectionItem, CollectionKind, CollectionRecord};
 
+use crate::romm::client::Error;
 use crate::romm::types::{Platform, PlayStatus, Progress, Rom, RomMetadata, ServerFile};
 use crate::versions;
 use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformItem {
@@ -1436,11 +1438,69 @@ impl Store {
                  DELETE FROM pending_screenshots;
                  DELETE FROM collections; DELETE FROM collection_roms; DELETE FROM siblings;
                  DELETE FROM kv WHERE key = 'last_sync_at';
-                 DELETE FROM kv WHERE key GLOB 'playthrough:*' OR key GLOB 'patch:*' OR key GLOB 'patches:*';
+                 DELETE FROM kv WHERE key GLOB 'playthrough:*' OR key GLOB 'patch:*' OR key GLOB 'patches:*' OR key GLOB 'resume:*';
                  DELETE FROM kv WHERE key LIKE 'channel\\_file:%' ESCAPE '\\';
                  COMMIT;",
             )
             .expect("clear library");
+    }
+}
+
+/// The store as one sync uses it, for the sign-in it began under. Once the player has signed out
+/// it reads and writes nothing and the sync ends as cancelled, as the ids in it are then another
+/// server's games. A sync is given only this, never the store.
+#[derive(Clone)]
+pub struct SyncStore {
+    store: Arc<Mutex<Store>>,
+    library: u64,
+    note: Arc<Mutex<Option<String>>>,
+}
+
+impl SyncStore {
+    pub fn new(store: &Arc<Mutex<Store>>) -> Self {
+        Self {
+            library: store.lock().unwrap().library(),
+            store: store.clone(),
+            note: Arc::default(),
+        }
+    }
+
+    pub fn with<T>(&self, work: impl FnOnce(&mut Store) -> T) -> Result<T, Error> {
+        let mut store = self.store.lock().unwrap();
+        if store.library() == self.library {
+            Ok(work(&mut store))
+        } else {
+            Err(Error::Cancelled)
+        }
+    }
+
+    /// Keeps something the player must be told, whatever the sync comes to.
+    pub fn tell(&self, note: String) {
+        let mut told = self.note.lock().unwrap();
+        *told = Some(match told.take() {
+            Some(before) if before != note => format!("{before} {note}"),
+            _ => note,
+        });
+    }
+
+    pub fn told(&self) -> Option<String> {
+        self.note.lock().unwrap().take()
+    }
+}
+
+#[cfg(test)]
+impl SyncStore {
+    pub fn of(store: Store) -> Self {
+        Self::new(&Arc::new(Mutex::new(store)))
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for SyncStore {
+    type Target = Mutex<Store>;
+
+    fn deref(&self) -> &Mutex<Store> {
+        &self.store
     }
 }
 
