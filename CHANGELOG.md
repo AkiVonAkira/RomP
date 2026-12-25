@@ -11,7 +11,7 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 ### Changed
 
-- **Use this computer's save** first backs up RomM's save on this computer, then replaces it. When RomM's copy is gone or damaged your save still goes up, and the game's page says why there is no whole backup. When the server is only away, nothing changes and you can try again.
+- **Use this computer's save** first backs up RomM's save on this computer, then replaces it. If the backup fails or another device saves in the meantime, RomP leaves the server copy alone.
 
 ### Fixed
 
@@ -30,6 +30,11 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - Taking a save that is a folder whose name differs only in upper and lower case no longer loses files on Windows and macOS.
 - A read-only file in an old save folder no longer keeps its game from starting or syncing.
 - Files of one game whose names differ only in upper and lower case keep their own saves, and a file named like a Windows device, such as `CON`, can have saves on Windows.
+- An answer to a question about a save is only about the save it was asked about. A save that reaches RomM meanwhile is never replaced, and RomP asks again.
+- When your in-game save changed here and the resume state changed on another device, RomP asks which to keep instead of putting the two together.
+- Resuming a game never goes back behind your in-game save, also after signing out, and a game doesn't start when the save it would replace can't be backed up.
+- Playing on several devices no longer deletes a save state on RomM that RomP hasn't seen, even when RomP closes halfway through a sync.
+- A game that makes its save memory late no longer starts over your save with an empty one.
 - Signing in finds every save kept for that server, also those of patched games, playthroughs, other files of a game and emulators outside RomP.
 
 ## [0.25.0] - 2026-12-20

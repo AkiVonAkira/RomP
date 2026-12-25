@@ -341,6 +341,7 @@ fn run(args: &Args, frontend: &mut Frontend, link: &Link) -> anyhow::Result<()> 
     let mut frames_run: u64 = 0;
     if let Some(pending) = &mut resume {
         core.run(frontend);
+        saves.load_late_sram(&mut core, frontend);
         frames_run += 1;
         if let Some((slot, _)) = pending.due(frames_run, Instant::now()) {
             if saves.try_load_state(slot, &mut core, frontend).is_ok() {
@@ -386,7 +387,8 @@ fn run(args: &Args, frontend: &mut Frontend, link: &Link) -> anyhow::Result<()> 
         sample_rate: av.timing.sample_rate,
     });
     let mut rotation = lr::rotation();
-    if saves.save_not_read() {
+    let mut told_not_read = saves.save_not_read();
+    if told_not_read {
         link.send(&RunnerMsg::SaveNotRead);
     }
     link.send(&RunnerMsg::Rotation(rotation as u8));
@@ -523,6 +525,11 @@ fn run(args: &Args, frontend: &mut Frontend, link: &Link) -> anyhow::Result<()> 
             let run_started = Instant::now();
             core.run(frontend);
             let run_time = run_started.elapsed();
+            saves.load_late_sram(&mut core, frontend);
+            if saves.save_not_read() && !told_not_read {
+                told_not_read = true;
+                link.send(&RunnerMsg::SaveNotRead);
+            }
             // Cemu learns a title's rate after boot and can switch between menus and play.
             if let Some(fps) = frontend.pending_fps.take() {
                 let period = Duration::from_secs_f64(1.0 / fps.max(1.0));
@@ -688,7 +695,6 @@ fn run(args: &Args, frontend: &mut Frontend, link: &Link) -> anyhow::Result<()> 
         // A state taken without a working graphics device may not load again.
         saves.flush_sram(&mut core, frontend);
     }
-    saves.reach_disk();
     saved.store(true, Ordering::SeqCst);
     core.unload_game(frontend);
     lr::uninstall_hw_provider();

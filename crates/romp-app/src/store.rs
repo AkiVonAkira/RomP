@@ -1438,7 +1438,7 @@ impl Store {
                  DELETE FROM pending_screenshots;
                  DELETE FROM collections; DELETE FROM collection_roms; DELETE FROM siblings;
                  DELETE FROM kv WHERE key = 'last_sync_at';
-                 DELETE FROM kv WHERE key GLOB 'playthrough:*' OR key GLOB 'patch:*' OR key GLOB 'patches:*' OR key GLOB 'resume:*';
+                 DELETE FROM kv WHERE key GLOB 'playthrough:*' OR key GLOB 'patch:*' OR key GLOB 'patches:*';
                  DELETE FROM kv WHERE key LIKE 'channel\\_file:%' ESCAPE '\\';
                  COMMIT;",
             )

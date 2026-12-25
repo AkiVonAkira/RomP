@@ -205,7 +205,8 @@ impl Controller {
                     return Ok(false);
                 };
                 // It is offered only where there is no save here.
-                if matches!(saves::install_download(&game, &bytes, None)?, saves::SramOutcome::Unreadable) {
+                let installed = store.with(|_| saves::install_download(&game, &bytes, None))??;
+                if installed == saves::SramOutcome::Unreadable {
                     return Ok(false);
                 }
                 saves::sync_sram(&client, &store, &device, &game).await?;

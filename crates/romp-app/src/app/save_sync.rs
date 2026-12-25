@@ -383,8 +383,14 @@ async fn old_sync(
     core_version: Option<&str>,
 ) -> Result<SramOutcome, Error> {
     let sram = saves::sync_sram(client, store, device_id, game).await?;
-    if core_version.is_some() && !matches!(sram, SramOutcome::Unreadable) {
-        saves::sync_states(client, store, game, Some(device_id)).await?;
+    if core_version.is_some() && !matches!(sram, SramOutcome::Unreadable | SramOutcome::Conflict(_))
+    {
+        if let Some(question) = saves::sync_states(client, store, game, Some(device_id))
+            .await?
+            .conflict
+        {
+            return Ok(SramOutcome::Conflict(question));
+        }
     }
     Ok(sram)
 }
@@ -452,7 +458,7 @@ async fn before_play(
         };
         return channel_sync(client, store, device_id, game, session).await;
     }
-    saves::sync_sram(client, store, device_id, game)
+    old_sync(client, store, device_id, game, core_version)
         .await
         .map(Synced::Sram)
 }
@@ -860,9 +866,11 @@ impl Controller {
         let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let result = match &pending.conflict {
-                Conflict::Sram(_) => saves::resolve_sram(&client, &store, &device, &game, keep)
-                    .await
-                    .map(Synced::Sram),
+                Conflict::Sram(question) => {
+                    saves::answer_save(&client, &store, &device, &game, question, keep)
+                        .await
+                        .map(Synced::Sram)
+                }
                 Conflict::Channel(conflict) => {
                     let session = Session {
                         hardcore: false,
@@ -883,6 +891,16 @@ impl Controller {
     ) {
         let id = pending.launch.detail.id;
         let message = match result {
+            // Neither save replaced the other and trying again would end the same, so the way on
+            // is to play with the one here.
+            Err(e @ (Error::Refused(_) | Error::Decode(_) | Error::Status(404)))
+                if self.on_game_page(id) =>
+            {
+                return self.open_dialog(super::collections::DialogAction::PlayUnsynced(
+                    Box::new(pending.launch),
+                    e.to_string(),
+                ));
+            }
             Err(e) => tr!("Couldn't sync saves: {e}.", e),
             Ok(Synced::Sram(SramOutcome::Unreadable)) => unreadable_text(),
             Ok(synced) => {
@@ -1110,6 +1128,7 @@ mod tests {
                 save_id: Some(1),
                 server_updated_at: None,
                 local_updated_at: None,
+                ..Default::default()
             }),
         }
     }
@@ -1436,6 +1455,7 @@ mod tests {
             save_id: None,
             server_updated_at: None,
             local_updated_at: None,
+            ..Default::default()
         };
         assert!(!stays_queued(&Ok(Synced::Sram(SramOutcome::Uploaded))));
         assert!(!stays_queued(&Ok(Synced::Sram(SramOutcome::Conflict(
@@ -1458,6 +1478,7 @@ mod tests {
             save_id: Some(1),
             server_updated_at: Some("2026-09-26T10:00:00+00:00".into()),
             local_updated_at: None,
+            ..Default::default()
         });
         assert!(text.contains("Server: 2026-09-26 10:00:00 UTC"));
         assert!(text.contains("This computer: unknown"));
@@ -1465,6 +1486,7 @@ mod tests {
             save_id: Some(1),
             server_updated_at: Some("2026-09-26T12:00:00.5+02:00".into()),
             local_updated_at: None,
+            ..Default::default()
         });
         assert!(text.contains("Server: 2026-09-26 10:00:00 UTC"));
     }
@@ -1587,6 +1609,7 @@ mod tests {
             hardcore: false,
             server_at: Some("2026-09-26T10:00:00+00:00".into()),
             local_at: None,
+            ..Default::default()
         });
         assert_eq!(
             text,
@@ -1596,6 +1619,7 @@ mod tests {
             save_id: Some(1),
             server_updated_at: None,
             local_updated_at: None,
+            ..Default::default()
         });
         assert!(old.ends_with("The one you don't choose is kept as a backup."));
     }
@@ -1606,6 +1630,7 @@ mod tests {
             hardcore: true,
             server_at: None,
             local_at: Some("2026-09-26T10:00:00+00:00".into()),
+            ..Default::default()
         });
         assert_eq!(
             text,

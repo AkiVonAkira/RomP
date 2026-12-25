@@ -1658,15 +1658,18 @@ impl Controller {
         self.preparing.set(false);
         self.show_update();
         let saves = self.game_saves_for(&detail, core);
-        if let Err(e) = crate::saves::make_save_folder(&saves) {
-            tracing::warn!("making {}'s save folder: {e}", detail.title);
-            return self.game_status(detail.id, tr!("Could not start the game: {e}", e));
-        }
+        let ready = crate::saves::make_save_folder(&saves);
+        let goes_on = match ready.and_then(|()| crate::saves::may_resume(&saves)) {
+            Ok(goes_on) => goes_on,
+            Err(e) => {
+                tracing::warn!("readying {}'s saves: {e}", detail.title);
+                return self.game_status(detail.id, tr!("Could not start the game: {e}", e));
+            }
+        };
         let states_dir = saves.states_dir();
         let prefs = self.prefs.get();
         let states = crate::cores::saves_states(core.id);
-        let goes_on = crate::saves::may_resume(&self.shared.store.lock().unwrap(), &saves);
-        let save_dir = saves.dir;
+        let save_dir = saves.dir.clone();
         let reliable = states && crate::cores::resumes_reliably(core.id);
         let achievements = self.achievements_launch(&detail);
         let hardcore = achievements.as_ref().is_some_and(|a| a.hardcore);
@@ -2024,8 +2027,8 @@ impl Controller {
         };
         self.shared.store.lock().unwrap().add_pending(detail.id);
         if let Some(game) = self.game_saves(&detail) {
-            crate::saves::note_left_off(&self.shared.store.lock().unwrap(), &game);
             self.trusted(&game, ending);
+            crate::saves::note_left_off(&game);
         }
     }
 
@@ -2070,10 +2073,11 @@ impl Controller {
             let game = core
                 .map(|core| self.game_saves_for(&detail, core))
                 .or(outside);
+            let trusted = game.as_ref().is_none_or(|game| self.trusted(game, ending));
             if let Some(game) = &game {
-                crate::saves::note_left_off(&self.shared.store.lock().unwrap(), game);
+                crate::saves::note_left_off(game);
             }
-            if game.as_ref().is_none_or(|game| self.trusted(game, ending)) {
+            if trusted {
                 self.after_play(detail, game, identity, hardcore, launch_error.is_some());
             }
             if let Some(notice) = launch_error.or(unseen_notice) {

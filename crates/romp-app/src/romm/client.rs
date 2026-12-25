@@ -30,18 +30,6 @@ pub enum Error {
     Linked(std::path::PathBuf),
 }
 
-impl Error {
-    /// Whether RomM can't give the file it was asked for, now or later: it is gone or damaged
-    /// there, or something before RomM refuses it. Not when RomM was only away or failing.
-    pub fn is_lasting(&self) -> bool {
-        match self {
-            Error::Status(status) => *status < 500 && !matches!(status, 408 | 429),
-            Error::Decode(_) | Error::Conflict | Error::Refused(_) => true,
-            Error::Unreachable | Error::Unauthorized | Error::Cancelled | Error::Linked(_) => false,
-        }
-    }
-}
-
 /// A save or state as RomM sent it.
 pub struct SaveFile {
     pub bytes: Vec<u8>,

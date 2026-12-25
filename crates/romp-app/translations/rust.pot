@@ -2428,10 +2428,6 @@ msgstr ""
 msgid "another emulator"
 msgstr ""
 
-#: crates/romp-app/src/saves.rs
-msgid "Your save replaced the one on RomM, which couldn't be kept as a backup: {why}."
-msgstr ""
-
 #: crates/romp-app/src/self_update.rs
 msgid "This version has no download for this computer"
 msgstr ""

@@ -1,7 +1,9 @@
 use crate::frontend::Frontend;
 use romp_libretro as lr;
+use romp_proto::save_file;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const SRAM_CHECK: Duration = Duration::from_secs(2);
@@ -34,29 +36,23 @@ pub fn hand_dos_save_over(save_dir: &Path, rom: &Path, effective: &Path) {
 }
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    save_file::replace(&path.with_extension("tmp"), path, data)
 }
 
 /// Copies a file into the backups RomP keeps beside it, in a folder named after the time as its
-/// others are, and waits until the disk has it.
+/// others are.
 fn back_up(path: &Path) -> std::io::Result<PathBuf> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let folder = path.with_file_name("backup").join(format!("{now:015}"));
-    std::fs::create_dir_all(&folder)?;
+    let bytes = std::fs::read(path)?;
+    let folder = save_file::new_backup_dir(path.parent().unwrap_or(Path::new(".")))?;
     let copy = folder.join(path.file_name().unwrap_or_default());
-    std::fs::copy(path, &copy)?;
-    std::fs::File::options()
-        .write(true)
-        .open(&copy)?
-        .sync_all()?;
+    save_file::write(&copy, &bytes)?;
     Ok(copy)
+}
+
+/// Save memory on its way to the disk, which can take longer than a frame.
+struct Writing {
+    thread: JoinHandle<std::io::Result<()>>,
+    sram: Vec<u8>,
 }
 
 pub struct StateManager {
@@ -66,6 +62,9 @@ pub struct StateManager {
     /// Whether the save file is one this core couldn't take, which no backup has yet.
     unread: bool,
     last_check: Instant,
+    /// The core had no save memory yet when it loaded the game.
+    awaits_memory: bool,
+    writing: Option<Writing>,
 }
 
 impl StateManager {
@@ -76,6 +75,8 @@ impl StateManager {
             last_saved_sram: None,
             unread: false,
             last_check: Instant::now(),
+            awaits_memory: false,
+            writing: None,
         }
     }
 
@@ -92,9 +93,30 @@ impl StateManager {
     ) -> std::io::Result<()> {
         let Some(region) = (unsafe { core.memory_region(lr::RETRO_MEMORY_SAVE_RAM, frontend) })
         else {
+            self.awaits_memory = true;
             return Ok(());
         };
         self.load_sram(region)
+    }
+
+    /// Some cores have save memory only once a frame has run. The save goes in as soon as they
+    /// do: written to the disk first, that memory would replace the save with nothing.
+    pub fn load_late_sram(&mut self, core: &mut lr::Core, frontend: &mut Frontend) {
+        if !self.awaits_memory {
+            return;
+        }
+        if let Some(region) = unsafe { core.memory_region(lr::RETRO_MEMORY_SAVE_RAM, frontend) } {
+            self.memory_appeared(region);
+        }
+    }
+
+    fn memory_appeared(&mut self, region: &mut [u8]) {
+        self.awaits_memory = false;
+        if let Err(e) = self.load_sram(region) {
+            warn!("the game started without its save, which can't be read: {e}");
+            self.unread = true;
+            self.last_saved_sram = Some(region.to_vec());
+        }
     }
 
     fn load_sram(&mut self, region: &mut [u8]) -> std::io::Result<()> {
@@ -123,41 +145,59 @@ impl StateManager {
         self.unread
     }
 
+    /// Whether a save has reached the disk since the last call.
     pub fn tick_sram(&mut self, core: &mut lr::Core, frontend: &mut Frontend) -> bool {
-        if self.last_check.elapsed() < SRAM_CHECK {
-            return false;
+        let done = self
+            .writing
+            .as_ref()
+            .is_some_and(|w| w.thread.is_finished());
+        let written = done && self.finish_writing();
+        if self.last_check.elapsed() >= SRAM_CHECK && self.writing.is_none() {
+            self.last_check = Instant::now();
+            if let Some(sram) = self.changed_sram(core, frontend) {
+                self.start_writing(sram);
+            }
         }
-        self.last_check = Instant::now();
-        self.flush_sram(core, frontend)
+        written
     }
 
     pub fn flush_sram(&mut self, core: &mut lr::Core, frontend: &mut Frontend) -> bool {
-        let Some(snapshot) = (unsafe { core.memory_region(lr::RETRO_MEMORY_SAVE_RAM, frontend) })
-            .map(|r| r.to_vec())
-        else {
-            return false;
-        };
-        self.write_sram(snapshot)
+        let written = self.finish_writing();
+        match self.changed_sram(core, frontend) {
+            Some(sram) => self.write_sram(sram),
+            None => written,
+        }
     }
 
-    fn write_sram(&mut self, snapshot: Vec<u8>) -> bool {
-        if self.last_saved_sram.as_deref() == Some(&snapshot[..]) {
+    fn changed_sram(&mut self, core: &mut lr::Core, frontend: &mut Frontend) -> Option<Vec<u8>> {
+        self.load_late_sram(core, frontend);
+        let region = unsafe { core.memory_region(lr::RETRO_MEMORY_SAVE_RAM, frontend) }?;
+        (self.last_saved_sram.as_deref() != Some(&*region)).then(|| region.to_vec())
+    }
+
+    fn start_writing(&mut self, sram: Vec<u8>) {
+        if !self.kept_unread() {
+            return;
+        }
+        let (path, bytes) = (self.sram_path(), sram.clone());
+        let thread = std::thread::spawn(move || write_atomic(&path, &bytes));
+        self.writing = Some(Writing { thread, sram });
+    }
+
+    fn finish_writing(&mut self) -> bool {
+        let Some(Writing { thread, sram }) = self.writing.take() else {
             return false;
-        }
-        if self.unread {
-            match back_up(&self.sram_path()) {
-                Ok(copy) => info!(copy = %copy.display(), "kept the save that wasn't read"),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    warn!("the save that wasn't read stays, as it can't be backed up: {e}");
-                    return false;
-                }
-            }
-            self.unread = false;
-        }
-        match write_atomic(&self.sram_path(), &snapshot) {
+        };
+        let result = thread
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("the writer stopped")));
+        self.note_written(result, sram)
+    }
+
+    fn note_written(&mut self, result: std::io::Result<()>, sram: Vec<u8>) -> bool {
+        match result {
             Ok(()) => {
-                self.last_saved_sram = Some(snapshot);
+                self.last_saved_sram = Some(sram);
                 true
             }
             Err(e) => {
@@ -165,6 +205,31 @@ impl StateManager {
                 false
             }
         }
+    }
+
+    /// Whether the save file may be replaced: one the game started without is backed up first.
+    fn kept_unread(&mut self) -> bool {
+        if !self.unread {
+            return true;
+        }
+        match back_up(&self.sram_path()) {
+            Ok(copy) => info!(copy = %copy.display(), "kept the save that wasn't read"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                warn!("the save that wasn't read stays, as it can't be backed up: {e}");
+                return false;
+            }
+        }
+        self.unread = false;
+        true
+    }
+
+    fn write_sram(&mut self, sram: Vec<u8>) -> bool {
+        if self.last_saved_sram.as_deref() == Some(&sram[..]) || !self.kept_unread() {
+            return false;
+        }
+        let result = write_atomic(&self.sram_path(), &sram);
+        self.note_written(result, sram)
     }
 
     pub fn save_state(&self, slot: u8, core: &mut lr::Core, frontend: &mut Frontend) -> bool {
@@ -216,18 +281,6 @@ impl StateManager {
         self.flush_sram(core, frontend);
         if auto_state {
             self.save_state(0, core, frontend);
-        }
-    }
-
-    /// Waits until the disk has what was written, as RomP syncs it next. Not on each write, as
-    /// that would hold up the game.
-    pub fn reach_disk(&self) {
-        for path in [self.sram_path(), self.states_dir.join(slot_file_name(0))] {
-            if let Ok(file) = std::fs::File::options().write(true).open(path) {
-                if let Err(e) = file.sync_all() {
-                    warn!("sync a save to disk: {e}");
-                }
-            }
         }
     }
 }
@@ -359,6 +412,45 @@ mod tests {
             assert!(saves.write_sram(vec![1; 4]));
             assert!(!dir.path().join("backup").exists());
         }
+    }
+
+    #[test]
+    fn save_memory_that_appears_late_gets_the_save_and_never_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saves = StateManager::new(dir.path(), dir.path());
+        std::fs::write(saves.sram_path(), b"ONLY").unwrap();
+        let mut region = [0; 4];
+        saves.awaits_memory = true;
+        saves.memory_appeared(&mut region);
+        assert_eq!(&region, b"ONLY");
+        assert_eq!(saves.last_saved_sram.as_deref(), Some(&b"ONLY"[..]));
+        assert_eq!(std::fs::read(saves.sram_path()).unwrap(), b"ONLY");
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_read_late_stays_until_it_is_backed_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saves = StateManager::new(dir.path(), dir.path());
+        std::fs::create_dir(saves.sram_path()).unwrap();
+        saves.memory_appeared(&mut [0; 4]);
+        assert!(saves.save_not_read());
+        assert!(!saves.write_sram(b"NEXT".to_vec()));
+        std::fs::remove_dir(saves.sram_path()).unwrap();
+        std::fs::write(saves.sram_path(), b"ONLY").unwrap();
+        assert!(saves.write_sram(b"NEXT".to_vec()));
+        let (_, kept) = save_file::stamped_backups(dir.path()).pop().unwrap();
+        assert_eq!(std::fs::read(kept.join("game.srm")).unwrap(), b"ONLY");
+    }
+
+    #[test]
+    fn save_memory_written_beside_the_game_is_what_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saves = StateManager::new(dir.path(), dir.path());
+        saves.start_writing(b"ONE!".to_vec());
+        assert!(saves.finish_writing());
+        assert!(!saves.finish_writing(), "said once");
+        assert_eq!(std::fs::read(saves.sram_path()).unwrap(), b"ONE!");
+        assert_eq!(saves.last_saved_sram.as_deref(), Some(&b"ONE!"[..]));
     }
 
     #[test]

@@ -373,7 +373,7 @@ pub mod fault {
         static FAULT: Cell<Option<(usize, Kind)>> = const { Cell::new(None) };
     }
 
-    pub(super) fn step(step: Step) -> io::Result<()> {
+    pub fn step(step: Step) -> io::Result<()> {
         let Some((left, kind)) = FAULT.get() else {
             return Ok(());
         };
@@ -391,10 +391,20 @@ pub mod fault {
 
     /// Runs `run` with the change after `after` others failing, and says whether one did.
     pub fn at<T>(after: usize, kind: Kind, run: impl FnOnce() -> T) -> (T, bool) {
-        FAULT.set(Some((after, kind)));
+        start(after, kind);
         let result = run();
+        (result, stop())
+    }
+
+    /// `at` for work that waits in between, on one thread.
+    pub fn start(after: usize, kind: Kind) {
+        FAULT.set(Some((after, kind)));
+    }
+
+    /// Whether a change failed since `start`.
+    pub fn stop() -> bool {
         let left = FAULT.take().map_or(0, |(left, _)| left);
-        (result, left == 0 || left > usize::MAX / 2)
+        left == 0 || left > usize::MAX / 2
     }
 }
 
