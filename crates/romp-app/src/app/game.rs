@@ -674,10 +674,12 @@ impl Controller {
                 if detail.platform_slug == rpcs3::PLATFORM && rpcs3::is_archive(path) {
                     on_ui(move |c| c.game_status(id, tr!("Unpacking…")));
                     let archive = path.clone();
-                    result = tokio::task::spawn_blocking(move || rpcs3::unpack_game(&archive))
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
-                        .map_err(DownloadError::Unpack);
+                    let stop = cancel.clone();
+                    result = tokio::task::spawn_blocking(move || {
+                        rpcs3::unpack_game(&archive, || stop.load(Ordering::SeqCst))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(DownloadError::Unpack(e.to_string())));
                 }
             }
             let mut missing = Vec::new();

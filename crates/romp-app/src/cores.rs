@@ -1,5 +1,4 @@
 use sha2::{Digest, Sha256};
-use std::io::Read;
 use std::path::PathBuf;
 
 pub const BUILDBOT: &str = "https://buildbot.libretro.com/nightly";
@@ -707,9 +706,13 @@ fn resource_root(core: &CoreInfo, system_dir: &std::path::Path) -> PathBuf {
     }
 }
 
+fn complete_marker(path: &std::path::Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 pub fn system_files_present(core: &CoreInfo, system_dir: &std::path::Path) -> bool {
     system_file_set(core)
-        .is_none_or(|(_, marker)| resource_root(core, system_dir).join(marker).exists())
+        .is_none_or(|(_, marker)| complete_marker(&resource_root(core, system_dir).join(marker)))
 }
 
 pub async fn install_system_files(
@@ -722,7 +725,7 @@ pub async fn install_system_files(
         return Ok(());
     };
     let system_dir = resource_root(core, system_dir);
-    if system_dir.join(marker).exists() {
+    if complete_marker(&system_dir.join(marker)) {
         return Ok(());
     }
     let resp = http
@@ -749,32 +752,29 @@ fn extract_into(
     dir: &std::path::Path,
     marker: &std::path::Path,
 ) -> Result<(), String> {
-    let mut archive =
-        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
-    let mut entries = Vec::new();
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let name = entry.enclosed_name().ok_or_else(|| {
-            format!(
-                "unsafe path in download: {}",
-                entry.name().unwrap_or_default()
-            )
-        })?;
-        entries.push((i, name, entry.is_dir()));
+    let stage = romp_unpack::Stage::new(dir).map_err(|e| e.to_string())?;
+    if complete_marker(&dir.join(marker)) {
+        return Ok(());
     }
-    entries.sort_by_key(|(_, name, _)| name == marker);
-    for (i, name, is_dir) in entries {
-        let target = dir.join(&name);
-        if is_dir {
-            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let mut out = std::fs::File::create(&target).map_err(|e| e.to_string())?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+    let mut files = romp_unpack::extract(
+        std::io::Cursor::new(bytes),
+        "zip",
+        stage.path(),
+        romp_unpack::all,
+        |_, _| Ok(()),
+    )
+    .map_err(|e| format!("{e:#}"))?;
+    let ready = stage.path().join(marker);
+    if !complete_marker(&ready) || !files.iter().any(|(_, path)| *path == ready) {
+        return Err(format!("{} is missing from the download", marker.display()));
+    }
+    // Other emulators share this directory. Publish the extracted files
+    // individually, with the file used to detect installation always last.
+    files.sort_by_key(|(_, path)| *path == ready);
+    for (_, path) in files {
+        let target = dir.join(path.strip_prefix(stage.path()).unwrap());
+        std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::rename(path, target).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -867,54 +867,44 @@ impl Cores {
             }
         }
         let file = lib_file(core);
-        let lib = tokio::task::spawn_blocking({
-            let file = file.clone();
-            move || -> Result<Vec<u8>, String> {
-                let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
-                    .map_err(|e| e.to_string())?;
-                let index = (0..archive.len())
-                    .find(|&i| {
-                        archive.name_for_index(i).is_some_and(|name| {
-                            name.is_ok_and(|name| {
-                                std::path::Path::new(name.as_ref()).file_name()
-                                    == Some(std::ffi::OsStr::new(&file))
-                            })
-                        })
-                    })
-                    .ok_or_else(|| format!("{file} is missing from the download"))?;
-                let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
-                let mut out = Vec::new();
-                entry.read_to_end(&mut out).map_err(|e| e.to_string())?;
-                Ok(out)
-            }
+        let dir = self.dir.join(core.id);
+        let id = core.id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let stage = romp_unpack::Stage::new(&dir).map_err(|e| e.to_string())?;
+            let files = romp_unpack::extract(
+                std::io::Cursor::new(zip_bytes),
+                "zip",
+                stage.path(),
+                |name| {
+                    Ok(std::path::Path::new(name)
+                        .file_name()
+                        .filter(|n| *n == std::ffi::OsStr::new(&file))
+                        .map(PathBuf::from))
+                },
+                |_, _| Ok(()),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            let (_, library) = files
+                .first()
+                .ok_or_else(|| format!("{file} is missing from the download"))?;
+            let sha256 = sha256_hex(&std::fs::read(library).map_err(|e| e.to_string())?);
+            let path = dir.join(&file);
+            let manifest = Manifest {
+                id,
+                file,
+                sha256,
+                version,
+            };
+            romp_unpack::write(
+                &stage.path().join("manifest.json"),
+                &serde_json::to_vec_pretty(&manifest).expect("manifest json"),
+            )
+            .map_err(|e| e.to_string())?;
+            stage.publish().map_err(|e| e.to_string())?;
+            Ok(path)
         })
         .await
-        .map_err(|e| e.to_string())??;
-        let dir = self.dir.join(core.id);
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| e.to_string())?;
-        let path = dir.join(&file);
-        let tmp = dir.join(format!("{file}.tmp"));
-        tokio::fs::write(&tmp, &lib)
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::rename(&tmp, &path)
-            .await
-            .map_err(|e| e.to_string())?;
-        let manifest = Manifest {
-            id: core.id.into(),
-            file,
-            sha256: sha256_hex(&lib),
-            version,
-        };
-        tokio::fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest).expect("manifest json"),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        Ok(path)
+        .map_err(|e| e.to_string())?
     }
 }
 
@@ -945,9 +935,10 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let error = extract_into(&bytes, dir.path(), "core.so".as_ref()).unwrap_err();
+        let system = dir.path().join("system");
+        let error = extract_into(&bytes, &system, "core.so".as_ref()).unwrap_err();
         assert!(error.contains("declared"), "{error}");
-        assert!(dir.path().join("core.so").metadata().unwrap().len() < 2000);
+        assert!(!system.join("core.so").exists());
     }
 
     #[test]
@@ -1358,6 +1349,26 @@ mod tests {
         out.into_inner()
     }
 
+    #[test]
+    fn a_failed_system_install_never_publishes_the_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let system = tmp.path().join("system");
+        let marker = std::path::Path::new("PPSSPP/ppge_atlas.zim");
+        let bytes = zip_of(&[("PPSSPP/ppge_atlas.zim", b"asset"), ("../bad", b"bad")]);
+        assert!(extract_into(&bytes, &system, marker).is_err());
+        assert!(!system.join(marker).exists());
+        std::fs::create_dir_all(system.join("PPSSPP")).unwrap();
+        std::fs::write(system.join(marker), b"").unwrap();
+        assert!(!complete_marker(&system.join(marker)));
+        let bytes = zip_of(&[
+            ("PPSSPP/ppge_atlas.zim", b"asset"),
+            ("PPSSPP/font", b"font"),
+        ]);
+        extract_into(&bytes, &system, marker).unwrap();
+        assert_eq!(std::fs::read(system.join(marker)).unwrap(), b"asset");
+        assert_eq!(std::fs::read(system.join("PPSSPP/font")).unwrap(), b"font");
+    }
+
     #[tokio::test]
     async fn system_files_are_installed_once_into_the_system_folder() {
         let server = MockServer::start().await;
@@ -1371,22 +1382,23 @@ mod tests {
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("system");
         let core = core_for_platform("ngc").unwrap();
-        assert!(!system_files_present(core, dir.path()));
+        assert!(!system_files_present(core, &system));
         let http = reqwest::Client::new();
-        install_system_files(&http, &server.uri(), core, dir.path())
+        install_system_files(&http, &server.uri(), core, &system)
             .await
             .unwrap();
-        assert!(system_files_present(core, dir.path()));
+        assert!(system_files_present(core, &system));
         assert_eq!(
-            std::fs::read(dir.path().join("dolphin-emu/Sys/GC/font.bin")).unwrap(),
+            std::fs::read(system.join("dolphin-emu/Sys/GC/font.bin")).unwrap(),
             b"font"
         );
-        install_system_files(&http, &server.uri(), core, dir.path())
+        install_system_files(&http, &server.uri(), core, &system)
             .await
             .unwrap();
         let snes = core_for_platform("snes").unwrap();
-        assert!(system_files_present(snes, dir.path()));
+        assert!(system_files_present(snes, &system));
     }
 
     #[tokio::test]
