@@ -554,6 +554,7 @@ async fn take(
                     return Ok(Taken::Unreadable);
                 }
                 record.held_save_hash = save.content_hash.clone();
+                set_slot(record, core, "auto", None);
                 record.local_save_hash = crate::saves::read_save(game)
                     .ok()
                     .map(|bytes| romm_hash(&bytes));
@@ -2924,7 +2925,7 @@ mod sync_tests {
         assert_eq!(read(dir.path(), "auto.state"), None);
         let record = record(&store).unwrap();
         assert_eq!(record.held_snapshot_id, Some(4));
-        assert_eq!(slots(&record), BTreeMap::from([("auto".into(), h(b"A0"))]));
+        assert!(slots(&record).is_empty());
     }
 
     #[tokio::test]
@@ -3164,6 +3165,41 @@ mod sync_tests {
             backups(dir.path()),
             [("slot-1.state".to_string(), b"B1".to_vec())]
         );
+    }
+
+    #[tokio::test]
+    async fn interrupted_auto_download_retries_without_a_false_conflict() {
+        let server = MockServer::start().await;
+        let current = snap(4, Some(b"S2"), &[("auto", b"A2")]);
+        listed(&server, json!([channel("c1", "default", Some(current))])).await;
+        serves(&server, b"S2", 1).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/api/dl/{}", h(b"A2"))))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        serves(&server, b"A2", 1).await;
+        holds(&server, 4, 1).await;
+        no_push(&server).await;
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), SRAM_FILE, b"S1");
+        put(dir.path(), "auto.state", b"A1");
+        let store = store();
+        held(&store, "c1", 3, Some(b"S1"), &[("auto", b"A1")]);
+        assert!(matches!(
+            sync(&server, &store, dir.path()).await,
+            Err(Error::Status(500))
+        ));
+        assert_eq!(read(dir.path(), SRAM_FILE).unwrap(), b"S2");
+        assert_eq!(read(dir.path(), "auto.state"), None);
+        assert_eq!(
+            sync(&server, &store, dir.path()).await.unwrap(),
+            Outcome::Downloaded
+        );
+        assert_eq!(read(dir.path(), "auto.state").unwrap(), b"A2");
+        assert_eq!(slots(&record(&store).unwrap())["auto"], h(b"A2"));
     }
 
     #[tokio::test]
