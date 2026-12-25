@@ -1025,6 +1025,7 @@ pub async fn sync_channel(
         session,
         file_id: channel_file_id(game)?,
     };
+    crate::saves::settle_last_play(store, game)?;
     // Before the channel is read, as an upload on the old routes can move its current.
     let mut old_synced = false;
     if !held_record(store, game)?.is_some_and(|r| r.adopted) {

@@ -242,7 +242,11 @@ impl Controller {
         self.show_update();
         let id = detail.id;
         if let Some(game) = &start.saves {
-            if let Err(e) = crate::saves::make_save_folder(game) {
+            let ready = {
+                let mut store = self.shared.store.lock().unwrap();
+                crate::saves::begin_play(&mut store, game)
+            };
+            if let Err(e) = ready {
                 tracing::warn!("making {}'s save folder: {e}", detail.title);
                 let name = start.name;
                 return self.game_status(id, tr!("Could not start {name}: {e}", name, e));
@@ -264,6 +268,9 @@ impl Controller {
                 self.show_update();
             }
             Err(e) => {
+                if let Some(game) = &start.saves {
+                    crate::saves::end_play(game);
+                }
                 let name = start.name;
                 self.game_status(id, tr!("Could not start {name}: {e}", name, e));
             }

@@ -1,5 +1,5 @@
 //! In-game saves made up of several files inside a game’s private storage.
-use crate::azahar_saves::{is_save_folder, linked, pack_changed, Files};
+use crate::azahar_saves::{is_save_folder, linked, name_inside, pack_changed, read_named, Files};
 use crate::swap::{New, Target, ANY_CASE};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -98,24 +98,10 @@ impl Layout {
         for folder in self.title_folders(root)? {
             crate::azahar_saves::files_in(&folder, &mut files)?;
         }
-        let mut named: Vec<(String, PathBuf)> = files
-            .into_iter()
-            .filter_map(|path| {
-                let parts: Vec<String> = path
-                    .strip_prefix(root)
-                    .ok()?
-                    .components()
-                    .map(|c| c.as_os_str().to_str().map(String::from))
-                    .collect::<Option<_>>()?;
-                Some((parts.join("/"), path))
-            })
-            .filter(|(name, _)| self.is_save_file(name))
-            .collect();
-        named.sort();
-        named
-            .into_iter()
-            .map(|(name, path)| Ok((name, std::fs::read(path)?)))
-            .collect()
+        read_named(files.into_iter().map(|path| {
+            let name = name_inside(root, &path).filter(|name| self.is_save_file(name));
+            (name, path)
+        }))
     }
 
     /// The game's saves as a zip that comes out the same whenever they haven't changed.
@@ -200,7 +186,7 @@ impl Folder {
     }
 
     fn save_files(&self) -> io::Result<Files> {
-        let mut named = Vec::new();
+        let mut found = Vec::new();
         for (prefix, path) in &self.entries {
             let Some(meta) = meta_of(path)? else {
                 continue;
@@ -209,7 +195,7 @@ impl Folder {
                 return Err(linked(path.clone()));
             }
             if meta.is_file() {
-                named.push((prefix.clone(), path.clone()));
+                found.push((Some(prefix.clone()), path.clone()));
                 continue;
             }
             if !meta.is_dir() {
@@ -217,22 +203,12 @@ impl Folder {
             }
             let mut files = Vec::new();
             crate::azahar_saves::files_in(path, &mut files)?;
-            for file in files {
-                let parts: Option<Vec<String>> = file.strip_prefix(path).ok().and_then(|rel| {
-                    rel.components()
-                        .map(|c| c.as_os_str().to_str().map(String::from))
-                        .collect()
-                });
-                if let Some(parts) = parts {
-                    named.push((format!("{prefix}/{}", parts.join("/")), file));
-                }
-            }
+            found.extend(files.into_iter().map(|file| {
+                let name = name_inside(path, &file).map(|name| format!("{prefix}/{name}"));
+                (name.filter(|name| safe_name(name)), file)
+            }));
         }
-        named.sort();
-        named
-            .into_iter()
-            .map(|(name, path)| Ok((name, std::fs::read(path)?)))
-            .collect()
+        read_named(found)
     }
 
     /// Packs the saves into `zip`, writing it only when they changed. With no saves, any zip
@@ -409,6 +385,26 @@ mod tests {
 
         let empty = tempfile::tempdir().unwrap();
         assert!(VITA.pack(empty.path()).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_with_a_file_that_cannot_go_in_a_zip_is_refused_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), SAVE, b"progress");
+        let odd = "ux0/user/00/savedata/PCSE00286/12:30.bin";
+        put(dir.path(), odd, b"ONLY");
+        assert!(VITA.pack(dir.path()).is_err());
+        assert!(VITA
+            .pack_into(dir.path(), &dir.path().join("save.zip"))
+            .is_err());
+
+        let path = dir.path().join("ux0/user/00/savedata/PCSE00286");
+        let outside = Folder::new(vec![("save".into(), path)]).unwrap();
+        assert!(outside.save_files().is_err());
+        std::fs::remove_file(dir.path().join(odd)).unwrap();
+        assert_eq!(outside.save_files().unwrap().len(), 1);
+        assert!(VITA.pack(dir.path()).unwrap().is_some());
     }
 
     #[test]

@@ -35,6 +35,9 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - Resuming a game never goes back behind your in-game save, also after signing out, and a game doesn't start when the save it would replace can't be backed up.
 - Playing on several devices no longer deletes a save state on RomM that RomP hasn't seen, even when RomP closes halfway through a sync.
 - A game that makes its save memory late no longer starts over your save with an empty one.
+- When RomP or the computer goes down while an emulator writes a save made of folders, the last whole save goes to the backups and RomP asks before it syncs what was left.
+- A save with a file that can't be synced under its name is no longer sent without that file.
+- A power cut no longer leaves a save half replaced.
 - Signing in finds every save kept for that server, also those of patched games, playthroughs, other files of a game and emulators outside RomP.
 
 ## [0.25.0] - 2026-12-20

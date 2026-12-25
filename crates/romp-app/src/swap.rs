@@ -2,6 +2,7 @@
 //! ones or the new ones are in place, all of them: a list of them is written before the first is
 //! touched, the old ones are moved aside, and `recover` puts them back unless every new one
 //! made it.
+use romp_proto::save_file;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
@@ -166,7 +167,7 @@ pub fn replace(dir: &Path, targets: &[Target]) -> io::Result<()> {
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
-    std::fs::create_dir_all(dir)?;
+    save_file::create_dirs(dir)?;
     let list = List { entries, left };
     write_list(&dir.join(UNDO), &list)?;
     let replaced =
@@ -304,26 +305,19 @@ fn there(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// Writes a new file, with its folder, and waits until the disk has it: a rename can otherwise
-/// reach the disk before the bytes do.
+/// Each change below is on the disk when it returns, so a power cut leaves what a kill would.
 pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let mut file = std::fs::File::create(path)?;
     #[cfg(test)]
     fault::step(fault::Step::Write).inspect_err(|_| {
-        let _ = file.write_all(&bytes[..bytes.len() / 2]);
+        let _ = save_file::write(path, &bytes[..bytes.len() / 2]);
     })?;
-    file.write_all(bytes)?;
-    file.sync_all()
+    save_file::write(path, bytes)
 }
 
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
     fault::step(fault::Step::Rename)?;
-    std::fs::rename(from, to)
+    save_file::rename(from, to)
 }
 
 pub fn remove(path: &Path) -> io::Result<()> {
@@ -335,15 +329,7 @@ pub fn remove(path: &Path) -> io::Result<()> {
             let _ = std::fs::remove_file(first.path());
         }
     })?;
-    let removed = match path.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(e) => Err(e),
-    };
-    match removed {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        removed => removed,
-    }
+    save_file::remove(path)
 }
 
 /// Makes this thread's file changes fail from a given one on.

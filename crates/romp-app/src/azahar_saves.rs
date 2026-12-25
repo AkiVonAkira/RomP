@@ -122,19 +122,38 @@ fn save_files(azahar: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     for folder in title_folders(azahar, "data")? {
         files_in(&folder, &mut files)?;
     }
-    let mut named: Vec<(String, PathBuf)> = files
-        .into_iter()
-        .filter_map(|path| {
-            let parts: Vec<String> = path
-                .strip_prefix(azahar)
-                .ok()?
-                .components()
-                .map(|c| c.as_os_str().to_str().map(String::from))
-                .collect::<Option<_>>()?;
-            Some((parts.join("/"), path))
-        })
-        .filter(|(name, _)| is_save_file(name))
+    read_named(files.into_iter().map(|path| {
+        let name = name_inside(azahar, &path).filter(|name| is_save_file(name));
+        (name, path)
+    }))
+}
+
+/// A file's path inside a folder as a zip names it, or None when a zip can't on every computer.
+pub(crate) fn name_inside(root: &Path, path: &Path) -> Option<String> {
+    let parts: Option<Vec<&str>> = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|c| c.as_os_str().to_str())
         .collect();
+    Some(parts?.join("/"))
+}
+
+/// The files with their names in a zip, sorted. One that can't go in is an error: without it the
+/// zip would be sent, and come back, as the whole save.
+pub(crate) fn read_named(
+    files: impl IntoIterator<Item = (Option<String>, PathBuf)>,
+) -> io::Result<Files> {
+    let mut named = files
+        .into_iter()
+        .map(|(name, path)| match name {
+            Some(name) => Ok((name, path)),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} has a name RomP can't sync", path.display()),
+            )),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     named.sort();
     named
         .into_iter()

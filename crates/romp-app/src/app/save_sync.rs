@@ -772,6 +772,7 @@ impl Controller {
     /// as not synced instead, and the player told.
     pub(super) fn trusted(&self, game: &GameSaves, ending: Ending) -> bool {
         if ending.trusts(game) {
+            saves::end_play(game);
             return true;
         }
         tracing::warn!(
@@ -781,6 +782,9 @@ impl Controller {
         );
         {
             let mut store = self.shared.store.lock().unwrap();
+            if let Err(e) = saves::keep_cut_short(&mut store, game) {
+                tracing::warn!("keeping {}'s last whole save: {e}", game.title);
+            }
             saves::forget_synced(&mut store, game);
             store.remove_pending(game.rom_id);
         }
@@ -1534,7 +1538,7 @@ mod tests {
             assert_eq!(chosen.playthrough.as_deref(), Some(id));
             assert_ne!(chosen.record_variant(), original.record_variant());
             assert_ne!(chosen.dir, original.dir);
-            crate::saves::make_save_folder(&chosen).unwrap();
+            crate::saves::begin_play(&mut Store::open_in_memory().unwrap(), &chosen).unwrap();
             assert!(!chosen.sram_path().exists());
             std::fs::write(chosen.sram_path(), id).unwrap();
         }

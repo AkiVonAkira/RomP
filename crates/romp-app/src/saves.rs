@@ -440,16 +440,61 @@ pub fn adopt_unmarked(base: &Path, file: &str, variant: &str) {
     }
 }
 
+/// There from before an emulator that writes its saves itself starts until it is known how it
+/// ended. While it is, what the emulator left may be half written: nothing is packed from it.
+const PLAYING: &str = ".romp-playing";
+
+fn cut_short(game: &GameSaves) -> io::Result<bool> {
+    game.dir.join(PLAYING).try_exists()
+}
+
 /// Makes a game's saves ready for its emulator. A game must not start when this fails: its save
 /// may still be half replaced. Makes the folder the in-game save goes in too, as ARMSX2 won't
 /// make its memory card's: the game then finds no card inserted, and has nothing to save to.
-pub fn make_save_folder(game: &GameSaves) -> io::Result<()> {
+pub fn begin_play(store: &mut Store, game: &GameSaves) -> io::Result<()> {
+    keep_cut_short(store, game)?;
     let _held = hold();
     crate::swap::recover(&game.dir)?;
-    match game.sram_path().parent() {
-        Some(folder) => std::fs::create_dir_all(folder),
-        None => Ok(()),
+    if let Some(folder) = game.sram_path().parent() {
+        std::fs::create_dir_all(folder)?;
     }
+    if crate::session::Ending::CutShort.trusts(game) {
+        return Ok(());
+    }
+    crate::swap::write(&game.dir.join(PLAYING), b"")
+}
+
+/// The emulator finished its saves, or never started.
+pub fn end_play(game: &GameSaves) {
+    if let Err(e) = crate::swap::remove(&game.dir.join(PLAYING)) {
+        tracing::warn!("noting that {} ended: {e}", game.title);
+    }
+}
+
+/// Settles a play that was cut short, by a crash or by RomP or the computer dying: the save
+/// packed before it goes to the backups, and the next sync asks when RomM's differs from what is
+/// here now, instead of sending it.
+pub fn keep_cut_short(store: &mut Store, game: &GameSaves) -> io::Result<()> {
+    if !cut_short(game)? {
+        return Ok(());
+    }
+    {
+        let _held = hold();
+        crate::swap::recover(&game.dir)?;
+        backup(&game.dir, &game.save_file)?;
+    }
+    forget_synced(store, game);
+    crate::swap::remove(&game.dir.join(PLAYING))
+}
+
+pub(crate) fn settle_last_play(store: &SyncStore, game: &GameSaves) -> Result<(), Error> {
+    store
+        .with(|store| keep_cut_short(store, game))?
+        .map_err(|e| {
+            Error::Refused(format!(
+                "the last play was cut short, and its save can't be backed up: {e}"
+            ))
+        })
 }
 
 /// Held while saves are read or replaced: reading packs a folder save, and would pack a folder
@@ -511,6 +556,9 @@ pub(crate) fn read_save(game: &GameSaves) -> io::Result<Vec<u8>> {
 
 fn read_held(game: &GameSaves) -> io::Result<Vec<u8>> {
     crate::swap::recover(&game.dir)?;
+    if cut_short(game)? {
+        return std::fs::read(game.sram_path());
+    }
     if game.save_emulator == "azahar" {
         crate::azahar_saves::pack_into(
             &game.dir.join(crate::azahar_saves::FOLDER),
@@ -1125,6 +1173,11 @@ pub fn install_download(
         return Ok(SramOutcome::Unreadable);
     }
     let _held = hold();
+    let cut =
+        cut_short(game).map_err(|e| Error::Refused(format!("could not read its saves: {e}")))?;
+    if cut {
+        return Err(Error::Refused("its last play was cut short".into()));
+    }
     let here = present(game, read_held(game))?;
     may_replace(here.as_deref(), seen, bytes)?;
     let unusable = |e: io::Error| {
@@ -1243,6 +1296,7 @@ pub async fn sync_sram(
     device_id: &str,
     game: &GameSaves,
 ) -> Result<SramOutcome, Error> {
+    settle_last_play(store, game)?;
     let last_synced =
         store.with(|store| store.in_game_save_record(game.rom_id, game.record_variant()))?;
     let local = present(game, read_save(game))?;
@@ -2615,6 +2669,13 @@ mod tests {
     const AZAHAR_SAVE: &str =
         "Azahar/sdmc/Nintendo 3DS/0000/0000/title/00040000/00055d00/data/00000001/main";
 
+    /// A game readied, then closed before it wrote anything.
+    fn make_save_folder(game: &GameSaves) -> io::Result<()> {
+        begin_play(&mut Store::open_in_memory().unwrap(), game)?;
+        end_play(game);
+        Ok(())
+    }
+
     fn azahar_game(dir: &Path) -> GameSaves {
         let (save_file, save_emulator) = in_game_save("azahar", dir, None);
         GameSaves {
@@ -2686,6 +2747,36 @@ mod tests {
         assert_eq!(local_md5(&game), first);
         put(dir.path(), AZAHAR_SAVE, b"played more");
         assert_ne!(local_md5(&game), first);
+    }
+
+    /// RomP and Azahar are killed while a save is half written, then RomP starts again.
+    #[test]
+    fn a_save_folder_cut_short_replaces_neither_the_last_whole_save_nor_what_was_synced() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = azahar_game(dir.path());
+        let data = "Azahar/sdmc/Nintendo 3DS/0/1/title/00040000/00033500/data/00000001";
+        put(dir.path(), &format!("{data}/main"), b"whole");
+        let whole = read_save(&game).unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store.set_in_game_save_record(7, "", &content_hash(&whole), 1);
+
+        begin_play(&mut store, &game).unwrap();
+        put(dir.path(), &format!("{data}/main"), b"ha");
+        assert_eq!(read_save(&game).unwrap(), whole, "while it may be written");
+
+        keep_cut_short(&mut store, &game).unwrap();
+        assert_eq!(store.in_game_save_record(7, ""), None, "asks, never sends");
+        assert_ne!(read_save(&game).unwrap(), whole);
+        let (_, kept) = stamped_backups(dir.path()).pop().unwrap();
+        assert_eq!(std::fs::read(kept.join(game.save_name())).unwrap(), whole);
+
+        store.set_in_game_save_record(7, "", "synced", 1);
+        begin_play(&mut store, &game).unwrap();
+        put(dir.path(), &format!("{data}/main"), b"played");
+        end_play(&game);
+        keep_cut_short(&mut store, &game).unwrap();
+        assert!(store.in_game_save_record(7, "").is_some());
+        assert_eq!(stamped_backups(dir.path()).len(), 1);
     }
 
     #[test]
@@ -3008,7 +3099,8 @@ mod tests {
     mod safety {
         use super::super::*;
         use super::{
-            azahar_game, content_hash, outside_game, put, synced_store, vita_game, zipped,
+            azahar_game, content_hash, make_save_folder, outside_game, put, synced_store,
+            vita_game, zipped,
         };
         use crate::romm::client::tests::base_of;
         use crate::swap::fault::{self, Kind};

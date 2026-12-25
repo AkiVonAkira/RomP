@@ -1658,14 +1658,19 @@ impl Controller {
         self.preparing.set(false);
         self.show_update();
         let saves = self.game_saves_for(&detail, core);
-        let ready = crate::saves::make_save_folder(&saves);
-        let goes_on = match ready.and_then(|()| crate::saves::may_resume(&saves)) {
-            Ok(goes_on) => goes_on,
-            Err(e) => {
-                tracing::warn!("readying {}'s saves: {e}", detail.title);
-                return self.game_status(detail.id, tr!("Could not start the game: {e}", e));
-            }
+        let ready = {
+            let mut store = self.shared.store.lock().unwrap();
+            crate::saves::begin_play(&mut store, &saves)
         };
+        let resume = || crate::saves::may_resume(&saves);
+        let goes_on =
+            match ready.and_then(|()| resume().inspect_err(|_| crate::saves::end_play(&saves))) {
+                Ok(goes_on) => goes_on,
+                Err(e) => {
+                    tracing::warn!("readying {}'s saves: {e}", detail.title);
+                    return self.game_status(detail.id, tr!("Could not start the game: {e}", e));
+                }
+            };
         let states_dir = saves.states_dir();
         let prefs = self.prefs.get();
         let states = crate::cores::saves_states(core.id);
@@ -1877,6 +1882,7 @@ impl Controller {
                 self.opengl_trying.set(trying);
             }
             Err(e) => {
+                crate::saves::end_play(&saves);
                 self.graphics_notice.take();
                 self.game_status(
                     detail.id,
