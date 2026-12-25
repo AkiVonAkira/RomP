@@ -39,12 +39,12 @@ component PadBadge inherits Rectangle {
         text: root.key.shape == "" ? root.key.text : "";
         font-size: Theme.font-caption;
         font-weight: 600;
-        color: Theme.dark ? Theme.text-secondary : Theme.text-strong;
+        color: Theme.on-scrim;
     }
     if root.key.shape != "": Image {
         width: 12px;
         height: 12px;
-        colorize: Theme.text-secondary;
+        colorize: Theme.on-scrim;
         source: root.key.shape == "cross" ? @image-url("icons/pad-cross.svg")
             : root.key.shape == "circle" ? @image-url("icons/pad-circle.svg")
             : root.key.shape == "square" ? @image-url("icons/pad-square.svg")
@@ -1792,7 +1792,6 @@ component GamePage inherits FocusScope {
     in property <bool> playable;
     in property <bool> installs-systems;
     in property <bool> can-download;
-    in property <bool> narrow;
     in property <float> progress;
     in property <string> status;
     in property <bool> conflict;
@@ -1917,7 +1916,7 @@ component GamePage inherits FocusScope {
                             padding-top: 8px;
                             alignment: start;
                             spacing: 10px;
-                            flex-wrap: root.narrow ? wrap : no-wrap;
+                            flex-wrap: wrap;
                             if !root.downloaded && !root.busy && root.playable: Button {
                                 text: @tr("Download");
                                 primary: true;
@@ -4131,7 +4130,6 @@ export component AppWindow inherits Window {
             root.about-open = true;
         }
         if root.screen == 3: GamePage {
-            narrow: root.narrow;
             back-label: root.heading;
             title: root.game-title;
             category: root.game-category;
@@ -4322,7 +4320,7 @@ export component AppWindow inherits Window {
                     alignment: center;
                     PadBadge { key: key; }
                 }
-                Text { horizontal-alignment: Locale.start; text: hint.action; color: Theme.dark ? Theme.text-secondary : Theme.text-strong; font-size: Theme.font-small; vertical-alignment: center; }
+                Text { horizontal-alignment: Locale.start; text: hint.action; color: Theme.on-scrim; font-size: Theme.font-small; vertical-alignment: center; }
             }
         }
     }
