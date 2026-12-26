@@ -1231,11 +1231,11 @@ mod tests {
 
     #[test]
     fn another_emulators_save_is_not_copied_while_a_question_is_open() {
-        let (c, ui, dir) = super::super::test_ui::controller();
+        let (c, ui, _dir) = super::super::test_ui::controller();
         c.open_game(1);
         let detail = c.current_game().unwrap();
         *c.client.borrow_mut() = Some(Client::new("http://localhost/".parse().unwrap()));
-        *c.save_root.borrow_mut() = Some(dir.path().join("saves"));
+        super::super::test_ui::signed_in_as_ada(&c, "http://localhost/");
         {
             let store = c.shared.store.lock().unwrap();
             store.set("scopes", "devices.write");
@@ -1260,7 +1260,7 @@ mod tests {
 
     #[test]
     fn nothing_starts_or_syncs_while_it_is_not_known_whose_the_saves_here_are() {
-        let (c, ui, dir) = super::super::test_ui::controller();
+        let (c, ui, _dir) = super::super::test_ui::controller();
         c.open_game(1);
         {
             let store = c.shared.store.lock().unwrap();
@@ -1270,9 +1270,9 @@ mod tests {
         c.play_game();
         assert_eq!(ui.get_game_status(), unknown_account_text());
         assert_eq!(c.sync_device(), None);
-        let theirs = dir.path().join("saves").join("server-1-2");
-        *c.save_root.borrow_mut() = Some(theirs.clone());
-        assert_eq!(c.save_dir(1), theirs.join("1"));
+        super::super::test_ui::signed_in_as_ada(&c, "http://localhost/");
+        let theirs = paths::server_saves_dir(&paths::data_dir(), "http://localhost/");
+        assert!(c.save_dir(1).starts_with(theirs));
         assert_eq!(c.sync_device().as_deref(), Some("dev"));
     }
 
@@ -1307,27 +1307,31 @@ mod tests {
     }
 
     #[test]
-    fn the_player_is_told_that_romms_copy_could_not_be_kept() {
+    fn what_an_emulator_says_about_the_save_stays_on_the_page_after_the_sync() {
         let (c, ui, _dir) = super::super::test_ui::controller();
         c.open_game(1);
         let detail = c.current_game().unwrap();
-        let note = || Some("RomM's copy is gone.".to_string());
-        c.open_game(2);
-        c.answered(
-            pending_launch(&detail),
-            Ok(Synced::Sram(SramOutcome::Uploaded)),
-            note(),
-        );
-        c.open_game(1);
-        assert_eq!(ui.get_game_status(), "RomM's copy is gone.");
-        c.after_play_synced(1, Ok(Synced::Sram(SramOutcome::InSync)), note(), false);
-        let status = ui.get_game_status();
-        assert!(
-            status.starts_with("RomM's copy is gone. In-game"),
-            "{status}"
-        );
-        c.queued_synced(1, Ok(Synced::Sram(SramOutcome::InSync)), note());
-        assert_eq!(ui.get_game_status(), status);
+        let server = c.shared.rt.block_on(wiremock::MockServer::start());
+        *c.client.borrow_mut() = Some(Client::new(server.uri().parse().unwrap()));
+        {
+            let store = c.shared.store.lock().unwrap();
+            store.set("scopes", "devices.write");
+            store.set("device_uuid", "dev");
+        }
+        super::super::test_ui::signed_in_as_ada(&c, &server.uri());
+        let game = c.game_saves(&detail);
+        for offline in [false, true] {
+            c.offline.set(offline);
+            c.game_status(1, String::new());
+            *c.play_note.borrow_mut() = Some("The save couldn't be read.".into());
+            c.after_play(detail.clone(), game.clone(), None, false, false);
+            super::super::test_ui::drive(&c, |c| !c.syncs.borrow().syncing(1));
+            let status = ui.get_game_status();
+            assert!(
+                status.starts_with("The save couldn't be read. "),
+                "{status}"
+            );
+        }
     }
 
     #[test]

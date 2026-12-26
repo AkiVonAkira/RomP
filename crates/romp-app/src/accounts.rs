@@ -32,12 +32,53 @@ impl Account {
     }
 }
 
+/// Who used a folder that names no one, as an older version of RomP wrote to it.
+#[derive(Debug, Clone, Copy)]
+pub enum Past<'a> {
+    /// Whoever is signed in: the sign-in is still the one that version made.
+    Same,
+    /// The account that was signed in last.
+    Known(&'a Account),
+    Unknown,
+}
+
 fn owner(folder: &Path) -> io::Result<Option<Account>> {
     match std::fs::read(folder.join(CLAIM)) {
         Ok(json) => Ok(Some(serde_json::from_slice(&json)?)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(e) => Err(e),
     }
+}
+
+/// Whether there is anything in a folder RomP used before it told accounts apart, or beside it
+/// from before it told servers apart (see `paths::game_save_dir`).
+fn used(first: &Path) -> io::Result<bool> {
+    let names = |dir: &Path| match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect::<io::Result<Vec<_>>>(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    };
+    let beside = names(first.parent().unwrap_or(Path::new(".")))?;
+    Ok(names(first)?.iter().any(|name| name != CLAIM)
+        || beside.iter().any(|name| name.parse::<i64>().is_ok()))
+}
+
+pub fn is_unnamed(first: &Path) -> bool {
+    owner(first).is_ok_and(|owner| owner.is_none())
+}
+
+/// The folder of saves that are no one's as far as RomP knows, where it isn't `chosen`.
+pub fn left_apart(first: &Path, chosen: Option<&Path>) -> bool {
+    chosen != Some(first) && is_unnamed(first) && used(first).unwrap_or(true)
 }
 
 fn beside(first: &Path, ending: &str) -> PathBuf {
@@ -47,12 +88,25 @@ fn beside(first: &Path, ending: &str) -> PathBuf {
 }
 
 /// The folder an account has where `first` is the one RomP used before it told accounts apart.
-/// None when that one is taken and nothing says who is signed in, as offline after an older
-/// version of RomP signed in: it may be anyone's.
-pub fn folder(first: &Path, who: Option<&Account>) -> io::Result<Option<PathBuf>> {
+/// None when that one is or may be someone's and nothing says who is signed in. The folder is the
+/// account's from now on, and one with saves in it from an older version of RomP goes to the
+/// account that `past` says made them.
+pub fn enter(first: &Path, who: Option<&Account>, past: Past) -> io::Result<Option<PathBuf>> {
+    if let (None, Past::Known(before), true) = (owner(first)?, past, used(first)?) {
+        claim(first, before)?;
+    }
+    let folder = folder(first, who, matches!(past, Past::Same))?;
+    if let (Some(folder), Some(who)) = (&folder, who) {
+        claim(folder, who)?;
+    }
+    Ok(folder)
+}
+
+fn folder(first: &Path, who: Option<&Account>, same: bool) -> io::Result<Option<PathBuf>> {
     let taken = owner(first)?;
+    let free = taken.is_none() && (same || !used(first)?);
     let Some(who) = who else {
-        return Ok(taken.is_none().then(|| first.to_path_buf()));
+        return Ok(free.then(|| first.to_path_buf()));
     };
     let start = beside(first, "");
     let start = start.file_name().unwrap_or_default().to_string_lossy();
@@ -69,6 +123,9 @@ pub fn folder(first: &Path, who: Option<&Account>) -> io::Result<Option<PathBuf>
             continue;
         }
         let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
         let Some(theirs) = owner(&path)? else {
             continue;
         };
@@ -80,21 +137,20 @@ pub fn folder(first: &Path, who: Option<&Account>) -> io::Result<Option<PathBuf>
     if let Some((1.., path)) = best {
         return Ok(Some(path));
     }
-    if taken.is_none() {
+    if free {
         return Ok(Some(first.to_path_buf()));
     }
     let own = format!("{}-{}", who.server, who.id);
     let mut path = beside(first, &own);
     let mut n = 2;
-    while owner(&path)?.is_some() {
+    while path.exists() {
         path = beside(first, &format!("{own}-{n}"));
         n += 1;
     }
     Ok(Some(path))
 }
 
-/// Keeps a folder `folder` gave for this account from now on.
-pub fn claim(folder: &Path, who: &Account) -> io::Result<()> {
+fn claim(folder: &Path, who: &Account) -> io::Result<()> {
     match owner(folder)? {
         Some(owner) if owner == *who => return Ok(()),
         Some(owner) if !owner.is(who) => {
@@ -121,9 +177,58 @@ mod tests {
     }
 
     fn enter(first: &Path, who: &Account) -> PathBuf {
-        let folder = folder(first, Some(who)).unwrap().unwrap();
-        claim(&folder, who).unwrap();
-        folder
+        super::enter(first, Some(who), Past::Same).unwrap().unwrap()
+    }
+
+    /// Saves as an older version of RomP left them, which said nowhere whose they are.
+    fn old_saves(data: &Path) -> PathBuf {
+        let first = data.join("server-1");
+        std::fs::create_dir_all(first.join("7")).unwrap();
+        std::fs::write(first.join("7/game.srm"), b"ada's").unwrap();
+        first
+    }
+
+    #[test]
+    fn old_saves_go_to_the_account_that_made_them_and_never_to_the_next_one() {
+        let (ada, bo) = (who("server-1", 1, ""), who("server-1", 2, "bo"));
+        let data = tempfile::tempdir().unwrap();
+        let first = old_saves(data.path());
+        let bos = super::enter(&first, Some(&bo), Past::Known(&ada));
+        assert_ne!(bos.unwrap().unwrap(), first);
+        let back = who("server-1", 1, "ada");
+        let adas = super::enter(&first, Some(&back), Past::Known(&bo));
+        assert_eq!(adas.unwrap().unwrap(), first);
+    }
+
+    #[test]
+    fn old_saves_no_one_can_be_named_for_stay_where_they_are() {
+        let bo = who("server-1", 2, "bo");
+        for legacy in [false, true] {
+            let data = tempfile::tempdir().unwrap();
+            let mut first = old_saves(data.path());
+            if legacy {
+                std::fs::rename(first.join("7"), data.path().join("7")).unwrap();
+                first = data.path().join("server-1");
+                std::fs::remove_dir(&first).unwrap();
+            }
+            assert_eq!(super::enter(&first, None, Past::Unknown).unwrap(), None);
+            for _ in 0..2 {
+                let bos = super::enter(&first, Some(&bo), Past::Unknown).unwrap();
+                assert_ne!(bos.as_deref(), Some(&*first));
+                assert!(left_apart(&first, bos.as_deref()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_file_beside_the_saves_is_no_ones_folder() {
+        let data = tempfile::tempdir().unwrap();
+        let first = data.path().join("server-1");
+        std::fs::write(data.path().join("server-1-backup.zip"), b"zip").unwrap();
+        std::fs::write(data.path().join("server-1-server-1-2"), b"file").unwrap();
+        assert_eq!(enter(&first, &who("server-1", 1, "ada")), first);
+        let bos = enter(&first, &who("server-1", 2, "bo"));
+        assert!(bos.is_dir() && bos != first);
     }
 
     #[test]
@@ -140,16 +245,21 @@ mod tests {
             assert!(!other.join("7").exists());
         }
         assert_eq!(std::fs::read(first.join("7/game.srm")).unwrap(), b"ada's");
-        assert_eq!(folder(&first, None).unwrap(), None, "anyone's");
+        let none = super::enter(&first, None, Past::Same).unwrap();
+        assert_eq!(none, None, "anyone's");
     }
 
     #[test]
     fn a_folder_no_one_has_yet_is_used_before_it_is_known_who_is_signed_in() {
         let data = tempfile::tempdir().unwrap();
         let first = data.path().join("server-1");
-        assert_eq!(folder(&first, None).unwrap(), Some(first.clone()));
-        std::fs::create_dir_all(&first).unwrap();
-        assert_eq!(folder(&first, None).unwrap(), Some(first));
+        for past in [Past::Unknown, Past::Same] {
+            let free = super::enter(&first, None, past).unwrap();
+            assert_eq!(free.as_ref(), Some(&first));
+            std::fs::create_dir_all(&first).unwrap();
+        }
+        std::fs::create_dir_all(first.join("7")).unwrap();
+        assert!(super::enter(&first, None, Past::Same).unwrap().is_some());
     }
 
     #[test]
@@ -180,7 +290,8 @@ mod tests {
         let first = data.path().join("server-1");
         std::fs::create_dir_all(&first).unwrap();
         std::fs::write(first.join(CLAIM), b"{").unwrap();
-        assert!(folder(&first, Some(&who("server-1", 1, "ada"))).is_err());
-        assert!(folder(&first, None).is_err());
+        let ada = who("server-1", 1, "ada");
+        assert!(super::enter(&first, Some(&ada), Past::Same).is_err());
+        assert!(super::enter(&first, None, Past::Same).is_err());
     }
 }

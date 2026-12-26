@@ -27,6 +27,7 @@ impl Controller {
     pub(super) fn show_save_slots(&self, detail: &GameDetail) {
         self.render_save_slots(detail, &ServerSaves::default());
         self.show_history(detail);
+        self.says_saves_apart(detail.id);
         let game = self.game_saves(detail);
         let local = game.as_ref().and_then(saves::local_md5);
         if local.is_none() && game.as_ref().is_some_and(|game| self.says_linked(game)) {

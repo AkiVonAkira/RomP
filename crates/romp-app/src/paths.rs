@@ -1,6 +1,16 @@
 use std::path::PathBuf;
 
+#[cfg(test)]
+thread_local! {
+    /// The data folder of the test running on this thread.
+    pub static TEST_DATA: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DATA.with_borrow(Clone::clone) {
+        return dir;
+    }
     std::env::var_os("ROMP_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -117,6 +127,20 @@ pub fn server_roms_dir(server: &str) -> PathBuf {
 /// Where a server's saves are for the first account that used it here (see `accounts`).
 pub fn server_saves_dir(data: &std::path::Path, server: &str) -> PathBuf {
     data.join("saves").join(server_key(server))
+}
+
+/// Whether saves of a server other than this one are here, or that can't be told.
+pub fn other_servers_saves(data: &std::path::Path, server: &str) -> bool {
+    let key = server_key(server);
+    match std::fs::read_dir(data.join("saves")) {
+        Ok(entries) => entries.into_iter().any(|entry| {
+            entry.map_or(true, |entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with("server-") && !name.starts_with(&key)
+            })
+        }),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// A game's folder in its account's saves. Saves from before RomP told servers apart are the

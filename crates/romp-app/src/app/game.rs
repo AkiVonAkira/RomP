@@ -2207,6 +2207,59 @@ mod tests {
     }
 
     #[test]
+    fn a_download_cancelled_at_its_end_does_nothing_more() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        let server = c.shared.rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/roms/1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 1, "platform_id": 1, "platform_slug": "snes", "fs_name": "First.sfc",
+                    "fs_path": "roms/snes", "has_multiple_files": false,
+                    "files": [{"id": 1, "file_name": "First.sfc", "file_path": "roms/snes",
+                               "file_size_bytes": 3, "sha1_hash": null}]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(query_param("file_ids", "1"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("rom"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+        *c.client.borrow_mut() = Some(crate::romm::client::Client::new(
+            server.uri().parse().unwrap(),
+        ));
+        c.open_game(1);
+        let mut game = c.current_game().unwrap();
+        game.cover_large = Some("/assets/cover.png".into());
+        let covers_asked = || {
+            let asked = c.shared.rt.block_on(server.received_requests()).unwrap();
+            asked
+                .iter()
+                .filter(|r| r.url.path() == "/assets/cover.png")
+                .count()
+        };
+        c.start_download(game.clone(), Origin::Page, None);
+        super::super::test_ui::drive(&c, |c| c.downloading_id().is_none());
+        assert!(ui.get_game_downloaded());
+        let before = covers_asked();
+        assert!(before > 0);
+
+        c.shared.store.lock().unwrap().set_local_path(1, None);
+        c.open_game(1);
+        c.start_download(game, Origin::Page, None);
+        c.cancel_download();
+        super::super::test_ui::drive(&c, |c| c.downloading_id().is_none());
+        assert!(!ui.get_game_downloaded());
+        assert_eq!(covers_asked(), before);
+    }
+
+    #[test]
     fn a_game_whose_window_closed_runs_until_its_emulator_is_gone() {
         each_in_its_own_window([Ending::Done, Ending::Hung], |ending| {
             let record = |c: &Controller, game: &crate::saves::GameSaves| {

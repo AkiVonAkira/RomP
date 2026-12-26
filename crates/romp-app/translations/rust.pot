@@ -749,6 +749,10 @@ msgid "In-game save"
 msgstr ""
 
 #: crates/romp-app/src/app.rs
+msgid "RomP doesn't know which account made the older saves of this game, so it doesn't use or sync them. They are kept in {}."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
 msgid "The request was declined."
 msgstr ""
 
