@@ -205,7 +205,7 @@ impl Controller {
                 };
                 // It is offered only where there is no save here.
                 saves::settle_last_play(&store, &game)?;
-                let installed = store.with(|_| saves::install_download(&game, &bytes, None))??;
+                let installed = store.change(&game, || saves::install_download(&game, &bytes, None))?;
                 if installed == saves::SramOutcome::Unreadable {
                     return Ok(false);
                 }

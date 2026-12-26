@@ -513,37 +513,70 @@ pub fn file_variant(base: &Path, file: &str, files: &[String]) -> io::Result<Str
     Ok(chosen)
 }
 
-/// Copies a folder of saves whole or not at all, and never over another. Backups stay behind.
-fn copy_saves(from: &Path, to: &Path) -> io::Result<()> {
-    fn copy(from: &Path, to: &Path, depth: u8) -> io::Result<()> {
-        if depth == 0 {
-            return Err(io::Error::other("its folders go too deep"));
+fn save_files(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "backup" || name == FILE_OF || name == ".romp-lock" {
+            continue;
         }
-        romp_proto::save_file::create_dirs(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if depth == 32 && (name == "backup" || name == FILE_OF) {
-                continue;
-            }
-            if crate::azahar_saves::is_save_folder(&entry.path())? {
-                copy(&entry.path(), &to.join(name), depth - 1)?;
-            } else {
-                crate::swap::copy(&entry.path(), &to.join(name))?;
-            }
+        let path = entry.path();
+        if crate::azahar_saves::is_save_folder(&path)? {
+            crate::azahar_saves::files_in(&path, &mut files)?;
+        } else {
+            files.push(path);
         }
-        Ok(())
     }
+    Ok(files)
+}
+
+/// Only a whole copy becomes visible. The staging folder can be discarded after a crash.
+fn copy_saves(from: &Path, to: &Path) -> io::Result<()> {
     let _held = hold();
     if to.try_exists()? {
         return Ok(());
     }
     crate::swap::recover(from)?;
+    copy_files(from, to, &save_files(from)?, &[])
+}
+
+fn copy_files(from: &Path, to: &Path, files: &[PathBuf], previous: &[PathBuf]) -> io::Result<()> {
     let part = to.with_file_name(".romp-split-part");
     if part.try_exists()? {
         std::fs::remove_dir_all(&part)?;
     }
-    copy(from, &part, 32)?;
+    let mut unchanged = Vec::new();
+    for path in files {
+        let relative = path.strip_prefix(from).expect("file inside save folder");
+        let target = part.join(relative);
+        let old = previous
+            .iter()
+            .rev()
+            .map(|p| p.join(relative))
+            .find(|p| p.is_file());
+        if let Some(old) = old {
+            if crate::swap::same_bytes(std::fs::File::open(path)?, std::fs::File::open(&old)?)? {
+                unchanged.push((old, target));
+                continue;
+            }
+        }
+        crate::swap::copy(path, &target)?;
+    }
+    if !previous.is_empty() && unchanged.len() == files.len() {
+        return Ok(());
+    }
+    romp_proto::save_file::create_dirs(&part)?;
+    for (old, target) in unchanged {
+        // An Xbox disk can be gigabytes. Its newest copy stays in the pairing that saved it.
+        if old.ends_with(crate::xemu::HDD_FILE) {
+            continue;
+        }
+        romp_proto::save_file::create_dirs(target.parent().unwrap())?;
+        if std::fs::hard_link(&old, &target).is_err() {
+            crate::swap::copy(&old, &target)?;
+        }
+    }
     crate::swap::rename(&part, to)
 }
 
@@ -555,18 +588,56 @@ fn cut_short(game: &GameSaves) -> io::Result<bool> {
     game.dir.join(PLAYING).try_exists()
 }
 
-pub fn preserve_original(game: &GameSaves) -> io::Result<()> {
-    if let Some(folder) = &game.folder {
-        folder.pack_into(&game.sram_path())?;
+/// A runner may replace a save without calling RomP again. Once per pairing,
+/// preserve the whole game before handing it over or installing anything from RomM.
+pub fn before_change(store: &Store, dir: &Path, game: Option<&GameSaves>) -> io::Result<()> {
+    if !store
+        .account()
+        .is_some_and(crate::accounts::SignIn::unconfirmed)
+    {
+        return Ok(());
     }
-    preserve_folder(&game.dir)
+    let key = format!("protected:{dir:?}");
+    if store.get(&key).is_some() {
+        return Ok(());
+    }
+    let _held = hold();
+    let backups = dir.join("backup");
+    let _guard = crate::accounts::lock(&backups)?;
+    crate::swap::recover(dir)?;
+    if let Some(game) = game {
+        if let Some(folder) = &game.folder {
+            folder.pack_into(&game.sram_path())?;
+        }
+    }
+    let files = save_files(dir)?;
+    if !files.is_empty() {
+        let mut next = backups.join("before-pairing");
+        let mut previous = Vec::new();
+        for i in 1.. {
+            if !next.try_exists()? {
+                break;
+            }
+            previous.push(next);
+            next = backups.join(format!("before-pairing-{i}"));
+        }
+        copy_files(dir, &next, &files, &previous)?;
+    }
+    store.try_set(&key, "1").map_err(io::Error::other)
 }
 
-pub fn preserve_folder(dir: &Path) -> io::Result<()> {
-    if dir.try_exists()? {
-        copy_saves(dir, &dir.join("backup/before-pairing"))?;
+impl SyncStore {
+    pub fn change<T>(
+        &self,
+        game: &GameSaves,
+        write: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.with(|store| {
+            before_change(store, &game.dir, Some(game))
+                .map_err(|e| Error::Refused(e.to_string()))?;
+            write()
+        })?
     }
-    Ok(())
 }
 
 /// Makes a game's saves ready for its emulator. A game must not start when this fails: its save
@@ -574,12 +645,7 @@ pub fn preserve_folder(dir: &Path) -> io::Result<()> {
 /// make its memory card's: the game then finds no card inserted, and has nothing to save to.
 pub fn begin_play(store: &mut Store, game: &GameSaves) -> io::Result<()> {
     keep_cut_short(store, game)?;
-    if store
-        .account()
-        .is_some_and(crate::accounts::SignIn::unconfirmed)
-    {
-        preserve_original(game)?;
-    }
+    before_change(store, &game.dir, Some(game))?;
     let _held = hold();
     crate::swap::recover(&game.dir)?;
     if let Some(folder) = game.sram_path().parent() {
@@ -750,6 +816,7 @@ fn newest_ending(dir: &Path, ending: &str) -> Vec<String> {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SramConflict {
+    pub also: Vec<SramConflict>,
     pub slot: Option<String>,
     pub local_hash: Option<String>,
     pub server_hash: Option<String>,
@@ -1256,7 +1323,7 @@ async fn download_into(
     let modified = crate::sync::parse_iso(&save.updated_at)
         .filter(|ms| *ms > 0)
         .and_then(|ms| UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms as u64)));
-    let outcome = store.with(|_| install_at(game, &bytes, seen, modified))??;
+    let outcome = store.change(game, || install_at(game, &bytes, seen, modified))?;
     if !matches!(outcome, SramOutcome::Downloaded { .. }) {
         return Ok(outcome);
     }
@@ -1487,7 +1554,7 @@ pub async fn sync_sram(
             .map_err(|e| Error::Refused(e.to_string()))?;
     if (local.is_some() || replaces_resume)
         && action != SramAction::InSync
-        && (store.unconfirmed() || restored)
+        && (store.unconfirmed() || (restored && action == SramAction::Download))
     {
         action = SramAction::Ask;
     }
@@ -1499,6 +1566,7 @@ pub async fn sync_sram(
     );
     let conflict = |server: Option<crate::romm::types::RemoteSave>| {
         SramOutcome::Conflict(SramConflict {
+            also: Vec::new(),
             slot: None,
             local_hash: local_md5.clone(),
             server_hash: server.as_ref().and_then(|s| s.content_hash.clone()),
@@ -1583,11 +1651,8 @@ pub async fn answer_save(
     question: &SramConflict,
     keep: Keep,
 ) -> Result<SramOutcome, Error> {
-    if store.unconfirmed() && keep == Keep::Server {
-        if question.save_id.is_none() {
-            return Ok(SramOutcome::InSync);
-        }
-        preserve_original(game).map_err(|e| Error::Refused(e.to_string()))?;
+    if store.unconfirmed() && keep == Keep::Server && question.save_id.is_none() {
+        return Ok(SramOutcome::InSync);
     }
     if question.slot.is_some() {
         let report =
@@ -1613,6 +1678,7 @@ async fn resolve_sram(
     let server = newest(for_emulator(listed, &game.save_emulator));
     if let Some(asked) = question {
         let now = SramConflict {
+            also: Vec::new(),
             slot: None,
             local_hash: local.as_deref().map(content_hash),
             server_hash: server.as_ref().and_then(|s| s.content_hash.clone()),
@@ -2007,6 +2073,7 @@ async fn sync_slots(
             (false, true) => false,
             (true, true) => {
                 let question = SramConflict {
+                    also: Vec::new(),
                     slot: Some(slot.into()),
                     local_hash,
                     server_hash: server_hash.clone(),
@@ -2015,7 +2082,22 @@ async fn sync_slots(
                     local_updated_at: file_iso_mtime(&path),
                 };
                 match answer {
-                    Some((asked, keep)) if asked == &question => keep == Keep::Local,
+                    Some((asked, keep)) if asked == &question || asked.also.contains(&question) => {
+                        if keep == Keep::Server && server.is_none() {
+                            continue;
+                        }
+                        keep == Keep::Local
+                    }
+                    _ if store.unconfirmed() => {
+                        let group = report.conflict.get_or_insert_with(|| question.clone());
+                        if group.save_id.is_none() && question.save_id.is_some() {
+                            let others = std::mem::take(&mut group.also);
+                            *group = question.clone();
+                            group.also = others;
+                        }
+                        group.also.push(question);
+                        continue;
+                    }
                     _ => {
                         report.conflict = Some(question);
                         return Ok(report);
@@ -2119,8 +2201,9 @@ async fn sync_slots(
                 Some(shot) => client.download_screenshot(shot.id).await.ok(),
                 None => None,
             };
-            store
-                .with(|_| install_state(game, slot, Some((&bytes, picture)), local.as_deref()))??;
+            store.change(game, || {
+                install_state(game, slot, Some((&bytes, picture)), local.as_deref())
+            })?;
             report.downloaded += 1;
             StateRecord {
                 local_md5: md5_hex(&bytes),

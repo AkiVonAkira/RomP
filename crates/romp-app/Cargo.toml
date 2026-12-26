@@ -64,6 +64,7 @@ slint-build = "1"
 winresource = "0.1"
 
 [dev-dependencies]
+romp-runner = { path = "../romp-runner" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
 wiremock = "0.6"
 

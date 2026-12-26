@@ -746,6 +746,10 @@ impl Controller {
             );
             return false;
         }
+        self.can_change_game(id)
+    }
+
+    pub(super) fn can_change_game(&self, id: i64) -> bool {
         if self.pending_launch.borrow().is_some() {
             return false;
         }
@@ -913,6 +917,7 @@ impl Controller {
                         if let Some(player) = c.account().and_then(|who| who.player) {
                             c.identify(&c.server(), player, super::Intent::Local)
                                 .map_err(|e| Error::Refused(e.to_string()))?;
+                            c.sync_pending_except(Some(id));
                         }
                     }
                     Ok(outcome)
@@ -1076,8 +1081,12 @@ impl Controller {
     }
 
     pub(super) fn sync_pending(&self) {
+        self.sync_pending_except(None);
+    }
+
+    fn sync_pending_except(&self, launching: Option<i64>) {
         let busy = self.running.borrow().is_some()
-            || self.preparing.get()
+            || (self.preparing.get() && launching.is_none())
             || self.pending_launch.borrow().is_some()
             || !self.syncs.borrow().is_empty();
         let (Some(client), Some(device)) = (self.client.borrow().clone(), self.sync_device())
@@ -1095,6 +1104,7 @@ impl Controller {
             store
                 .pending()
                 .into_iter()
+                .filter(|id| Some(*id) != launching)
                 .filter_map(|id| store.game(id))
                 .collect()
         };
@@ -1196,10 +1206,19 @@ mod tests {
                 Mock::given(method("POST"))
                     .and(path("/api/saves"))
                     .respond_with(ResponseTemplate::new(200).set_body_json(remote))
-                    .expect(u64::from(keep == Keep::Local))
+                    .expect(2 * u64::from(keep == Keep::Local))
                     .mount(&server)
                     .await;
             });
+            if keep == Keep::Local {
+                let other = c.save_dir(2);
+                std::fs::create_dir_all(&other).unwrap();
+                std::fs::write(other.join("game.srm"), b"waiting").unwrap();
+                c.shared.store.lock().unwrap().add_pending(2);
+                c.sync_pending();
+                drive(&c, |c| c.syncs.borrow().is_empty());
+                assert!(c.shared.store.lock().unwrap().pending().is_empty());
+            }
             c.open_game(1);
             let detail = c.current_game().unwrap();
             let game = c
@@ -1221,7 +1240,14 @@ mod tests {
             assert_eq!(ui.get_local_only(), keep == Keep::Local);
             c.keep_save(keep);
             c.back_to_library();
-            drive(&c, |c| !c.preparing.get());
+            drive(&c, |c| !c.preparing.get() && c.syncs.borrow().is_empty());
+            if keep == Keep::Local {
+                let store = c.shared.store.lock().unwrap();
+                assert_eq!(
+                    store.in_game_save_record(2, "").unwrap().md5,
+                    saves::content_hash(b"waiting")
+                );
+            }
             assert_eq!(c.sync_store().unconfirmed(), keep == Keep::Server);
             assert_eq!(
                 std::fs::read(dir.join("backup/before-pairing/game.srm")).unwrap(),

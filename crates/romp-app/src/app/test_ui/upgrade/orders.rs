@@ -112,7 +112,7 @@ fn random_save_orders() {
     let count = std::env::var("ROMP_SAVE_ORDERS")
         .ok()
         .map_or(300, |s| s.parse::<usize>().unwrap());
-    let mut total = [0; 5];
+    let mut total = [0; 7];
     let workers = if count > 1000 { 3 } else { 1 };
     std::thread::scope(|scope| {
         let jobs: Vec<_> = (0..workers)
@@ -126,10 +126,10 @@ fn random_save_orders() {
             }
         }
     });
-    println!("{count} orders, {} steps, {} crashes, {} full disks, {count} failed record writes, {} conflicts, {} uploads, {} double damage",count*12,total[0],total[1],total[2],total[3],total[4]);
+    println!("{count} orders, {} steps, {} crashes, {} full disks, {count} failed record writes, {} conflicts, {} uploads, {} double damage, {} refused tokens, {} offline uploads, {} unconfirmed runner writes",count*14,total[0],total[1],total[2],total[3],total[4],total[5],total[6],count*2);
 }
 
-fn run_orders(start: usize, count: usize) -> [usize; 5] {
+fn run_orders(start: usize, count: usize) -> [usize; 7] {
     let base = tempfile::tempdir().unwrap();
     let mut second = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -159,7 +159,7 @@ fn run_orders(start: usize, count: usize) -> [usize; 5] {
         .each_ref()
         .map(|s| Client::new(s.parse().unwrap()));
     let connect = |url: url::Url| clients.iter().find(|c| *c.base() == url).unwrap().clone();
-    let mut total = [0usize; 5];
+    let mut total = [0usize; 7];
     display();
     for batch in (start..count).step_by(50) {
         let (c, ui, _dir) = controller_on_display();
@@ -184,7 +184,12 @@ fn run_orders(start: usize, count: usize) -> [usize; 5] {
                     );
                 }
             }
-            c.shared.store.lock().unwrap().set("server", &addresses[0]);
+            {
+                let mut store = c.shared.store.lock().unwrap();
+                *store = Store::open_in_memory().unwrap();
+                store.set("server", &addresses[0]);
+                store.set_in_game_save_record(1, "", &saves::content_hash(b"older"), 1_700_000_000);
+            }
             c.shared.tokens.save(&addresses[0], "fixture-1").unwrap();
             c.start_with(connect);
             c.set_offline(true);
@@ -192,13 +197,30 @@ fn run_orders(start: usize, count: usize) -> [usize; 5] {
             if next(2) == 0 {
                 c.signed_in(Ok(user(1, "Ann")));
                 owners[0] = Some(1);
+                remote.lock().unwrap().restored = true;
+                let game = first_game(c.save_dir(1));
+                let client = c.client.borrow().clone().unwrap();
+                assert_eq!(
+                    rt.block_on(saves::sync_sram(&client, &c.sync_store(), "dev", &game))
+                        .unwrap(),
+                    SramOutcome::Uploaded
+                );
+                let mut state = remote.lock().unwrap();
+                let req = state.uploads.pop().unwrap();
+                assert_eq!(req.headers["authorization"], "Bearer fixture-1");
+                assert!(req
+                    .body
+                    .windows(files[0].bytes.len())
+                    .any(|w| w == files[0].bytes));
+                total[6] += 1;
             } else {
+                total[5] += 1;
                 c.signed_in(Err(Error::Unauthorized));
             }
             let (_, failed) = fault::at(0, Kind::DiskFull, || approve(&c, &clients[2], 1, "Ann"));
             assert!(failed && ui.get_pair_failed());
             assert_eq!(c.save_dir(1), files[0].dir);
-            let mut steps = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+            let mut steps = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
             for j in (1..steps.len()).rev() {
                 steps.swap(j, next(j + 1));
             }
@@ -206,11 +228,12 @@ fn run_orders(start: usize, count: usize) -> [usize; 5] {
                 let address = match step {
                     0..=2 => step,
                     3..=7 => 2,
+                    12 | 13 => 1,
                     _ => next(3),
                 };
                 let player = match step {
-                    0 | 4 => 2,
-                    1 | 3 => 1,
+                    0 | 4 | 12 => 2,
+                    1 | 3 | 13 => 1,
                     _ => 1 + next(2) as i64,
                 };
                 match step {
@@ -276,7 +299,14 @@ fn run_orders(start: usize, count: usize) -> [usize; 5] {
                     assert_eq!(c.save_dir(1), file.dir);
                     assert_eq!(c.sync_store().unconfirmed(), unconfirmed);
                 }
-                if file.bytes.is_empty() || matches!(step, 3 | 4 | 6 | 7) {
+                if matches!(step, 12 | 13) {
+                    assert!(unconfirmed);
+                    let game = first_game(file.dir.clone());
+                    let bytes = format!("player-{player}-{n}-{step}").into_bytes();
+                    revision::runner_save(&c, &game, &bytes);
+                    file.replaced
+                        .push(std::mem::replace(&mut file.bytes, bytes));
+                } else if file.bytes.is_empty() || matches!(step, 3 | 4 | 6 | 7) {
                     let game = first_game(file.dir.clone());
                     saves::begin_play(&mut c.shared.store.lock().unwrap(), &game).unwrap();
                     let cut = if matches!(step, 6 | 7) && !file.bytes.is_empty() {

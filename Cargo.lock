@@ -5382,6 +5382,7 @@ dependencies = [
  "rfd",
  "romp-cheevos",
  "romp-proto",
+ "romp-runner",
  "romp-unpack",
  "rspolib",
  "rusqlite",

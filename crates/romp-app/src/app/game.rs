@@ -1140,13 +1140,10 @@ impl Controller {
             return;
         };
         let save_dir = self.save_dir(detail.id);
-        if self
-            .account()
-            .is_some_and(crate::accounts::SignIn::unconfirmed)
-        {
-            if let Err(e) = crate::saves::preserve_folder(&save_dir) {
-                return self.game_status(detail.id, tr!("Could not back up the Xbox disk. {e}", e));
-            }
+        let protected =
+            crate::saves::before_change(&self.shared.store.lock().unwrap(), &save_dir, None);
+        if let Err(e) = protected {
+            return self.game_status(detail.id, tr!("Could not back up the Xbox disk. {e}", e));
         }
         let hdd = match xemu::prepare_hdd(&template, &save_dir) {
             Ok(hdd) => hdd,
@@ -2121,7 +2118,7 @@ impl Controller {
         let Some(detail) = self.current_game() else {
             return;
         };
-        if !self.can_modify_saves(detail.id) {
+        if !self.can_change_game(detail.id) {
             return;
         }
         // RomM's own files are never RomP's to delete, whatever asked for it.

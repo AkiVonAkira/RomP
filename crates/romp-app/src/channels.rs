@@ -577,11 +577,11 @@ async fn take(
                     save_record(store, game, &retiring)?;
                 }
                 if !matches!(
-                    store.with(|_| crate::saves::install_download(
+                    store.change(game, || crate::saves::install_download(
                         game,
                         &bytes,
                         local.save.as_deref()
-                    ))??,
+                    ))?,
                     crate::saves::SramOutcome::Downloaded { .. }
                 ) {
                     save_record(store, game, record)?;
@@ -619,13 +619,13 @@ async fn take(
                 };
                 let here = local.states.remove(slot);
                 let install = new.as_ref().map(|(bytes, png)| (&bytes[..], png.clone()));
-                store.with(|_| {
+                store.change(game, || {
                     crate::saves::install_state(game, slot, install, here.as_deref())?;
                     if let Some((bytes, _)) = new.as_ref().filter(|_| slot == "auto") {
                         crate::saves::note_pair(game, bytes, local.save.as_deref());
                     }
                     Ok::<_, Error>(())
-                })??;
+                })?;
                 if let Some((bytes, _)) = new {
                     local.states.insert(slot.clone(), bytes);
                 }
@@ -1331,7 +1331,6 @@ pub async fn resolve_channel(
             }
         }
         crate::saves::Keep::Server if store.unconfirmed() => {
-            crate::saves::preserve_original(game).map_err(|e| Error::Refused(e.to_string()))?;
             let theirs = Decision {
                 take: joined(decision.take, decision.conflicts),
                 ..Decision::default()

@@ -69,7 +69,7 @@ impl Controller {
     }
 
     pub(super) fn can_switch_saves(&self, id: i64) -> bool {
-        if !self.can_modify_saves(id) {
+        if !self.can_change_game(id) {
             return false;
         }
         if self.syncs.borrow().syncing(id)

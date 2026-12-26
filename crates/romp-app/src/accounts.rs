@@ -59,6 +59,11 @@ impl SignIn {
         }
     }
 
+    pub fn sync_scope(self) -> Option<String> {
+        self.owner?;
+        Some(self.player?.token_key(&self.key()))
+    }
+
     pub fn saves(self, data: &Path) -> PathBuf {
         data.join("saves").join(self.key())
     }

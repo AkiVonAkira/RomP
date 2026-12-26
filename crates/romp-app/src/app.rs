@@ -668,8 +668,7 @@ impl Controller {
         match (server.as_deref().map(url::Url::parse), token) {
             (Some(Ok(base)), Some(token)) => {
                 let who = stored.unwrap_or_else(|| {
-                    let mut store = self.shared.store.lock().unwrap();
-                    store.forget_synced_saves();
+                    let store = self.shared.store.lock().unwrap();
                     let who = SignIn::stored(base.as_str());
                     store.set_account(base.as_str(), who);
                     who
@@ -780,7 +779,7 @@ impl Controller {
         let Some(who) = self.account() else {
             return Ok(());
         };
-        let store = self.shared.store.lock().unwrap();
+        let mut store = self.shared.store.lock().unwrap();
         if store.account() != Some(who) {
             return Err(std::io::Error::other("The sign-in changed."));
         }
@@ -793,6 +792,9 @@ impl Controller {
         if confirmed != who {
             store.set_account(server, confirmed);
             self.account.set(Some(confirmed));
+            if who.unconfirmed() && !confirmed.unconfirmed() {
+                crate::saves::queue_saves(&mut store, &confirmed.saves(&paths::data_dir()));
+            }
         }
         Ok(())
     }

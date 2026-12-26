@@ -477,13 +477,17 @@ impl Store {
     }
 
     pub fn set(&self, key: &str, value: &str) {
+        self.try_set(key, value).expect("write kv");
+    }
+
+    pub fn try_set(&self, key: &str, value: &str) -> rusqlite::Result<()> {
         self.conn
             .execute(
                 "INSERT INTO kv (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [key, value],
             )
-            .expect("write kv");
+            .map(|_| ())
     }
 
     pub fn remove(&self, key: &str) {
@@ -1202,12 +1206,21 @@ impl Store {
             .expect("set local path");
     }
 
+    // A variant or slot name can't contain NUL. Unprefixed rows are either
+    // from the released app or temporary records from an unconfirmed pairing.
+    fn sync_key(&self, key: &str) -> String {
+        match self.account().and_then(SignIn::sync_scope) {
+            Some(scope) => format!("{scope}\0{key}"),
+            None => key.to_owned(),
+        }
+    }
+
     pub fn state_record(&self, rom_id: i64, file: &str) -> Option<StateRecord> {
         self.conn
             .query_row(
                 "SELECT local_md5, remote_id, remote_updated_at FROM state_sync
                  WHERE rom_id = ?1 AND file = ?2",
-                params![rom_id, file],
+                params![rom_id, self.sync_key(file)],
                 |r| {
                     Ok(StateRecord {
                         local_md5: r.get(0)?,
@@ -1228,7 +1241,7 @@ impl Store {
                    remote_id = excluded.remote_id, remote_updated_at = excluded.remote_updated_at",
                 params![
                     rom_id,
-                    file,
+                    self.sync_key(file),
                     record.local_md5,
                     record.remote_id,
                     record.remote_updated_at
@@ -1241,7 +1254,7 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM state_sync WHERE rom_id = ?1 AND file = ?2",
-                params![rom_id, file],
+                params![rom_id, self.sync_key(file)],
             )
             .expect("delete state record");
     }
@@ -1252,7 +1265,7 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT md5, synced_at FROM in_game_save_sync WHERE rom_id = ?1 AND variant = ?2",
-                params![rom_id, variant],
+                params![rom_id, self.sync_key(variant)],
                 |r| {
                     Ok(InGameSaveRecord {
                         md5: r.get(0)?,
@@ -1276,7 +1289,7 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(rom_id, variant) DO UPDATE SET md5 = excluded.md5,
                    synced_at = excluded.synced_at",
-                params![rom_id, variant, md5, synced_at],
+                params![rom_id, self.sync_key(variant), md5, synced_at],
             )
             .expect("write in-game save record");
     }
@@ -1285,7 +1298,7 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM in_game_save_sync WHERE rom_id = ?1 AND variant = ?2",
-                params![rom_id, variant],
+                params![rom_id, self.sync_key(variant)],
             )
             .expect("delete in-game save record");
     }
@@ -1300,7 +1313,7 @@ impl Store {
             .query_row(
                 "SELECT channel_id, held_snapshot_id, held_save_hash, local_save_hash, states, adopted, held_created_us
                  FROM channel_sync WHERE rom_id = ?1 AND variant = ?2 AND emulator = ?3",
-                params![rom_id, variant, emulator],
+                params![rom_id, self.sync_key(variant), emulator],
                 |r| {
                     let states: String = r.get(4)?;
                     Ok(ChannelRecord {
@@ -1339,7 +1352,7 @@ impl Store {
                    states = excluded.states, adopted = excluded.adopted",
                 params![
                     rom_id,
-                    variant,
+                    self.sync_key(variant),
                     emulator,
                     record.channel_id,
                     record.held_snapshot_id,
@@ -1357,7 +1370,7 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM channel_sync WHERE rom_id = ?1 AND variant = ?2 AND emulator = ?3",
-                params![rom_id, variant, emulator],
+                params![rom_id, self.sync_key(variant), emulator],
             )
             .expect("delete channel record");
     }
@@ -1443,6 +1456,9 @@ impl Store {
             self.library += 1;
             self.clear_library_data();
         }
+        self.conn
+            .execute("DELETE FROM kv WHERE key GLOB 'protected:*'", [])
+            .expect("begin save backups");
         self.remove("device_uuid");
         if let Some(player) = who.player {
             self.set("romm_token_key", &player.token_key(server));
@@ -1455,6 +1471,27 @@ impl Store {
 
     pub fn set_account(&self, server: &str, who: SignIn) {
         let tx = self.conn.unchecked_transaction().expect("begin sign-in");
+        let same_folder = self.account().is_some_and(|old| {
+            old.owner.is_none()
+                && old.server == who.server
+                && !who.personal()
+                && (old.player.is_none() || old.player == who.player)
+        });
+        if let Some(scope) = who.sync_scope().filter(|_| same_folder) {
+            let prefix = format!("{scope}\0");
+            for (table, key) in [
+                ("in_game_save_sync", "variant"),
+                ("channel_sync", "variant"),
+                ("state_sync", "file"),
+            ] {
+                let sql = format!(
+                    "UPDATE OR REPLACE {table} SET {key} = ?1 || {key}
+                                  WHERE instr({key}, char(0)) = 0"
+                );
+                tx.execute(&sql, [&prefix])
+                    .expect("attach existing sync records");
+            }
+        }
         self.write_account(server, who);
         tx.commit().expect("save sign-in");
     }
@@ -1486,17 +1523,6 @@ impl Store {
         }
     }
 
-    /// A legacy sync record has no account. Keep the queue of unsent local saves.
-    pub fn forget_synced_saves(&mut self) {
-        self.library += 1;
-        self.conn
-            .execute_batch(
-                "BEGIN; DELETE FROM in_game_save_sync; DELETE FROM state_sync;
-                 DELETE FROM channel_sync; COMMIT;",
-            )
-            .expect("forget synced saves");
-    }
-
     pub fn game_count(&self) -> usize {
         self.conn
             .query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0))
@@ -1522,8 +1548,10 @@ impl Store {
     fn clear_library_data(&self) {
         self.conn
             .execute_batch(
-                "DELETE FROM in_game_save_sync;
-                 DELETE FROM games; DELETE FROM platforms; DELETE FROM state_sync; DELETE FROM channel_sync; DELETE FROM pending_saves;
+                "DELETE FROM in_game_save_sync WHERE instr(variant, char(0)) = 0;
+                 DELETE FROM state_sync WHERE instr(file, char(0)) = 0;
+                 DELETE FROM channel_sync WHERE instr(variant, char(0)) = 0;
+                 DELETE FROM games; DELETE FROM platforms; DELETE FROM pending_saves;
                  DELETE FROM play_sessions; DELETE FROM recommendations;
                  DELETE FROM pending_screenshots;
                  DELETE FROM collections; DELETE FROM collection_roms; DELETE FROM siblings;

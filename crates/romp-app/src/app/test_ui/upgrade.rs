@@ -1,4 +1,5 @@
 mod orders;
+mod revision;
 use super::*;
 use crate::saves::{self, GameSaves, SramOutcome};
 use serde_json::json;
@@ -151,7 +152,7 @@ fn upgrade_one_person_one_pc() {
                     .and(query_param("rom_id", id.to_string()))
                     .and(query_param("device_id", device))
                     .respond_with(ResponseTemplate::new(200).set_body_json(listed))
-                    .expect(if id == 1 && device == "first" { 2 } else { 1 })
+                    .expect(1)
                     .mount(&mock)
                     .await;
             }
@@ -170,31 +171,9 @@ fn upgrade_one_person_one_pc() {
                 .mount(&mock)
                 .await;
             let sync = c.sync_store();
-            let mut outcome = saves::sync_sram(&client, &sync, "first", game)
+            let outcome = saves::sync_sram(&client, &sync, "first", game)
                 .await
                 .unwrap();
-            if id == 1 {
-                let SramOutcome::Conflict(question) = outcome else {
-                    panic!("unscoped record decided a conflict")
-                };
-                check(&expected);
-                Mock::given(path("/api/saves/1/content"))
-                    .and(query_param("device_id", "first"))
-                    .respond_with(ResponseTemplate::new(200).set_body_bytes(b"previous".to_vec()))
-                    .expect(1)
-                    .mount(&mock)
-                    .await;
-                outcome = saves::answer_save(
-                    &client,
-                    &sync,
-                    "first",
-                    game,
-                    &question,
-                    saves::Keep::Local,
-                )
-                .await
-                .unwrap();
-            }
             assert!(matches!(outcome, SramOutcome::Uploaded));
             assert!(matches!(
                 saves::sync_sram(&client, &other_sync, "second", other)
@@ -253,7 +232,7 @@ fn continuity_failed_record_write_does_not_redirect_play() {
 }
 
 #[test]
-fn continuity_leftover_roms_cannot_reassign_a_save_or_reuse_a_sync_record() {
+fn continuity_leftover_roms_cannot_reassign_a_save_or_its_sync_record() {
     let (c, _ui, _dir) = controller();
     let old = old_saves(SERVER);
     old_settings(&c);
@@ -266,13 +245,18 @@ fn continuity_leftover_roms_cannot_reassign_a_save_or_reuse_a_sync_record() {
     );
     c.start();
     assert_eq!(c.save_dir(1), old);
-    assert!(c
-        .shared
-        .store
-        .lock()
-        .unwrap()
-        .in_game_save_record(1, "")
-        .is_none());
+    assert!(c.sync_device().is_none());
+    c.signed_in(Ok(user(1, "Ann")));
+    assert_eq!(
+        c.shared
+            .store
+            .lock()
+            .unwrap()
+            .in_game_save_record(1, "")
+            .unwrap()
+            .md5,
+        saves::content_hash(b"remote")
+    );
 }
 
 #[test]
