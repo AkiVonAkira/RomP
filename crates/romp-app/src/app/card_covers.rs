@@ -233,13 +233,20 @@ impl Controller {
         if self.grid_room() != Some(room) {
             return self.ask_again(id);
         }
+        let Some(window) = self.ui().map(|ui| ui.window().size()) else {
+            return;
+        };
         let shapes = self.prefs.get().cover_shapes();
         self.change_game_card(id, |card| {
             show_art(card, art);
             card.aspect = shapes.aspect(Some(art.aspect()));
         });
         self.fit_shelf(id);
-        let evicted = self.library.borrow_mut().covers.put(id, art.bytes(), room);
+        let evicted = {
+            let mut lib = self.library.borrow_mut();
+            lib.covers.fit_window(window.width, window.height);
+            lib.covers.put(id, art.bytes(), room)
+        };
         for old in evicted {
             self.change_game_card(old, |card| {
                 card.has_cover = false;

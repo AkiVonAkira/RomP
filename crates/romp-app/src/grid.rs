@@ -2,8 +2,6 @@ use crate::covers::Room;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-/// Room for the pixels of loaded covers: more than fills a 5K screen at any scale.
-pub const COVER_MEMORY: usize = 48 << 20;
 pub const RECENT_ROWS: usize = 16;
 
 pub fn row_count(items: usize, columns: usize) -> usize {
@@ -44,7 +42,9 @@ pub fn row_at(shelves: &[f32], offset: f32) -> Option<usize> {
     shelves.len().checked_sub(1)
 }
 
-/// The covers in memory, the longest unseen first, kept under a number of bytes.
+/// The covers in memory, the longest unseen first. They may take twice the pixels the window has:
+/// enough for the ones on screen and in the rows beside them, however large the screen is.
+#[derive(Default)]
 pub struct CoverSlots {
     capacity: usize,
     used: usize,
@@ -59,12 +59,8 @@ struct Slot {
 }
 
 impl CoverSlots {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            capacity,
-            used: 0,
-            order: VecDeque::new(),
-        }
+    pub fn fit_window(&mut self, width: u32, height: u32) {
+        self.capacity = 2 * 4 * width as usize * height as usize;
     }
 
     pub fn put(&mut self, game_id: i64, bytes: usize, room: Room) -> Vec<i64> {
@@ -178,7 +174,10 @@ mod tests {
 
     #[test]
     fn cover_slots_let_go_of_the_longest_unseen() {
-        let mut s = CoverSlots::new(100);
+        let mut s = CoverSlots {
+            capacity: 100,
+            ..CoverSlots::default()
+        };
         let room = Room::new((172.0, 230.0), 1.0);
         let wider = Room::new((190.0, 254.0), 1.0);
         assert!(s.put(1, 40, room).is_empty());
@@ -193,6 +192,30 @@ mod tests {
         let evicted = s.put(5, 500, room);
         assert_eq!(evicted, vec![1, 3, 4], "one that's too large still shows");
         assert!(s.touch(5, room));
+    }
+
+    #[test]
+    fn covers_on_screen_and_beside_it_all_stay_loaded() {
+        for (width, height, scale) in [
+            (520, 400, 1.0),
+            (1100, 700, 1.0),
+            (1500, 1030, 1.0),
+            (3440, 1440, 1.0),
+            (3000, 2060, 2.0),
+            (5120, 2880, 2.0),
+        ] {
+            let cover = Room::new((220.0, 294.2), scale);
+            let bytes = (cover.width * cover.height * 4) as usize;
+            // What the sidebar and the toolbar leave, with a row cut off at each end and one
+            // more loaded past it.
+            let columns = ((width as f32 / scale - 268.0) / 236.0) as usize;
+            let rows = ((height as f32 / scale - 160.0) / 370.0).ceil() as usize + 3;
+            let mut slots = CoverSlots::default();
+            slots.fit_window(width, height);
+            for id in 0..(columns * rows) as i64 {
+                assert!(slots.put(id, bytes, cover).is_empty(), "{width}x{height}");
+            }
+        }
     }
 
     #[test]

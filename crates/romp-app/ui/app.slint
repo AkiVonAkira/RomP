@@ -813,6 +813,8 @@ component CoverArt inherits Rectangle {
     property <length> fit-height: min(self.height, self.width / self.aspect);
     // Room of a pixel or so is only rounding: the cover takes it.
     property <bool> fills: self.width - self.fit-width < 2px && self.height - self.fit-height < 2px;
+    // Set here too: a clip follows only a radius its own component knows of.
+    border-radius: Theme.radius;
     clip: true;
     background: Theme.surface-muted;
     if root.has-cover && !root.fills: Image {

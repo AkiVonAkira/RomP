@@ -22,7 +22,7 @@ use crate::cores::Cores;
 use crate::covers::Covers;
 use crate::credentials::{FileSecrets, Keychain, SignIns, TokenStore, WithFileFallback};
 use crate::details::CARD_COVER;
-use crate::grid::{row_count, row_range, CoverSlots, RecentRows, COVER_MEMORY, RECENT_ROWS};
+use crate::grid::{row_count, row_range, CoverSlots, RecentRows, RECENT_ROWS};
 use crate::restore::{LastView, Observed, Placement, Sidebar, SIDEBAR_KEY, VIEW_KEY, WINDOW_KEY};
 use crate::romm::client::{check_version, server_candidates, Client, Error, Hello};
 use crate::romm::pairing::{PollStep, Poller};
@@ -91,7 +91,7 @@ impl Default for Library {
             rows: Rc::new(VecModel::default()),
             card_width: CARD_COVER.0,
             shelves: Vec::new(),
-            covers: CoverSlots::new(COVER_MEMORY),
+            covers: CoverSlots::default(),
             loading: HashSet::new(),
             recent: RecentRows::new(RECENT_ROWS),
             wanted: Arc::default(),
