@@ -1090,11 +1090,13 @@ impl Client {
         self.signed(&url, self.http.request(method, url.clone()))
     }
 
-    /// Only the server itself gets the sign-in: a path it hands out can be a whole address, and
-    /// lead to another host.
+    /// Only RomM itself gets the sign-in: a path it hands out can be a whole address, and lead to
+    /// another host, or to something else on RomM's.
     fn signed(&self, url: &Url, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let own = self.url("./");
+        let inside = url.origin() == own.origin() && url.path().starts_with(own.path());
         match &self.token {
-            Some(token) if url.origin() == self.base.origin() => req.bearer_auth(token),
+            Some(token) if inside => req.bearer_auth(token),
             _ => req,
         }
     }
@@ -1211,6 +1213,29 @@ pub(crate) mod tests {
         };
         assert_eq!(signed(server.received_requests().await.unwrap()), (2, 2));
         assert_eq!(signed(other.received_requests().await.unwrap()), (4, 0));
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_stays_under_the_path_romm_is_at() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("bytes"))
+            .mount(&server)
+            .await;
+        let client = Client::new(base_of(&server, "/romm/")).with_token("secret".into());
+        let host = server.address();
+        for path in ["/api/raw/save", "/../blog/save", "../rommel/save"] {
+            client.download_path(path, None).await.unwrap();
+        }
+        let whole = format!("http://{host}/blog/save");
+        client.download_path(&whole, None).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        for request in &requests {
+            let signed = request.headers.contains_key("authorization");
+            let path = request.url.path();
+            assert_eq!(signed, path == "/romm/api/raw/save", "{path}");
+        }
+        assert_eq!(requests.len(), 4);
     }
 
     #[tokio::test]
