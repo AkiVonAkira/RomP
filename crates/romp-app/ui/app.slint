@@ -1078,7 +1078,6 @@ component Library inherits Rectangle {
     callback dismiss-all-notifications();
     in property <bool> update-shown;
     in property <string> update-version;
-    in property <bool> update-homebrew;
     in property <bool> update-in-place;
     in property <bool> update-working;
     in property <float> update-progress;
@@ -1542,8 +1541,6 @@ component Library inherits Rectangle {
                                         ? (root.update-progress < 1
                                             ? @tr("Downloading RomP {}… {}%", root.update-version, floor(root.update-progress * 100))
                                             : @tr("Installing RomP {}…", root.update-version))
-                                    : root.update-homebrew
-                                        ? @tr("RomP {} is available. Run “brew upgrade romp” to update.", root.update-version)
                                     : root.update-in-place
                                         ? (root.update-playing
                                             ? @tr("RomP {} is available. Close the game to update.", root.update-version)
@@ -1555,13 +1552,13 @@ component Library inherits Rectangle {
                                 overflow: elide;
                             }
                             if root.update-working: ProgressIndicator { width: 160px; height: 6px; progress: root.update-progress; }
-                            if root.update-in-place && !root.update-working && !root.update-failed && !root.update-homebrew: Button {
+                            if root.update-in-place && !root.update-working && !root.update-failed: Button {
                                 text: @tr("Update");
                                 primary: true;
                                 enabled: !root.update-playing;
                                 clicked => { root.update-install(); }
                             }
-                            if !root.update-homebrew && !root.update-working && (root.update-failed || !root.update-in-place): Button { text: @tr("Download"); primary: true; clicked => { root.update-download(); } }
+                            if !root.update-working && (root.update-failed || !root.update-in-place): Button { text: @tr("Download"); primary: true; clicked => { root.update-download(); } }
                             if !root.update-working && !root.update-failed: Button { text: @tr("What's new"); clicked => { root.update-notes(); } }
                             if !root.update-working && !root.update-failed: Button { text: @tr("Skip this version"); clicked => { root.update-skip(); } }
                             if !root.update-working: IconButton { icon: @image-url("icons/close.svg"); tooltip: @tr("Hide until RomP restarts"); clicked => { root.update-dismiss(); } }
@@ -2582,6 +2579,10 @@ component SettingsPage inherits FocusScope {
     in-out property <bool> fullscreen;
     in-out property <bool> keep-unpacked-discs;
     in-out property <bool> check-updates;
+    in property <string> version;
+    in property <bool> update-checking;
+    in property <string> update-check-status;
+    callback update-check();
     in-out property <bool> accept-installs;
     in-out property <float> volume;
     in-out property <float> mouse-speed: 100;
@@ -2774,8 +2775,18 @@ component SettingsPage inherits FocusScope {
                         Panel {
                             SettingRow {
                                 label: @tr("Check for updates");
-                                detail: @tr("Once a day, RomP asks GitHub for its newest version, and tells you when there is one.");
+                                detail: @tr("Once a day, RomP asks releases.kayzel.com for its newest version, and tells you when there is one.");
                                 Switch { checked <=> root.check-updates; toggled => { root.prefs-changed(); } }
+                            }
+                            SettingRow {
+                                divider: true;
+                                label: @tr("Version {}", root.version);
+                                detail: root.update-check-status;
+                                Button {
+                                    text: @tr("Check now");
+                                    enabled: !root.update-checking;
+                                    clicked => { root.update-check(); }
+                                }
                             }
                         }
                         Row {
@@ -3546,7 +3557,7 @@ component WhatsNewDialog inherits Rectangle {
             spacing: 16px;
             Text {
                 horizontal-alignment: Locale.start;
-                text: @tr("What’s new in RomP {}", root.version);
+                text: root.version == "" ? @tr("Full changelog") : @tr("What’s new in RomP {}", root.version);
                 font-size: Theme.font-title;
                 font-weight: 800;
                 color: Theme.text-strong;
@@ -3562,7 +3573,7 @@ component WhatsNewDialog inherits Rectangle {
                     spacing: 18px;
                     for section in root.notes: VerticalLayout {
                         spacing: 8px;
-                        Text {
+                        if section.title != "": Text {
                             horizontal-alignment: Locale.start;
                             text: section.title;
                             font-size: Theme.font-subtitle;
@@ -3595,7 +3606,7 @@ component WhatsNewDialog inherits Rectangle {
                     }
                 }
             }
-            Row {
+            if root.version != "": Row {
                 alignment: start;
                 LinkButton { text: @tr("Full changelog"); clicked => { root.open-changelog(); } }
             }
@@ -3836,6 +3847,7 @@ export component AppWindow inherits Window {
     in property <[NoteSection]> whats-new-notes;
     in-out property <bool> whats-new-after-updates;
     callback open-whats-new();
+    callback open-changelog();
     callback whats-new-after-updates-toggled(bool);
     callback open-url(string);
     callback sign-out();
@@ -3889,6 +3901,9 @@ export component AppWindow inherits Window {
     in-out property <bool> pref-fullscreen;
     in-out property <bool> pref-keep-unpacked-discs;
     in-out property <bool> pref-check-updates;
+    in property <bool> update-checking;
+    in property <string> update-check-status;
+    callback update-check();
     in-out property <bool> pref-accept-installs;
     in-out property <float> pref-volume;
     in-out property <float> pref-mouse-speed: 100;
@@ -4031,7 +4046,6 @@ export component AppWindow inherits Window {
     callback dismiss-all-notifications();
     in property <bool> update-shown;
     in property <string> update-version;
-    in property <bool> update-homebrew;
     in property <bool> update-in-place;
     in property <bool> update-working;
     in property <float> update-progress;
@@ -4209,7 +4223,6 @@ export component AppWindow inherits Window {
         dismiss-all-notifications => { root.dismiss-all-notifications(); }
         update-shown: root.update-shown;
         update-version: root.update-version;
-        update-homebrew: root.update-homebrew;
         update-in-place: root.update-in-place;
         update-working: root.update-working;
         update-progress: root.update-progress;
@@ -4364,6 +4377,10 @@ export component AppWindow inherits Window {
             fullscreen <=> root.pref-fullscreen;
             keep-unpacked-discs <=> root.pref-keep-unpacked-discs;
             check-updates <=> root.pref-check-updates;
+            version: root.app-version;
+            update-checking: root.update-checking;
+            update-check-status: root.update-check-status;
+            update-check => { root.update-check(); }
             accept-installs <=> root.pref-accept-installs;
             volume <=> root.pref-volume;
             mouse-speed <=> root.pref-mouse-speed;
@@ -4467,7 +4484,7 @@ export component AppWindow inherits Window {
         notes: root.whats-new-notes;
         show-after-updates <=> root.whats-new-after-updates;
         show-after-updates-toggled(on) => { root.whats-new-after-updates-toggled(on); }
-        open-changelog => { root.open-url("https://github.com/RompEmu/RomP/blob/main/CHANGELOG.md"); }
+        open-changelog => { root.open-changelog(); }
         close => { root.whats-new-open = false; }
     }
     if root.dialog-open: Dialog {

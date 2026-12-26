@@ -177,6 +177,14 @@ msgid "Unpacking…"
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
+msgid "RomP couldn't pack the save. The old download is in {path}."
+msgstr ""
+
+#: crates/romp-app/src/app/game.rs
+msgid "Could not restore the save. {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/game.rs
 msgid "Download paused. Choose Download to continue."
 msgstr ""
 
@@ -214,6 +222,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/game.rs crates/romp-app/src/app/outside.rs crates/romp-app/src/app/save_sync.rs
 msgid "Syncing your save…"
+msgstr ""
+
+#: crates/romp-app/src/app/game.rs
+msgid "Could not back up the Xbox disk. {e}"
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
@@ -278,6 +290,14 @@ msgstr ""
 
 #: crates/romp-app/src/app/game.rs
 msgid "{name}'s Vulkan graphics stopped working, so it now uses OpenGL. You can change it back under Graphics in the Consoles part of Settings."
+msgstr ""
+
+#: crates/romp-app/src/app/game.rs
+msgid "Kept the download because RomP couldn't pack the save. {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/game.rs
+msgid "Could not delete the download. {e}"
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
@@ -415,10 +435,6 @@ msgid "Notification"
 msgstr ""
 
 #: crates/romp-app/src/app/outside.rs
-msgid "Could not set up {name}'s user: {e}"
-msgstr ""
-
-#: crates/romp-app/src/app/outside.rs
 msgid "Setting up {name}…"
 msgstr ""
 
@@ -428,6 +444,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/outside.rs
 msgid "{name} needs files your server doesn't have: {}. Add them to the Switch platform's firmware in RomM."
+msgstr ""
+
+#: crates/romp-app/src/app/outside.rs
+msgid "Could not set up {name}'s user: {e}"
 msgstr ""
 
 #: crates/romp-app/src/app/patches.rs
@@ -507,7 +527,7 @@ msgid "This game's saves aren't synced: {} is a link, and RomP doesn't follow li
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
-msgid "Connect to RomM once first, so your saves don't mix with another account's."
+msgid "RomP could not open your save folder. Check that you can write to it and that the disk has space."
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
@@ -543,6 +563,10 @@ msgid "Saves will sync when the server is reachable."
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
+msgid "Could not check the saves. {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
 msgid "Pair again to turn on save sync"
 msgstr ""
 
@@ -563,7 +587,36 @@ msgid "Pair again to keep RetroAchievements progress current in RomM"
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
+msgid "RomP couldn't separate these saves. Free up disk space and start the game again."
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "RomP couldn't start the game because it couldn't separate its saves. {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "Play this game and choose the save on this PC before changing it."
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "Could not pack the save. The files are still in the download. {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
 msgid "The emulator stopped before it finished saving, so this save wasn't synced. If RomM's is different, you'll be asked which to keep next time you play."
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "This save was already on this PC. Choose it to sync this game to RomM."
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "This save was already on this PC. Choose it to make this folder yours and sync it to RomM."
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "This save was already on this PC. Choose it to make this folder yours.\n"
+"{}"
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
@@ -749,7 +802,15 @@ msgid "In-game save"
 msgstr ""
 
 #: crates/romp-app/src/app.rs
-msgid "RomP doesn't know which account made the older saves of this game, so it doesn't use or sync them. They are kept in {}."
+msgid "Allow the me.read permission on RomM and pair again."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
+msgid "RomP couldn't confirm your account. Check the connection to RomM and try again."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
+msgid "RomP couldn't open the save ownership file. {e}"
 msgstr ""
 
 #: crates/romp-app/src/app.rs
@@ -762,6 +823,14 @@ msgstr ""
 
 #: crates/romp-app/src/app.rs
 msgid "This device was signed out by the server. Pair it again to continue."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
+msgid "You have a new save folder. Player {}’s saves are in saves/{}."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
+msgid "Close the game before signing out."
 msgstr ""
 
 #: crates/romp-app/src/app.rs
@@ -1039,7 +1108,35 @@ msgid "Couldn't delete the save state: {}."
 msgstr ""
 
 #: crates/romp-app/src/app/updates.rs
+msgid "Checking…"
+msgstr ""
+
+#: crates/romp-app/src/app/updates.rs
+msgid "RomP {0} is available."
+msgstr ""
+
+#: crates/romp-app/src/app/updates.rs
+msgid "You have the newest version."
+msgstr ""
+
+#: crates/romp-app/src/app/updates.rs
+msgid "There's no release for this computer yet."
+msgstr ""
+
+#: crates/romp-app/src/app/updates.rs
+msgid "Couldn't reach the update server. Try again later."
+msgstr ""
+
+#: crates/romp-app/src/app/updates.rs
+msgid "The update server's answer made no sense. Try again later."
+msgstr ""
+
+#: crates/romp-app/src/app/updates.rs
 msgid "Couldn't update RomP: {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/updates.rs
+msgid "RomP {0} didn't start, so you're back on RomP {1}."
 msgstr ""
 
 #: crates/romp-app/src/app/whats_new.rs
@@ -2436,16 +2533,16 @@ msgstr ""
 msgid "The program {name} names, {path}, is not there"
 msgstr ""
 
+#: crates/romp-app/src/runners.rs
+msgid "Save paths in romp-port.toml overlap at {save}."
+msgstr ""
+
 #: crates/romp-app/src/saves.rs
 msgid "another emulator"
 msgstr ""
 
 #: crates/romp-app/src/self_update.rs
-msgid "This version has no download for this computer"
-msgstr ""
-
-#: crates/romp-app/src/self_update.rs
-msgid "GitHub has no checksum for this download"
+msgid "Restart RomP to finish the last update first"
 msgstr ""
 
 #: crates/romp-app/src/self_update.rs
@@ -2461,6 +2558,10 @@ msgid "The update did not contain RomP"
 msgstr ""
 
 #: crates/romp-app/src/self_update.rs
+msgid "RomP's data is in a folder this update would replace. Move it first"
+msgstr ""
+
+#: crates/romp-app/src/self_update.rs
 msgid "Could not put the update in place ({e})"
 msgstr ""
 
@@ -2470,6 +2571,10 @@ msgstr ""
 
 #: crates/romp-app/src/self_update.rs
 msgid "Could not download the update ({e})"
+msgstr ""
+
+#: crates/romp-app/src/self_update.rs
+msgid "The download was not complete"
 msgstr ""
 
 #: crates/romp-app/src/storage.rs

@@ -243,10 +243,13 @@ struct Controller {
     restore_view: RefCell<Option<LastView>>,
     pending_top: Cell<Option<(i64, Instant)>>,
     update_dismissed: Cell<bool>,
+    /// Whether someone pressed Check now, which shows an update even with the daily check off.
+    update_asked: Cell<bool>,
+    update_checking: Cell<bool>,
     update_install: Option<crate::self_update::Install>,
     update_working: Cell<bool>,
     update_failed: RefCell<Option<String>>,
-    restart_into: RefCell<Option<std::path::PathBuf>>,
+    restart_into: RefCell<Option<crate::self_update::Installed>>,
 }
 
 thread_local! {
@@ -278,8 +281,12 @@ fn open_store() -> rusqlite::Result<Store> {
     Ok(store)
 }
 
+/// How long the window has to stay open before the version this RomP replaced is let go of.
+const OPEN_FOR: Duration = Duration::from_secs(2);
+
 /// Runs RomP until it quits, returning the updated RomP to start when it quit to update.
-pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
+/// `update_failed` is the newer version that just gave way to this one.
+pub fn run(update_failed: Option<String>) -> anyhow::Result<Option<crate::self_update::Installed>> {
     crate::vulkan::start_probe();
     let sign_ins = SignIns::new(WithFileFallback::new(
         Keychain,
@@ -314,7 +321,7 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
     ui.set_sidebar_width(sidebar.width);
     ui.set_sidebar_collapsed(sidebar.collapsed);
     let controller = new_controller(&ui, shared, prefs);
-    run_window(ui, controller, placement)
+    run_window(ui, controller, placement, update_failed)
 }
 
 fn new_controller(
@@ -416,6 +423,8 @@ fn new_controller(
         restore_view: RefCell::new(last_view),
         pending_top: Cell::new(None),
         update_dismissed: Cell::new(false),
+        update_asked: Cell::new(false),
+        update_checking: Cell::new(false),
         update_install: crate::self_update::here(),
         update_working: Cell::new(false),
         update_failed: RefCell::new(None),
@@ -427,7 +436,8 @@ fn run_window(
     ui: AppWindow,
     controller: Rc<Controller>,
     placement: Option<Placement>,
-) -> anyhow::Result<Option<std::path::PathBuf>> {
+    update_failed: Option<String>,
+) -> anyhow::Result<Option<crate::self_update::Installed>> {
     ui.set_rows(ModelRc::from(controller.library.borrow().rows.clone()));
     CONTROLLER.with(|c| *c.borrow_mut() = Some(controller.clone()));
     controller.wire(&ui);
@@ -443,6 +453,7 @@ fn run_window(
             .collect::<Vec<_>>(),
     )));
     controller.start_navigation();
+    controller.recover_update(update_failed);
     controller.start();
     crate::scale::set_factor(controller.prefs.get().scale_factor());
     if let Some(p) = placement {
@@ -471,12 +482,18 @@ fn run_window(
         let _ = slint::quit_event_loop();
     });
     let weak = ui.as_weak();
+    let shown = Rc::new(Cell::new(false));
+    let window_shown = shown.clone();
     slint::Timer::single_shot(Duration::ZERO, move || {
         let Some(ui) = weak.upgrade() else { return };
         crate::dock::set_icon();
         crate::dock::route_quit(quit_asked);
         match ui.show() {
-            Ok(()) => crate::scale::track(&ui),
+            Ok(()) => {
+                crate::scale::track(&ui);
+                window_shown.set(true);
+                slint::Timer::single_shot(OPEN_FOR, || with_controller(|c| c.update_started()));
+            }
             Err(e) => {
                 tracing::error!("could not open the window: {e}");
                 let _ = slint::quit_event_loop();
@@ -489,6 +506,9 @@ fn run_window(
     let wait = controller.stop_running();
     CONTROLLER.with(|c| c.borrow_mut().take());
     let restart = controller.restart_into.take();
+    if let (true, Some(install)) = (shown.get(), &controller.update_install) {
+        crate::self_update::started(install);
+    }
     drop(controller);
     drop(ui);
     if let Some(wait) = wait {
@@ -516,7 +536,8 @@ impl Controller {
         ui.on_sign_out(|| with_controller(|c| c.sign_out()));
         ui.on_update_download(|| with_controller(|c| c.download_update()));
         ui.on_update_install(|| with_controller(|c| c.install_update()));
-        ui.on_update_notes(|| with_controller(|c| c.open_update_notes()));
+        ui.on_update_notes(|| with_controller(|c| c.show_update_notes()));
+        ui.on_update_check(|| with_controller(|c| c.check_updates_now()));
         ui.on_update_skip(|| with_controller(|c| c.skip_update()));
         ui.on_update_dismiss(|| with_controller(|c| c.dismiss_update()));
         ui.on_open_settings(|| with_controller(|c| c.open_settings()));
@@ -569,6 +590,7 @@ impl Controller {
         ui.on_show_folder(|| with_controller(|c| c.show_folder()));
         ui.on_show_log(|| with_controller(|c| c.show_log()));
         ui.on_open_whats_new(|| with_controller(|c| c.show_whats_new()));
+        ui.on_open_changelog(|| with_controller(|c| c.show_changelog()));
         ui.on_whats_new_after_updates_toggled(|on| {
             with_controller(|c| c.set_whats_new_after_updates(on));
         });
@@ -694,11 +716,6 @@ impl Controller {
             });
         });
         self.send_pending_unlocks();
-        if let Some(install) = self.update_install.clone() {
-            self.shared
-                .rt
-                .spawn_blocking(move || crate::self_update::clean_up(&install));
-        }
         self.check_for_updates();
         self.start_notifications();
         match (server.as_deref().map(url::Url::parse), token) {

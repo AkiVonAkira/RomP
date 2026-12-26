@@ -298,10 +298,6 @@ msgid "Installing RomP {}…"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint
-msgid "RomP {} is available. Run “brew upgrade romp” to update."
-msgstr ""
-
-#: crates/romp-app/ui/app.slint
 msgid "RomP {} is available. Close the game to update."
 msgstr ""
 
@@ -385,11 +381,19 @@ msgid "New collection…"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint
+msgid "Is this your save?"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
 msgid "Your save changed on this computer and on the server."
 msgstr ""
 
 #: crates/romp-app/ui/app.slint
 msgid "Use this computer's save"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "Play without syncing"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint
@@ -625,8 +629,16 @@ msgstr ""
 
 #: crates/romp-app/ui/app.slint
 msgid ""
-"Once a day, RomP asks GitHub for its newest version, and tells you when "
-"there is one."
+"Once a day, RomP asks releases.kayzel.com for its newest version, and tells "
+"you when there is one."
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "Version {}"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "Check now"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint
@@ -953,11 +965,11 @@ msgid "Quit now"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint
-msgid "What’s new in RomP {}"
+msgid "Full changelog"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint
-msgid "Full changelog"
+msgid "What’s new in RomP {}"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint
@@ -966,10 +978,6 @@ msgstr ""
 
 #: crates/romp-app/ui/app.slint
 msgid "Licenses"
-msgstr ""
-
-#: crates/romp-app/ui/app.slint
-msgid "Version {}"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint

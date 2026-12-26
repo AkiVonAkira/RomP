@@ -4,6 +4,26 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.25.1-kayzel.3]
+
+### Added
+
+- **Check now**, under **Check for updates** in General settings, asks for a newer RomP straight away and says what it found.
+- If a newer RomP doesn't open after an update, the one you had is put back and started, and tells you so.
+
+### Changed
+
+- RomP now gets its updates and their notes from releases.kayzel.com, where this version comes from. It no longer asks for the original RomP's releases, which would replace this version.
+- Versions are named after the original version they are made from and count up from there, as in 0.25.1-kayzel.3. This one follows 0.25.1-private.2.
+- Versions 0.25.1-private.1 and 0.25.1-private.2 can't update themselves. Once, quit RomP, download this version and unzip it to a new folder. Your games, saves and settings are kept elsewhere and stay.
+- **What's new** and **Full changelog** open in RomP instead of on a website.
+
+### Fixed
+
+- An update that is cut short, for example by a power cut, is undone the next time RomP starts.
+- RomP waits for a save that is still syncing before it restarts into an update.
+- When a native port starts another program and closes, RomP waits for that program too before it syncs your save.
+
 ## [0.25.1-private.2]
 
 ### Changed

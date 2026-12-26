@@ -1,10 +1,12 @@
-//! Whether a newer RomP is out, and which of its downloads suits this computer.
-use crate::external::Asset;
+//! Whether a newer RomP is out on this fork's own release feed, and which download suits this
+//! computer. Upstream's releases are never asked for: installing one would replace this version.
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-pub const RELEASES: &str = "https://api.github.com/repos/RompEmu/RomP/releases/latest";
-pub const STATE_KEY: &str = "updates";
+const FEED: &str = "https://releases.kayzel.com/romp";
+/// Not `updates`, where RomP up to 0.25.1-private.2 kept the upstream release it last saw.
+pub const STATE_KEY: &str = "own_updates";
 const CHECK_EVERY: i64 = 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +44,7 @@ impl Platform {
         }
     }
 
-    fn asset_name(self, version: &str) -> String {
+    pub fn asset_name(self, version: &str) -> String {
         match self {
             Self::MacOs => format!("RomP-{version}-macos-arm64.zip"),
             Self::Windows => format!("RomP-{version}-windows-x86_64.zip"),
@@ -50,6 +52,18 @@ impl Platform {
             Self::Deb => format!("RomP-{version}-x86_64.deb"),
             Self::Rpm => format!("RomP-{version}-x86_64.rpm"),
             Self::Linux => format!("RomP-{version}-linux-x86_64.tar.gz"),
+        }
+    }
+
+    /// The `platform` and `kind` the feed gives this computer's file.
+    pub fn feed_key(self) -> (&'static str, &'static str) {
+        match self {
+            Self::MacOs => ("darwin-aarch64", "portable"),
+            Self::Windows => ("windows-x86_64", "portable"),
+            Self::AppImage => ("linux-x86_64", "appimage"),
+            Self::Deb => ("linux-x86_64", "deb"),
+            Self::Rpm => ("linux-x86_64", "rpm"),
+            Self::Linux => ("linux-x86_64", "portable"),
         }
     }
 }
@@ -70,17 +84,15 @@ fn appimage_of(exe: &Path, image: Option<&Path>, dir: Option<&Path>) -> Option<P
     (unpacked && exe.starts_with(dir)).then(|| image.map(Path::to_path_buf))?
 }
 
-/// The newest release, with the download for this computer when it has one.
+/// The newest release that has a file for this computer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub version: String,
-    pub page: String,
-    pub download: Option<String>,
-    #[serde(default)]
-    pub file: Option<String>,
-    /// `sha256:<hex>`, as GitHub recorded it for `file`.
-    #[serde(default)]
-    pub digest: Option<String>,
+    pub notes: String,
+    pub file: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,19 +101,6 @@ pub struct State {
     pub checked_at: i64,
     pub latest: Option<Release>,
     pub skipped: Option<String>,
-}
-
-impl Release {
-    /// Whether RomP can update itself to this release: it has a file for this computer and
-    /// GitHub's checksum of it.
-    pub fn installable(&self) -> bool {
-        self.download.is_some()
-            && self.file.is_some()
-            && self
-                .digest
-                .as_deref()
-                .is_some_and(|d| d.starts_with("sha256:"))
-    }
 }
 
 impl State {
@@ -132,56 +131,164 @@ impl State {
     }
 }
 
-/// `0.13.1` or `v0.13.1`. Pre-releases and anything else give `None`.
-fn version(tag: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = tag.strip_prefix('v').unwrap_or(tag).split('.');
-    let mut next = || parts.next()?.parse().ok();
-    let found = (next()?, next()?, next()?);
-    parts.next().is_none().then_some(found)
+/// The upstream version a build is made from, then this fork's count of builds on it:
+/// `0.25.1-kayzel.3`. The first two were named `private`. Upstream's own `0.25.1` counts as 0,
+/// since every build of the fork comes after the version it is made from.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Version {
+    upstream: [u64; 3],
+    build: u64,
+}
+
+const OURS: &str = "kayzel.";
+
+fn version(text: &str) -> Option<Version> {
+    let number = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse::<u64>().ok())?
+    };
+    let (upstream, build) = match text.split_once('-') {
+        Some((upstream, suffix)) => {
+            let count = suffix
+                .strip_prefix(OURS)
+                .or_else(|| suffix.strip_prefix("private."))?;
+            (upstream, number(count).filter(|&n| n > 0)?)
+        }
+        None => (text, 0),
+    };
+    let mut parts = upstream.split('.').map(number);
+    let upstream = [parts.next()??, parts.next()??, parts.next()??];
+    parts
+        .next()
+        .is_none()
+        .then_some(Version { upstream, build })
+}
+
+/// The version of one of this fork's releases; upstream's give `None`.
+fn own_version(text: &str) -> Option<Version> {
+    text.split_once('-')?.1.starts_with(OURS).then_some(())?;
+    version(text)
 }
 
 fn newer(candidate: &str, current: &str) -> bool {
-    matches!((version(candidate), version(current)), (Some(a), Some(b)) if a > b)
+    matches!((own_version(candidate), version(current)), (Some(a), Some(b)) if a > b)
 }
 
-#[derive(Deserialize)]
-struct GitHubRelease {
-    tag_name: String,
-    html_url: String,
-    assets: Vec<Asset>,
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Record {
+    version: String,
+    notes: String,
+    artifacts: Vec<Artifact>,
 }
 
-fn release_from(found: GitHubRelease, platform: Platform) -> Option<Release> {
-    let (major, minor, patch) = version(&found.tag_name)?;
-    let version = format!("{major}.{minor}.{patch}");
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Artifact {
+    platform: String,
+    kind: String,
+    file: String,
+    url: String,
+    size: u64,
+    sha256: String,
+}
+
+/// The release in `record`, when it has a file for this computer. The file has to be on the
+/// feed itself, so it comes over HTTPS as the feed does.
+fn release_from(record: Record, feed: &str, platform: Platform) -> Result<Option<Release>, String> {
+    if record.version.is_empty() || record.artifacts.is_empty() {
+        return Ok(None);
+    }
+    let version = record.version;
+    if own_version(&version).is_none() {
+        return Err(format!("{version} isn't one of this fork's versions"));
+    }
+    let key = platform.feed_key();
+    let Some(found) = record
+        .artifacts
+        .into_iter()
+        .find(|a| (a.platform.as_str(), a.kind.as_str()) == key)
+    else {
+        return Ok(None);
+    };
     let file = platform.asset_name(&version);
-    let asset = found.assets.into_iter().find(|a| a.name == file);
-    Some(Release {
+    let hex = found.sha256.len() == 64 && found.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+    if found.file != file || found.url != format!("{feed}/{version}/{file}") {
+        return Err(format!("{} isn't where {file} should be", found.url));
+    }
+    if !hex || found.size == 0 {
+        return Err(format!("{file} has no checksum or size"));
+    }
+    Ok(Some(Release {
         version,
-        page: found.html_url,
-        download: asset.as_ref().map(|a| a.browser_download_url.clone()),
-        file: asset.as_ref().map(|a| a.name.clone()),
-        digest: asset.and_then(|a| a.digest),
-    })
+        notes: record.notes,
+        file,
+        url: found.url,
+        size: found.size,
+        sha256: found.sha256,
+    }))
 }
 
-pub async fn latest(
-    http: &reqwest::Client,
-    url: &str,
-    platform: Platform,
-) -> Result<Release, String> {
-    let found: GitHubRelease = http
-        .get(url)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+#[derive(Debug, PartialEq, Eq)]
+pub enum Problem {
+    Unreachable(String),
+    Unreadable(String),
+}
+
+/// Asks the feed for the newest release. `None` when it has none for this computer.
+pub async fn latest(feed: &str, platform: Platform) -> Result<Option<Release>, Problem> {
+    let unreachable = |e: reqwest::Error| Problem::Unreachable(e.to_string());
+    let response = client(feed)
+        .map_err(unreachable)?
+        .get(format!("{feed}/stable/release.json"))
         .send()
         .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| e.to_string())?
-        .json()
-        .await
-        .map_err(|e| e.to_string())?;
-    let tag = found.tag_name.clone();
-    release_from(found, platform).ok_or_else(|| format!("{tag} isn't a version"))
+        .map_err(unreachable)?;
+    match response.status().as_u16() {
+        200 => {}
+        204 | 404 => return Ok(None),
+        other => return Err(Problem::Unreachable(format!("HTTP {other}"))),
+    }
+    let body = response.bytes().await.map_err(unreachable)?;
+    if body.trim_ascii().is_empty() {
+        return Ok(None);
+    }
+    let record: Option<Record> =
+        serde_json::from_slice(&body).map_err(|e| Problem::Unreadable(e.to_string()))?;
+    release_from(record.unwrap_or_default(), feed, platform).map_err(Problem::Unreadable)
+}
+
+/// For the feed and its files: HTTPS only, and never sent on to another address.
+pub fn client(url: &str) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("Romp/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .https_only(!(cfg!(debug_assertions) && url.starts_with("http://")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The feed of the test running on this thread; without one, nothing answers.
+    pub static TEST_FEED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Where releases come from. Development builds can use another feed, to try an update.
+pub fn feed() -> String {
+    #[cfg(test)]
+    return TEST_FEED.with_borrow(|feed| match feed.as_str() {
+        "" => "http://localhost:9".into(),
+        feed => feed.into(),
+    });
+    #[cfg(all(debug_assertions, not(test)))]
+    if let Ok(feed) = std::env::var("ROMP_UPDATE_FEED") {
+        return feed;
+    }
+    #[cfg(not(test))]
+    FEED.into()
 }
 
 /// This build's version. Development builds can pretend to be another, to try the update check.
@@ -204,119 +311,164 @@ pub fn homebrew() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
 
     const DAY: i64 = 24 * 60 * 60;
-
-    fn github(tag: &str, names: &[&str]) -> GitHubRelease {
-        GitHubRelease {
-            tag_name: tag.into(),
-            html_url: format!("https://github.com/RompEmu/RomP/releases/tag/{tag}"),
-            assets: names
-                .iter()
-                .map(|name| Asset {
-                    name: (*name).into(),
-                    browser_download_url: format!("https://example.com/{name}"),
-                    digest: None,
-                })
-                .collect(),
-        }
-    }
-
-    const ALL_FILES: [&str; 12] = [
-        "RomP-0.13.1-linux-x86_64.tar.gz",
-        "RomP-0.13.1-linux-x86_64.tar.gz.sha512",
-        "RomP-0.13.1-macos-arm64.zip",
-        "RomP-0.13.1-macos-arm64.zip.sha512",
-        "RomP-0.13.1-windows-x86_64.zip",
-        "RomP-0.13.1-windows-x86_64.zip.sha512",
-        "RomP-0.13.1-x86_64.AppImage",
-        "RomP-0.13.1-x86_64.AppImage.sha512",
-        "RomP-0.13.1-x86_64.deb",
-        "RomP-0.13.1-x86_64.deb.sha512",
-        "RomP-0.13.1-x86_64.rpm",
-        "RomP-0.13.1-x86_64.rpm.sha512",
-    ];
+    const NEXT: &str = "0.25.1-kayzel.4";
 
     fn release(version: &str) -> Release {
+        let file = Platform::Windows.asset_name(version);
         Release {
             version: version.into(),
-            page: format!("https://github.com/RompEmu/RomP/releases/tag/v{version}"),
-            download: None,
-            file: None,
-            digest: None,
+            notes: "- New".into(),
+            url: format!("{FEED}/{version}/{file}"),
+            file,
+            size: 9,
+            sha256: "ab".repeat(32),
         }
     }
 
-    #[test]
-    fn versions_parse_with_or_without_a_v() {
-        assert_eq!(version("v0.13.1"), Some((0, 13, 1)));
-        assert_eq!(version("0.13.1"), Some((0, 13, 1)));
-        assert_eq!(version("v1.0.0-beta.1"), None);
-        assert_eq!(version("v1.0"), None);
-        assert_eq!(version("nightly"), None);
-    }
-
-    #[test]
-    fn versions_compare_by_number_not_text() {
-        assert!(newer("0.13.10", "0.13.9"));
-        assert!(newer("v0.14.0", "0.13.1"));
-        assert!(newer("1.0.0", "0.99.99"));
-        assert!(!newer("0.13.1", "0.13.1"));
-        assert!(!newer("0.13.0", "0.13.1"));
-        assert!(!newer("garbage", "0.13.1"));
-    }
-
-    #[test]
-    fn each_platform_gets_its_own_download() {
-        let pick = |platform| {
-            release_from(github("v0.13.1", &ALL_FILES), platform)
-                .unwrap()
-                .download
-                .unwrap()
+    /// The shape `stable/release.json` has on the release server.
+    fn record(feed: &str, version: &str) -> serde_json::Value {
+        let artifact = |platform: Platform| {
+            let file = platform.asset_name(version);
+            let (key, kind) = platform.feed_key();
+            json!({"platform": key, "kind": kind, "file": file, "size": 9,
+                "sha256": "ab".repeat(32), "url": format!("{feed}/{version}/{file}")})
         };
-        assert!(pick(Platform::MacOs).ends_with("/RomP-0.13.1-macos-arm64.zip"));
-        assert!(pick(Platform::Windows).ends_with("/RomP-0.13.1-windows-x86_64.zip"));
-        assert!(pick(Platform::AppImage).ends_with("/RomP-0.13.1-x86_64.AppImage"));
-        assert!(pick(Platform::Linux).ends_with("/RomP-0.13.1-linux-x86_64.tar.gz"));
-        assert!(pick(Platform::Deb).ends_with("/RomP-0.13.1-x86_64.deb"));
-        assert!(pick(Platform::Rpm).ends_with("/RomP-0.13.1-x86_64.rpm"));
+        json!({
+            "version": version, "date": "2026-12-26T20:25:22.795Z", "notes": "- New",
+            "artifacts": [
+                artifact(Platform::Windows), artifact(Platform::Linux), artifact(Platform::AppImage),
+                artifact(Platform::Deb), artifact(Platform::Rpm), artifact(Platform::MacOs),
+            ],
+        })
+    }
+
+    fn read(value: serde_json::Value, platform: Platform) -> Result<Option<Release>, String> {
+        release_from(serde_json::from_value(value).unwrap(), FEED, platform)
     }
 
     #[test]
-    fn a_release_names_its_file_and_githubs_checksum() {
-        let mut found = github("v0.13.1", &ALL_FILES);
-        for asset in &mut found.assets {
-            asset.digest = Some(format!("sha256:{}", asset.name.len()));
+    fn updates_come_from_this_forks_https_feed() {
+        assert_eq!(FEED, "https://releases.kayzel.com/romp");
+        let source = include_str!("updates.rs");
+        let upstream = ["Romp", "Emu"].concat();
+        assert!(!source.contains(&upstream) && !source.contains(&["api.git", "hub"].concat()));
+    }
+
+    #[test]
+    fn versions_name_the_upstream_version_and_the_forks_build() {
+        let is =
+            |text, upstream, build| assert_eq!(version(text), Some(Version { upstream, build }));
+        is("0.25.1-kayzel.3", [0, 25, 1], 3);
+        is("0.25.1-private.2", [0, 25, 1], 2);
+        is("0.25.1", [0, 25, 1], 0);
+        for bad in [
+            "",
+            "0.25",
+            "0.25.1.2",
+            "v0.25.1",
+            "0.25.1-kayzel",
+            "0.25.1-kayzel.",
+            "0.25.1-kayzel.0",
+            "0.25.1-kayzel.3.1",
+            "0.25.1-kayzel.+3",
+            "0.25.1-beta.1",
+            "0.25.-kayzel.1",
+            "nightly",
+        ] {
+            assert_eq!(version(bad), None, "{bad}");
         }
-        let release = release_from(found, Platform::Windows).unwrap();
-        assert_eq!(
-            release.file.as_deref(),
-            Some("RomP-0.13.1-windows-x86_64.zip")
-        );
-        assert_eq!(release.digest.as_deref(), Some("sha256:30"));
     }
 
     #[test]
-    fn a_release_saved_before_files_were_kept_still_loads() {
-        let saved = r#"{"checked_at":1,"latest":{"version":"0.14.0","page":"p","download":"d"}}"#;
-        let state = State::from_json(Some(saved));
-        let latest = state.latest.unwrap();
-        assert_eq!(latest.download.as_deref(), Some("d"));
-        assert_eq!(latest.file, None);
-        assert_eq!(latest.digest, None);
+    fn versions_sort_by_upstream_then_build() {
+        let order = [
+            "0.25.1",
+            "0.25.1-private.1",
+            "0.25.1-private.2",
+            "0.25.1-kayzel.3",
+            "0.25.1-kayzel.9",
+            "0.25.1-kayzel.10",
+            "0.25.2-kayzel.1",
+            "0.26.0-kayzel.1",
+            "1.0.0-kayzel.1",
+        ];
+        for (i, a) in order.iter().enumerate() {
+            for (j, b) in order.iter().enumerate() {
+                assert_eq!(newer(a, b), i > j && a.contains("kayzel"), "{a} over {b}");
+            }
+        }
     }
 
     #[test]
-    fn only_a_release_with_its_file_and_checksum_installs() {
-        let mut found = release("0.31.0");
-        assert!(!found.installable());
-        found.download = Some("https://example.com/RomP.zip".into());
-        found.file = Some("RomP.zip".into());
-        assert!(!found.installable());
-        found.digest = Some("sha256:ab".into());
-        assert!(found.installable());
-        found.digest = Some("md5:ab".into());
-        assert!(!found.installable());
+    fn an_upstream_release_is_never_an_update() {
+        assert!(!newer("99.0.0", "0.25.1-kayzel.3"));
+        assert!(!newer("99.0.0", "0.25.0"));
+        assert!(!newer("garbage", "0.25.0"));
+        assert!(read(record(FEED, "99.0.0"), Platform::Windows).is_err());
+    }
+
+    #[test]
+    fn a_saved_upstream_release_is_forgotten() {
+        let saved = r#"{"checked_at":1,"latest":{"version":"99.0.0","page":"p","download":"d"}}"#;
+        assert!(State::from_json(Some(saved)).available("0.25.1").is_none());
+        assert_ne!(STATE_KEY, "updates");
+    }
+
+    #[test]
+    fn each_platform_gets_its_own_file() {
+        for (platform, end) in [
+            (Platform::MacOs, "macos-arm64.zip"),
+            (Platform::Windows, "windows-x86_64.zip"),
+            (Platform::AppImage, "x86_64.AppImage"),
+            (Platform::Linux, "linux-x86_64.tar.gz"),
+            (Platform::Deb, "x86_64.deb"),
+            (Platform::Rpm, "x86_64.rpm"),
+        ] {
+            let found = read(record(FEED, NEXT), platform).unwrap().unwrap();
+            assert_eq!(found.file, format!("RomP-{NEXT}-{end}"));
+            assert_eq!(found.url, format!("{FEED}/{NEXT}/{}", found.file));
+        }
+        let mut windows_only = record(FEED, NEXT);
+        windows_only["artifacts"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        assert_eq!(read(windows_only, Platform::Linux), Ok(None));
+    }
+
+    #[test]
+    fn a_file_without_a_checksum_or_away_from_the_feed_is_refused() {
+        for (field, bad) in [
+            (
+                "url",
+                json!(format!(
+                    "http://releases.kayzel.com/romp/{NEXT}/RomP-{NEXT}-windows-x86_64.zip"
+                )),
+            ),
+            (
+                "url",
+                json!(format!(
+                    "https://example.com/{NEXT}/RomP-{NEXT}-windows-x86_64.zip"
+                )),
+            ),
+            (
+                "url",
+                json!(format!("{FEED}/../other/RomP-{NEXT}-windows-x86_64.zip")),
+            ),
+            ("file", json!("../romp.exe")),
+            ("sha256", json!("ab")),
+            ("sha256", json!("zz".repeat(32))),
+            ("sha256", serde_json::Value::String(String::new())),
+            ("size", json!(0)),
+        ] {
+            let mut value = record(FEED, NEXT);
+            value["artifacts"][0][field] = bad.clone();
+            assert!(read(value, Platform::Windows).is_err(), "{field} {bad}");
+        }
     }
 
     #[test]
@@ -368,25 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn a_release_without_this_computers_file_still_links_its_page() {
-        let found = release_from(github("v0.14.0", &[]), Platform::MacOs).unwrap();
-        assert_eq!(found.version, "0.14.0");
-        assert_eq!(
-            found.page,
-            "https://github.com/RompEmu/RomP/releases/tag/v0.14.0"
-        );
-        assert_eq!(found.download, None);
-    }
-
-    #[test]
-    fn a_tag_that_isnt_a_version_is_no_release() {
-        assert_eq!(
-            release_from(github("nightly", &ALL_FILES), Platform::Linux),
-            None
-        );
-    }
-
-    #[test]
     fn checks_at_most_once_a_day() {
         let state = State {
             checked_at: 1_000_000,
@@ -401,37 +534,26 @@ mod tests {
     #[test]
     fn offers_only_a_newer_release_that_wasnt_skipped() {
         let mut state = State {
-            latest: Some(release("0.14.0")),
+            latest: Some(release(NEXT)),
             ..State::default()
         };
-        assert_eq!(state.offer("0.13.1"), Some(&release("0.14.0")));
-        assert_eq!(state.offer("0.14.0"), None);
-        assert_eq!(state.offer("0.15.0"), None);
-        state.skipped = Some("0.14.0".into());
-        assert_eq!(state.offer("0.13.1"), None);
-        assert_eq!(state.available("0.13.1"), Some(&release("0.14.0")));
-        assert_eq!(state.available("0.14.0"), None);
-        state.latest = Some(release("0.14.1"));
-        assert_eq!(state.offer("0.13.1"), Some(&release("0.14.1")));
-    }
-
-    #[test]
-    fn a_private_build_cannot_install_or_offer_an_upstream_release() {
-        let state = State {
-            latest: Some(release("99.0.0")),
-            ..State::default()
-        };
-        let private = "0.25.1-private.2";
-        assert!(state.available(private).is_none());
-        assert!(state.offer(private).is_none());
+        assert_eq!(state.offer("0.25.1-kayzel.3"), Some(&release(NEXT)));
+        assert_eq!(state.offer("0.25.1-private.2"), Some(&release(NEXT)));
+        assert_eq!(state.offer(NEXT), None);
+        assert_eq!(state.offer("0.26.0-kayzel.1"), None);
+        state.skipped = Some(NEXT.into());
+        assert_eq!(state.offer("0.25.1-kayzel.3"), None);
+        assert_eq!(state.available("0.25.1-kayzel.3"), Some(&release(NEXT)));
+        state.latest = Some(release("0.25.1-kayzel.5"));
+        assert!(state.offer("0.25.1-kayzel.3").is_some());
     }
 
     #[test]
     fn state_round_trips_and_bad_json_starts_over() {
         let state = State {
             checked_at: 42,
-            latest: Some(release("0.14.0")),
-            skipped: Some("0.13.9".into()),
+            latest: Some(release(NEXT)),
+            skipped: Some("0.25.1-kayzel.3".into()),
         };
         assert_eq!(State::from_json(Some(&state.to_json())), state);
         assert_eq!(State::from_json(Some("{oops")), State::default());
@@ -439,55 +561,73 @@ mod tests {
     }
 
     #[test]
-    fn this_build_reports_its_own_version() {
+    fn this_build_is_one_of_the_forks_versions() {
         assert_eq!(current_version(), env!("CARGO_PKG_VERSION"));
+        assert!(own_version(&current_version()).is_some());
+    }
+
+    async fn answer(template: ResponseTemplate) -> (MockServer, Result<Option<Release>, Problem>) {
+        let server = MockServer::start().await;
+        Mock::given(path("/stable/release.json"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        let found = latest(&server.uri(), Platform::Windows).await;
+        (server, found)
     }
 
     #[tokio::test]
-    async fn reads_githubs_latest_release() {
-        use wiremock::matchers::{header, method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+    async fn reads_the_feeds_newest_release() {
         let server = MockServer::start().await;
-        let body = serde_json::json!({
-            "tag_name": "v0.13.1",
-            "html_url": "https://github.com/RompEmu/RomP/releases/tag/v0.13.1",
-            "prerelease": false,
-            "draft": false,
-            "assets": ALL_FILES.iter().map(|name| serde_json::json!({
-                "name": name,
-                "browser_download_url": format!("https://github.com/RompEmu/RomP/releases/download/v0.13.1/{name}"),
-                "digest": "sha256:00",
-            })).collect::<Vec<_>>(),
-        });
-        Mock::given(method("GET"))
-            .and(path("/latest"))
-            .and(header("accept", "application/vnd.github+json"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        Mock::given(path("/stable/release.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(record(&server.uri(), NEXT)))
             .mount(&server)
             .await;
-        let found = latest(
-            &reqwest::Client::new(),
-            &format!("{}/latest", server.uri()),
-            Platform::Windows,
-        )
-        .await
-        .unwrap();
-        assert_eq!(found.version, "0.13.1");
-        assert_eq!(
-            found.download.as_deref(),
-            Some("https://github.com/RompEmu/RomP/releases/download/v0.13.1/RomP-0.13.1-windows-x86_64.zip")
-        );
+        let found = latest(&server.uri(), Platform::Windows)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.version, NEXT);
+        assert_eq!(found.notes, "- New");
+        assert_eq!(found.size, 9);
     }
 
     #[tokio::test]
-    async fn a_failed_request_is_an_error() {
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-        let server = MockServer::start().await;
-        Mock::given(wiremock::matchers::any())
-            .respond_with(ResponseTemplate::new(403))
-            .mount(&server)
-            .await;
-        let result = latest(&reqwest::Client::new(), &server.uri(), Platform::Linux).await;
-        assert!(result.is_err());
+    async fn a_feed_with_nothing_in_it_has_no_release() {
+        let ok = || ResponseTemplate::new(200);
+        for (what, template) in [
+            (
+                "404",
+                ResponseTemplate::new(404).set_body_string("Not found"),
+            ),
+            ("204", ResponseTemplate::new(204)),
+            ("no body", ok()),
+            ("null", ok().set_body_string("null")),
+            ("{}", ok().set_body_string("{}")),
+            (
+                "no files",
+                ok().set_body_json(json!({"version": NEXT, "artifacts": []})),
+            ),
+        ] {
+            assert_eq!(answer(template).await.1, Ok(None), "{what}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_answer_and_no_answer_are_told_apart() {
+        let html = ResponseTemplate::new(200).set_body_string("<html>");
+        assert!(matches!(answer(html).await.1, Err(Problem::Unreadable(_))));
+        let down = ResponseTemplate::new(503);
+        assert!(matches!(answer(down).await.1, Err(Problem::Unreachable(_))));
+        let gone = latest("http://localhost:9", Platform::Windows).await;
+        assert!(matches!(gone, Err(Problem::Unreachable(_))));
+    }
+
+    #[tokio::test]
+    async fn the_feed_cannot_send_romp_elsewhere() {
+        let other = MockServer::start().await;
+        let away = ResponseTemplate::new(302).insert_header("location", other.uri().as_str());
+        assert!(answer(away).await.1.is_err());
+        assert!(other.received_requests().await.unwrap().is_empty());
     }
 }

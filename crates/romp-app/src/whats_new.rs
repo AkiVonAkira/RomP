@@ -11,21 +11,41 @@ pub struct Section {
 /// One version's sections of the changelog, such as Added and Fixed, as plain text.
 pub fn notes(changelog: &str, version: &str) -> Vec<Section> {
     let heading = format!("## [{version}]");
-    let mut lines = changelog
+    sections(
+        changelog
+            .lines()
+            .skip_while(|line| !line.starts_with(&heading))
+            .skip(1)
+            .take_while(|line| !line.starts_with("## ") && !line.starts_with('[')),
+    )
+}
+
+/// Each released version in the changelog with its sections, newest first.
+pub fn every_version(changelog: &str) -> Vec<(String, Vec<Section>)> {
+    changelog
         .lines()
-        .skip_while(|line| !line.starts_with(&heading))
-        .skip(1);
+        .filter_map(|line| line.strip_prefix("## [")?.split(']').next())
+        .map(|version| (version.to_string(), notes(changelog, version)))
+        .filter(|(version, sections)| version != "Unreleased" && !sections.is_empty())
+        .collect()
+}
+
+/// The sections in a release's notes. Items before the first heading get one without a title.
+pub fn sections<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Section> {
     let mut sections: Vec<Section> = Vec::new();
-    for line in lines.by_ref() {
-        if line.starts_with("## ") || line.starts_with('[') {
-            break;
-        }
+    for line in lines {
         if let Some(title) = line.strip_prefix("### ") {
             sections.push(Section {
                 title: title.trim().to_string(),
                 items: Vec::new(),
             });
         } else if let Some(item) = line.strip_prefix("- ") {
+            if sections.is_empty() {
+                sections.push(Section {
+                    title: String::new(),
+                    items: Vec::new(),
+                });
+            }
             if let Some(section) = sections.last_mut() {
                 section.items.push(item.trim().to_string());
             }
@@ -102,7 +122,7 @@ Intro.
 
 - Older news.
 
-[Unreleased]: https://github.com/RompEmu/RomP/compare/v0.20.0...HEAD
+[Unreleased]: https://example.com/compare/v0.20.0...HEAD
 ";
 
     #[test]
@@ -121,6 +141,23 @@ Intro.
             notes[1].items,
             ["A held mouse button no longer stays held."]
         );
+    }
+
+    #[test]
+    fn a_releases_notes_need_no_heading() {
+        let notes = sections("- One.\n- **Two**.\n\n### Fixed\n\n- Three.\n".lines());
+        assert_eq!(notes[0].title, "");
+        assert_eq!(notes[0].items, ["One.", "Two."]);
+        assert_eq!(notes[1].title, "Fixed");
+        assert!(sections("".lines()).is_empty());
+    }
+
+    #[test]
+    fn every_released_version_is_listed_newest_first() {
+        let all = every_version(LOG);
+        let versions: Vec<&str> = all.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(versions, ["0.20.0", "0.19.0"]);
+        assert_eq!(all[1].1[0].items, ["Older news."]);
     }
 
     #[test]

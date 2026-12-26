@@ -1,5 +1,5 @@
 use super::Controller;
-use crate::whats_new::{due, notes, CHANGELOG, VERSION};
+use crate::whats_new::{due, every_version, notes, Section, CHANGELOG, VERSION};
 use crate::NoteSection;
 use slint::{ModelRc, SharedString, VecModel};
 use tr::tr;
@@ -21,8 +21,26 @@ fn heading(title: &str) -> String {
 impl Controller {
     /// Opens this version's notes, from the About window or by themselves after an update.
     pub(super) fn show_whats_new(&self) {
+        self.show_notes(VERSION, notes(CHANGELOG, VERSION));
+    }
+
+    /// Opens the notes of every version up to this one.
+    pub(super) fn show_changelog(&self) {
+        let versions = every_version(CHANGELOG)
+            .into_iter()
+            .flat_map(|(version, sections)| {
+                sections.into_iter().map(move |section| Section {
+                    title: format!("{version} · {}", heading(&section.title)),
+                    items: section.items,
+                })
+            })
+            .collect();
+        self.show_notes("", versions);
+    }
+
+    pub(super) fn show_notes(&self, version: &str, sections: Vec<Section>) {
         let Some(ui) = self.ui() else { return };
-        let sections: Vec<NoteSection> = notes(CHANGELOG, VERSION)
+        let sections: Vec<NoteSection> = sections
             .into_iter()
             .map(|section| NoteSection {
                 title: heading(&section.title).into(),
@@ -35,7 +53,7 @@ impl Controller {
                 )),
             })
             .collect();
-        ui.set_whats_new_version(VERSION.into());
+        ui.set_whats_new_version(version.into());
         ui.set_whats_new_notes(ModelRc::new(VecModel::from(sections)));
         ui.set_whats_new_after_updates(self.prefs.get().whats_new);
         ui.set_whats_new_open(true);

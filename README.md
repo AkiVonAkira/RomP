@@ -25,7 +25,11 @@ A [RomM](https://romm.app) server, version 5.0 or newer. RomM is a program you h
 
 ## Install
 
-Get the [latest release](https://github.com/RompEmu/RomP/releases/latest), or the [nightly build](https://github.com/RompEmu/RomP/releases/tag/nightly) for the newest changes.
+This is Kayzel's version of [RomP](https://github.com/RompEmu/RomP), with its own releases. A version such as `0.25.1-kayzel.3` is the original 0.25.1 with Kayzel's changes, build 3. It updates itself from `releases.kayzel.com/romp` and never from the original's releases.
+
+**Coming from 0.25.1-private.1 or 0.25.1-private.2?** Those can't update themselves. Once, quit RomP, unzip the new version to a new folder and start `romp.exe` there. Your library, saves and settings are in `%LOCALAPPDATA%\Romp`, so they stay. Later versions update from inside RomP.
+
+For the original RomP, get its [latest release](https://github.com/RompEmu/RomP/releases/latest), or the [nightly build](https://github.com/RompEmu/RomP/releases/tag/nightly) for the newest changes.
 
 - **macOS:** download the release, or install it with [Homebrew](https://brew.sh): `brew install --cask rompemu/tap/romp`. Releases are signed and notarized by Apple. Nightly builds aren't: the first time, right-click RomP and choose Open.
 - **Windows:** download and unzip the release. Builds aren't signed yet: the first time, choose More info, then Run anyway.
