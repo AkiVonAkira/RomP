@@ -1,2 +1,6 @@
 [registry]
 global-min-publish-age = "7 days"
+
+[target.x86_64-pc-windows-gnu]
+# cubeb's WASAPI backend needs GUID_NULL from uuid. Keep the MinGW runtimes inside the ZIP's executables.
+rustflags = ["-C", "link-arg=-static", "-C", "link-arg=-lstdc++", "-C", "link-arg=-luuid"]
