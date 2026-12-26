@@ -901,6 +901,10 @@ impl Controller {
             );
             return;
         }
+        if self.choosing_save(&detail) {
+            self.says_saves_apart(&detail);
+            return;
+        }
         let Some(rom) = downloaded_path(&detail) else {
             return;
         };
@@ -938,6 +942,9 @@ impl Controller {
             );
             return;
         }
+        let Some(game) = self.game_saves_for(&detail, core) else {
+            return;
+        };
         self.requested_slot.set(slot);
         self.install_starting.set(install);
         self.preparing.set(true);
@@ -961,7 +968,6 @@ impl Controller {
         let id = detail.id;
         let known = self.channels.get();
         let sync = self.sync_device().filter(|_| !offline).map(|device| {
-            let game = self.game_saves_for(&detail, core);
             let version = self.shared.store.lock().unwrap().get(&version_key(&game));
             (device, game, version)
         });
@@ -1663,7 +1669,9 @@ impl Controller {
     ) {
         self.preparing.set(false);
         self.show_update();
-        let saves = self.game_saves_for(&detail, core);
+        let Some(saves) = self.game_saves_for(&detail, core) else {
+            return;
+        };
         let ready = {
             let mut store = self.shared.store.lock().unwrap();
             crate::saves::begin_play(&mut store, &saves)
@@ -2083,7 +2091,7 @@ impl Controller {
         if let Some(detail) = playing {
             let id = detail.id;
             let game = core
-                .map(|core| self.game_saves_for(&detail, core))
+                .and_then(|core| self.game_saves_for(&detail, core))
                 .or(outside);
             let trusted = game.as_ref().is_none_or(|game| self.trusted(game, ending));
             if let Some(game) = &game {
@@ -2270,7 +2278,7 @@ mod tests {
             c.open_game(1);
             let detail = c.current_game().unwrap();
             let core = crate::cores::core_for_platform("snes").unwrap();
-            let game = c.game_saves_for(&detail, core);
+            let game = c.game_saves_for(&detail, core).unwrap();
             let mut store = c.shared.store.lock().unwrap();
             store.set_in_game_save_record(1, game.record_variant(), "synced", 1);
             drop(store);

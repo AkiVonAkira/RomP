@@ -426,90 +426,87 @@ fn folder_name(variant: &str, windows: bool) -> String {
     }
 }
 
-/// Moves the saves of a file that `variant_of` now gives a mark into the folder it now has. Where
-/// letter case makes no difference the old folder is the first file's too, and stays its.
-pub fn adopt_unmarked(base: &Path, file: &str, variant: &str) {
+fn adopt_unmarked(base: &Path, file: &str, variant: &str) -> io::Result<()> {
     let plain = plain_variant(file);
-    if crate::swap::ANY_CASE || plain == variant {
-        return;
-    }
-    let (from, to) = (variant_dir(base, &plain), variant_dir(base, variant));
-    if from.is_dir() && !to.exists() {
-        if let Err(e) = std::fs::rename(&from, &to) {
-            tracing::warn!("moving {} to {}: {e}", from.display(), to.display());
+    if plain != variant {
+        let (from, to) = (variant_dir(base, &plain), variant_dir(base, variant));
+        if from.is_dir()
+            && !to.try_exists()?
+            && file_owner(&from)?.map_or(!crate::swap::ANY_CASE, |name| name == file)
+        {
+            crate::swap::rename(&from, &to)?;
         }
+    }
+    Ok(())
+}
+
+const FILE_OF: &str = ".romp-file";
+
+fn file_owner(folder: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(folder.join(FILE_OF)) {
+        Ok(name) => Ok(Some(name)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
-/// Names the file whose saves a folder holds, where several of a game's files have one name.
-const FILE_OF: &str = ".romp-file";
+fn note_file(folder: &Path, file: &str) -> io::Result<()> {
+    if file_owner(folder)?.is_none() {
+        replace_file(&folder.join(FILE_OF), file.as_bytes())?;
+    }
+    if file_owner(folder)?.as_deref() != Some(file) {
+        return Err(io::Error::other(
+            "this save folder belongs to another game file",
+        ));
+    }
+    Ok(())
+}
 
-/// `variant_of`, and a mark for all but one of the files with exactly the same name, in
-/// different folders of a game. They shared one folder of saves before, so each other file gets
-/// a copy of it once: nothing says whose they are, and an older RomP still finds them there.
-pub fn file_variant(base: &Path, file: &str, files: &[String]) -> String {
-    let shared = variant_of(file, files);
-    adopt_unmarked(base, file, &shared);
-    // The same on every computer, whatever separates its folders.
+pub fn file_variant(base: &Path, file: &str, files: &[String]) -> io::Result<String> {
+    let _lock = crate::accounts::lock(base)?;
     let known = |file: &str| file.replace('\\', "/");
+    let file = known(file);
+    let shared = variant_of(&file, files);
     let marked = |file: &str| {
         let mark = crate::paths::fnv1a(file.as_bytes()) as u32;
         format!("{shared} ({mark:08x})")
     };
-    let mut alike: Vec<String> = files
-        .iter()
-        .filter(|other| plain_variant(other) == plain_variant(file))
-        .map(|other| known(other))
-        .collect();
-    alike.sort();
-    alike.dedup();
-    let file = known(file);
+    adopt_unmarked(base, &file, &shared)?;
     let folder = variant_dir(base, &shared);
-    let owner = std::fs::read_to_string(folder.join(FILE_OF)).ok();
-    if alike.len() < 2 {
-        if owner.as_ref() != Some(&file) {
-            if variant_dir(base, &marked(&file)).is_dir() {
-                return marked(&file);
-            }
-            if folder.is_dir() {
-                note_file(&folder, &file);
+    let own = marked(&file);
+    let separate = variant_dir(base, &own);
+    let owner = file_owner(&folder)?;
+    let chosen = if owner.as_ref() == Some(&file) {
+        shared
+    } else if owner.is_some() || separate.try_exists()? {
+        own
+    } else {
+        let mut alike: Vec<_> = files
+            .iter()
+            .map(|f| known(f))
+            .filter(|f| plain_variant(f) == plain_variant(&file))
+            .chain(std::iter::once(file.clone()))
+            .collect();
+        alike.sort();
+        alike.dedup();
+        let first = &alike[0];
+        // Publish the original's marker last. A retry completes any missing copies first.
+        if folder.is_dir() {
+            for other in &alike[1..] {
+                let to = variant_dir(base, &marked(other));
+                copy_saves(&folder, &to)?;
+                note_file(&to, other)?;
             }
         }
-        return shared;
-    }
-    let owner = match owner {
-        Some(owner) if alike.contains(&owner) => owner,
-        gone => {
-            let own = |file: &String| variant_dir(base, &marked(file)).is_dir();
-            let Some(first) = alike.iter().position(|file| !own(file)) else {
-                return marked(&file);
-            };
-            let first = alike.remove(first);
-            if gone.is_none() && folder.is_dir() {
-                for other in &alike {
-                    if let Err(e) = copy_saves(&folder, &variant_dir(base, &marked(other))) {
-                        tracing::warn!("giving {other} saves of its own: {e}");
-                        return shared;
-                    }
-                }
-            }
-            note_file(&folder, &first);
-            first
+        note_file(&folder, first)?;
+        if *first == file {
+            shared
+        } else {
+            own
         }
     };
-    if owner == file {
-        shared
-    } else {
-        marked(&file)
-    }
-}
-
-fn note_file(folder: &Path, file: &str) {
-    let noted = romp_proto::save_file::create_dirs(folder)
-        .and_then(|()| replace_file(&folder.join(FILE_OF), file.as_bytes()));
-    if let Err(e) = noted {
-        tracing::warn!("noting whose saves {} has: {e}", folder.display());
-    }
+    note_file(&variant_dir(base, &chosen), &file)?;
+    Ok(chosen)
 }
 
 /// Copies a folder of saves whole or not at all, and never over another. Backups stay behind.
@@ -539,9 +536,7 @@ fn copy_saves(from: &Path, to: &Path) -> io::Result<()> {
     }
     let _held = hold();
     crate::swap::recover(from)?;
-    let mut part = to.as_os_str().to_os_string();
-    part.push(".romp-part");
-    let part = PathBuf::from(part);
+    let part = to.with_file_name(".romp-split-part");
     if part.exists() {
         std::fs::remove_dir_all(&part)?;
     }
@@ -568,6 +563,15 @@ fn cut_short(game: &GameSaves) -> io::Result<bool> {
     game.dir.join(PLAYING).try_exists()
 }
 
+fn remember_saves(game: &GameSaves, playing: bool) -> io::Result<()> {
+    if let Some(folder) = game.folder.as_ref().filter(|_| game.emulator == "lichii") {
+        for path in folder.paths() {
+            crate::accounts::remember(path, playing)?;
+        }
+    }
+    crate::accounts::remember(&game.dir, playing)
+}
+
 /// Makes a game's saves ready for its emulator. A game must not start when this fails: its save
 /// may still be half replaced. Makes the folder the in-game save goes in too, as ARMSX2 won't
 /// make its memory card's: the game then finds no card inserted, and has nothing to save to.
@@ -578,6 +582,7 @@ pub fn begin_play(store: &mut Store, game: &GameSaves) -> io::Result<()> {
     if let Some(folder) = game.sram_path().parent() {
         std::fs::create_dir_all(folder)?;
     }
+    remember_saves(game, true)?;
     if crate::session::Ending::CutShort.trusts(game) {
         return Ok(());
     }
@@ -586,6 +591,9 @@ pub fn begin_play(store: &mut Store, game: &GameSaves) -> io::Result<()> {
 
 /// The emulator finished its saves, or never started.
 pub fn end_play(game: &GameSaves) {
+    if let Err(e) = remember_saves(game, false) {
+        tracing::warn!("recording saves: {e}");
+    }
     if let Err(e) = crate::swap::remove(&game.dir.join(PLAYING)) {
         tracing::warn!("noting that {} ended: {e}", game.title);
     }
@@ -1341,6 +1349,7 @@ pub fn install_download(
         });
     }
     crate::swap::replace(&game.dir, &targets).map_err(io_err)?;
+    remember_saves(game, false).map_err(io_err)?;
     Ok(SramOutcome::Downloaded {
         backup: backup_path,
     })
@@ -1379,7 +1388,8 @@ pub(crate) fn install_state(
         Some(png) => replace_file(&picture_path, &png),
         None => crate::swap::remove(&picture_path),
     }
-    .map_err(io_err)
+    .map_err(io_err)?;
+    remember_saves(game, false).map_err(io_err)
 }
 
 /// What a sync does with a game's in-game save.
@@ -4238,7 +4248,7 @@ mod tests {
         }
 
         fn saved_by(base: &Path, file: &str, files: &[String]) -> PathBuf {
-            variant_dir(base, &file_variant(base, file, files))
+            variant_dir(base, &file_variant(base, file, files).unwrap())
         }
 
         #[test]
@@ -4263,7 +4273,7 @@ mod tests {
                     "on another computer, in another order"
                 );
             }
-            assert_eq!(file_variant(dir.path(), &files[1], &files), "Hack");
+            assert_eq!(file_variant(dir.path(), &files[1], &files).unwrap(), "Hack");
             let left = &files[..1];
             let save = std::fs::read(saved_by(dir.path(), &left[0], left).join(SRAM_FILE));
             assert_eq!(save.unwrap(), b"b/Hack.smc", "the other file is gone");
@@ -4294,7 +4304,7 @@ mod tests {
                 put(&shared, SRAM_FILE, b"played");
                 put(&shared, "savedata/PCSE00286/slot0", b"folder");
                 let (_, hit) = fault::at(step, Kind::Crash, || {
-                    saved_by(dir.path(), &files[1], &files)
+                    file_variant(dir.path(), &files[1], &files)
                 });
                 let folders = files.each_ref().map(|f| saved_by(dir.path(), f, &files));
                 assert_ne!(folders[0], folders[1]);
@@ -4326,7 +4336,7 @@ mod tests {
                 put(&variant_dir(dir.path(), name), SRAM_FILE, name.as_bytes());
             }
             for file in &files {
-                adopt_unmarked(dir.path(), file, &variant_of(file, &files));
+                adopt_unmarked(dir.path(), file, &variant_of(file, &files)).unwrap();
             }
             let save = |file: &String| {
                 let folder = variant_dir(dir.path(), &variant_of(file, &files));
@@ -6586,5 +6596,35 @@ mod tests {
         ids.sort();
         assert_eq!(ids, [7, 9]);
         assert!(games_with_saves(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn regression_case_alias_cannot_replace_a_file_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["Hack.smc", "hack.smc"].map(String::from);
+        let shared = variant_dir(dir.path(), "Hack");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join(FILE_OF), "hack.smc").unwrap();
+        let chosen = file_variant(dir.path(), &files[0], &files).unwrap();
+        assert_ne!(variant_dir(dir.path(), &chosen), shared);
+        assert_eq!(
+            std::fs::read_to_string(shared.join(FILE_OF)).unwrap(),
+            "hack.smc"
+        );
+    }
+
+    #[test]
+    fn regression_no_shared_fallback_on_disk_full() {
+        use crate::swap::fault;
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["a/Hack.smc", "b/Hack.smc"].map(String::from);
+        let shared = variant_dir(dir.path(), "Hack");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join(SRAM_FILE), b"save").unwrap();
+        let (chosen, _) = fault::at(0, fault::Kind::DiskFull, || {
+            file_variant(dir.path(), &files[1], &files)
+        });
+        assert_eq!(chosen.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(shared.join(SRAM_FILE)).unwrap(), b"save");
     }
 }

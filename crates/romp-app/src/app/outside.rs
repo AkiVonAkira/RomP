@@ -48,17 +48,6 @@ pub(super) fn lichii_home(who: Option<&SignIn>) -> std::io::Result<lichii::Home>
         .ok_or_else(|| std::io::Error::other(super::save_sync::unknown_account_text()))
 }
 
-/// The saves of a Switch game that are kept without RomP knowing whose they are.
-pub(super) fn lichii_saves_apart(detail: &GameDetail, who: &SignIn) -> Option<PathBuf> {
-    let first = paths::data_dir().join("lichii");
-    if !lichii::plays(&detail.platform_slug) || !crate::accounts::apart(&first, who) {
-        return None;
-    }
-    let rom = downloaded_path(detail)?;
-    let title = lichii::title_id(&rom.file_name()?.to_string_lossy())?;
-    lichii::Home(first).saves_dir(&title)
-}
-
 fn save_folder(
     who: Option<&SignIn>,
     outside: &Outside,

@@ -225,33 +225,102 @@ fn kept_apart(c: &Controller, ui: &AppWindow, old: &Path) {
     two_games(&mut c.shared.store.lock().unwrap());
     c.game_status(1, String::new());
     c.open_game(1);
-    let status = ui.get_game_status();
+    let status = ui.get_recovery_text();
     assert!(status.contains(&*old.to_string_lossy()), "{status}");
 }
 
 #[test]
-fn an_ordinary_update_keeps_every_save_and_sends_none_again() {
-    let (c, _ui, _dir) = controller();
+fn an_offline_update_claim_and_undo_preserve_both_saves() {
+    let (c, ui, _dir) = controller();
     let old = old_saves(SERVER);
+    let second = old.with_file_name("2");
+    std::fs::create_dir_all(&second).unwrap();
+    std::fs::write(second.join("game.srm"), b"second").unwrap();
     old_settings(&c, true, Some("1"));
-    for _ in 0..2 {
-        c.start();
-        assert_eq!(c.save_dir(1), old);
-        c.signed_in(Ok(user(1, "ada")));
-        assert_eq!(c.save_dir(1), old);
-        assert_eq!(pending(&c), Vec::<i64>::new());
-    }
-    c.sign_out();
-    pair(&c, Some(user(2, "bo")));
+    c.start();
     assert_ne!(c.save_dir(1), old);
-    c.sign_out();
-    pair(&c, Some(user(1, "ada")));
-    assert_eq!(c.save_dir(1), old);
-    assert_eq!(pending(&c), [1]);
+    c.signed_in(Ok(user(1, "ada")));
+    kept_apart(&c, &ui, &old);
+    CONTROLLER.with(|controller| *controller.borrow_mut() = Some(c.clone()));
+    c.wire(&ui);
+    let mine = c.save_dir(1);
+    std::fs::create_dir_all(&mine).unwrap();
+    let file = mine.join("game.srm");
+    std::fs::write(&file, b"new").unwrap();
+    ui.invoke_claim_saves(false, true);
+    assert!(ui.get_recovery_choice());
+    assert_eq!(std::fs::read(&file).unwrap(), b"new");
+    assert_eq!(
+        std::fs::read(c.save_dir(2).join("game.srm")).unwrap(),
+        b"second"
+    );
+    ui.invoke_choose_older(true);
+    assert_eq!(std::fs::read(&file).unwrap(), b"old");
+    std::fs::write(&file, b"more progress").unwrap();
+    ui.invoke_claim_saves(true, true);
+    assert_eq!(std::fs::read(&file).unwrap(), b"new");
+    assert!(!c.save_dir(2).join("game.srm").exists());
+    assert_eq!(
+        std::fs::read(mine.parent().unwrap().join(".romp-recovery/1/2/game.srm")).unwrap(),
+        b"more progress"
+    );
+    assert!(!ui.get_recovery_claimed());
+    ui.invoke_claim_saves(false, false);
+    ui.invoke_choose_older(false);
+    assert!(ui.get_recovery_claimed());
+    assert_eq!(std::fs::read(&file).unwrap(), b"new");
+    assert_eq!(std::fs::read(old.join("game.srm")).unwrap(), b"old");
+    assert!(!c.save_dir(2).join("game.srm").exists());
+    CONTROLLER.with(|controller| controller.borrow_mut().take());
 }
 
 #[test]
-fn after_an_update_while_signed_out_only_the_last_account_gets_the_saves() {
+fn an_online_restart_checks_a_known_backup_before_it_assigns_the_game() {
+    use wiremock::{
+        matchers::{header, path, query_param},
+        Mock, MockServer, ResponseTemplate,
+    };
+    let (c, _ui, _dir) = controller();
+    let server = c.shared.rt.block_on(MockServer::start());
+    let url = format!("{}/", server.uri());
+    let old = old_saves(&url);
+    crate::saves::backup_bytes(&old, "game.srm", b"synced").unwrap();
+    c.shared.tokens.save(&url, "fixture").unwrap();
+    c.shared.store.lock().unwrap().set("server", &url);
+    c.start();
+    assert_ne!(c.save_dir(1), old);
+    let upload = serde_json::json!([{
+        "id":7,"rom_id":1,"user_id":1,"content_hash":crate::saves::md5_hex(b"synced")
+    }]);
+    c.shared.rt.block_on(
+        Mock::given(path("/api/saves"))
+            .and(query_param("rom_id", "1"))
+            .and(header("Authorization", "Bearer fixture"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(upload))
+            .mount(&server),
+    );
+    c.signed_in(Ok(user(1, "ada")));
+    drive(&c, |c| c.save_dir(1).join("game.srm").exists());
+    assert_eq!(
+        std::fs::read(c.save_dir(1).join("game.srm")).unwrap(),
+        b"old"
+    );
+    assert!(pending(&c).is_empty());
+    c.sign_out();
+    c.use_account(
+        &url,
+        "another",
+        Some(Account {
+            server: paths::server_key(&url),
+            id: 2,
+            name: "ada".into(),
+        }),
+    );
+    assert!(!c.save_dir(1).join("game.srm").exists());
+}
+
+#[test]
+fn after_an_update_while_signed_out_even_the_last_account_needs_proof() {
     let (c, _ui, _dir) = controller();
     let old = old_saves(SERVER);
     old_settings(&c, false, Some("1"));
@@ -261,8 +330,8 @@ fn after_an_update_while_signed_out_only_the_last_account_gets_the_saves() {
     assert_eq!(pending(&c), Vec::<i64>::new());
     c.sign_out();
     pair(&c, Some(user(1, "ada")));
-    assert_eq!(c.save_dir(1), old);
-    assert_eq!(pending(&c), [1]);
+    assert_ne!(c.save_dir(1), old);
+    assert!(pending(&c).is_empty());
 }
 
 #[test]
@@ -313,7 +382,7 @@ fn switch_saves_go_to_no_one_where_two_servers_saves_are() {
     old_settings(&c, true, Some("1"));
     c.start();
     c.signed_in(Ok(user(1, "ada")));
-    assert_eq!(c.save_dir(1), old);
+    assert_ne!(c.save_dir(1), old);
     let home = outside::lichii_home(c.account().as_ref()).unwrap();
     assert_ne!(home.0, switch);
 }
@@ -325,7 +394,7 @@ fn old_saves_stay_apart_after_a_sign_out_before_romm_said_whose_they_are() {
     old_settings(&c, true, Some("1"));
     for _ in 0..2 {
         c.start();
-        assert_eq!(c.save_dir(1), old, "offline");
+        assert_ne!(c.save_dir(1), old, "offline");
     }
     c.sign_out();
     for (id, name) in [(2, "bo"), (1, "ada")] {
@@ -333,4 +402,66 @@ fn old_saves_stay_apart_after_a_sign_out_before_romm_said_whose_they_are() {
         kept_apart(&c, &ui, &old);
         c.sign_out();
     }
+}
+
+#[test]
+fn regression_notice_picture() {
+    let Some(path) = std::env::var_os("ROMP_NOTICE") else {
+        return;
+    };
+    let window = display();
+    let ui = AppWindow::new().unwrap();
+    ui.set_screen(SCREEN_GAME);
+    ui.set_sidebar_width(248.0);
+    ui.set_game_title("Orchard Rally".into());
+    ui.set_game_downloaded(true);
+    ui.set_recovery_text(
+        "RomP can't tell who made these saves. They stay in saves/server-1/7 until you claim them."
+            .into(),
+    );
+    ui.show().unwrap();
+    let path = PathBuf::from(path);
+    render(&window, 1180);
+    std::thread::sleep(Duration::from_millis(170));
+    let capture = |path: &Path| {
+        let pixels = render(&window, 1180);
+        let bytes: Vec<_> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+        image::save_buffer(path, &bytes, 1180, 760, image::ColorType::Rgb8).unwrap();
+    };
+    capture(&path);
+    ui.set_recovery_text("".into());
+    ui.set_save_conflict(true);
+    ui.set_conflict_text("Choose the save you want to keep.".into());
+    capture(&path.with_file_name("save-conflict-reference.png"));
+}
+
+#[test]
+fn disk_full_stops_play_before_emulator_or_sync() {
+    use crate::swap::fault;
+    let (c, ui, dir) = controller();
+    signed_in_as_ada(&c, SERVER);
+    let rom = dir.path().join("Hack.smc");
+    std::fs::write(&rom, b"fixture").unwrap();
+    c.shared
+        .store
+        .lock()
+        .unwrap()
+        .set_local_path(1, rom.to_str());
+    c.open_game(1);
+    let choices = ["base.smc", "a/Hack.smc", "b/Hack.smc"].map(String::from);
+    {
+        let store = c.shared.store.lock().unwrap();
+        store.set_file_choices(1, &choices);
+        store.choose_file(1, &choices[2]);
+    }
+    let folder = crate::saves::variant_dir(&c.save_dir(1), "Hack");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("game.srm"), b"save").unwrap();
+    fault::at(0, fault::Kind::DiskFull, || c.play_game());
+    assert!(
+        ui.get_game_status().contains("separate"),
+        "{}",
+        ui.get_game_status()
+    );
+    assert!(!c.preparing.get() && c.running.borrow().is_none() && c.syncs.borrow().is_empty());
 }

@@ -1749,6 +1749,25 @@ component Breadcrumb inherits Rectangle {
     }
 }
 
+component SaveNotice inherits Rectangle {
+    in property <string> heading;
+    in property <string> description;
+    border-radius: 8px;
+    background: Theme.warning-surface;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        Text { horizontal-alignment: Locale.start; text: root.heading; font-weight: 700; wrap: word-wrap; }
+        Text { horizontal-alignment: Locale.start; text: root.description; color: Theme.text-secondary; wrap: word-wrap; }
+        Row {
+            alignment: start;
+            spacing: 10px;
+            flex-wrap: wrap;
+            @children
+        }
+    }
+}
+
 component GamePage inherits FocusScope {
     in property <string> back-label;
     in property <string> title;
@@ -1796,6 +1815,11 @@ component GamePage inherits FocusScope {
     in property <string> status;
     in property <bool> conflict;
     in property <string> conflict-text;
+    in property <string> recovery-text;
+    in property <bool> recovery-choice;
+    in property <bool> recovery-claimed;
+    callback claim-saves(bool, bool);
+    callback choose-older(bool);
     callback keep-local();
     callback keep-server();
     callback back();
@@ -2037,21 +2061,19 @@ component GamePage inherits FocusScope {
                             }
                         }
                         if root.status != "": WrappedText { text: root.status; text-color: Theme.text-secondary; }
-                        if root.conflict: Rectangle {
-                            border-radius: 8px;
-                            background: Theme.warning-surface;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-                                Text { horizontal-alignment: Locale.start; text: @tr("Your save changed on this computer and on the server."); font-weight: 700; wrap: word-wrap; }
-                                Text { horizontal-alignment: Locale.start; text: root.conflict-text; color: Theme.text-secondary; wrap: word-wrap; }
-                                Row {
-                                    alignment: start;
-                                    spacing: 10px;
-                                    Button { text: @tr("Use this computer's save"); clicked => { root.keep-local(); } }
-                                    Button { text: @tr("Use the server's save"); clicked => { root.keep-server(); } }
-                                }
-                            }
+                        if root.recovery-text != "": SaveNotice {
+                            heading: root.recovery-choice ? @tr("Which saves do you want to use?") : root.recovery-claimed ? @tr("Older saves claimed") : @tr("Older saves set aside");
+                            description: root.recovery-text;
+                            if root.recovery-choice: Button { text: @tr("Use current saves"); clicked => { root.choose-older(false); } }
+                            if root.recovery-choice: Button { text: @tr("Use older saves"); clicked => { root.choose-older(true); } }
+                            Button { text: root.recovery-claimed ? @tr("Undo") : @tr("These are mine"); clicked => { root.claim-saves(root.recovery-claimed, false); } }
+                            if !root.recovery-choice: Button { text: root.recovery-claimed ? @tr("Undo for all games") : @tr("These are mine for all games"); clicked => { root.claim-saves(root.recovery-claimed, true); } }
+                        }
+                        if root.conflict: SaveNotice {
+                            heading: @tr("Your save changed on this computer and on the server.");
+                            description: root.conflict-text;
+                            Button { text: @tr("Use this computer's save"); clicked => { root.keep-local(); } }
+                            Button { text: @tr("Use the server's save"); clicked => { root.keep-server(); } }
                         }
                         VerticalLayout {
                             padding-top: 16px;
@@ -3892,6 +3914,11 @@ export component AppWindow inherits Window {
     callback delete-game();
     in property <bool> save-conflict;
     in property <string> conflict-text;
+    in property <string> recovery-text;
+    in property <bool> recovery-choice;
+    in property <bool> recovery-claimed;
+    callback claim-saves(bool, bool);
+    callback choose-older(bool);
     callback keep-local-save();
     callback keep-server-save();
     in property <bool> needs-pairing;
@@ -4183,6 +4210,11 @@ export component AppWindow inherits Window {
             delete => { root.delete-game(); }
             conflict: root.save-conflict;
             conflict-text: root.conflict-text;
+            recovery-text: root.recovery-text;
+            recovery-choice: root.recovery-choice;
+            recovery-claimed: root.recovery-claimed;
+            claim-saves(undo, all) => { root.claim-saves(undo, all); }
+            choose-older(older) => { root.choose-older(older); }
             keep-local => { root.keep-local-save(); }
             keep-server => { root.keep-server-save(); }
             show-collections: root.show-collections;

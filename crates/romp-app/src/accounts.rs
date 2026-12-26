@@ -5,6 +5,9 @@
 //!
 //! A file in each folder says whose it is, and nothing else does. Folders of an older RomP, which
 //! wrote no such file, get theirs once, at the first start after the update (`judge_once`).
+#[cfg(test)]
+mod orders;
+pub mod recovery;
 use crate::paths;
 use crate::store::Store;
 use serde::{Deserialize, Serialize};
@@ -18,22 +21,13 @@ pub struct Account {
     /// The server's `paths::server_key`.
     pub server: String,
     pub id: i64,
+    #[serde(default)]
     pub name: String,
 }
 
 impl Account {
-    /// How sure it is that both are one account, 0 when they are not. RomM lets a user be renamed,
-    /// and gives users new ids when it is installed again.
-    fn likeness(&self, other: &Account) -> u8 {
-        if self.server != other.server {
-            return 0;
-        }
-        let name = !self.name.is_empty() && self.name.eq_ignore_ascii_case(&other.name);
-        u8::from(self.id == other.id) * 2 + u8::from(name)
-    }
-
     pub fn is(&self, other: &Account) -> bool {
-        self.likeness(other) > 0
+        self.server == other.server && self.id == other.id
     }
 }
 
@@ -50,7 +44,7 @@ impl SignIn {
         Self {
             server: paths::server_key(server),
             mark: crate::store::token_mark(token),
-            account,
+            account: account.filter(|a| a.server == paths::server_key(server)),
         }
     }
 }
@@ -87,16 +81,45 @@ impl Owner {
     /// How sure it is that the folder is this sign-in's, 0 when it is not.
     fn likeness(&self, who: &SignIn) -> u8 {
         match self {
-            Self::Account(account) => who.account.as_ref().map_or(0, |a| account.likeness(a)),
+            Self::Account(account) => who.account.as_ref().map_or(0, |a| u8::from(account.is(a))),
             Self::SignIn { server, sign_in } if (server, sign_in) == (&who.server, &who.mark) => 4,
             _ => 0,
         }
     }
 }
 
-fn owner(folder: &Path) -> io::Result<Option<Owner>> {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+type Files = std::collections::BTreeMap<PathBuf, Stamp>;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct Marker {
+    #[serde(flatten)]
+    owner: Owner,
+    #[serde(default)]
+    decision: recovery::Decision,
+    #[serde(default)]
+    files: Files,
+    #[serde(default)]
+    playing: std::collections::BTreeSet<PathBuf>,
+}
+
+fn marker(folder: &Path) -> io::Result<Option<Marker>> {
     match std::fs::read(folder.join(CLAIM)) {
-        Ok(json) => Ok(Some(serde_json::from_slice(&json)?)),
+        Ok(json) => {
+            let value: serde_json::Value = serde_json::from_slice(&json)?;
+            if value.get("server").is_some()
+                && value.get("sign_in").is_none()
+                && value.get("id").is_none_or(serde_json::Value::is_null)
+            {
+                return Ok(Some(Marker::new(UNKNOWN)));
+            }
+            Ok(Some(serde_json::from_value(value)?))
+        }
         Err(e)
             if matches!(
                 e.kind(),
@@ -107,6 +130,75 @@ fn owner(folder: &Path) -> io::Result<Option<Owner>> {
         }
         Err(e) => Err(e),
     }
+}
+
+impl Marker {
+    fn new(owner: Owner) -> Self {
+        Self {
+            owner,
+            decision: Default::default(),
+            files: Files::new(),
+            playing: Default::default(),
+        }
+    }
+
+    fn save(&self, folder: &Path) -> io::Result<()> {
+        crate::saves::replace_file(&folder.join(CLAIM), &serde_json::to_vec(self)?)
+    }
+}
+
+fn owner(folder: &Path) -> io::Result<Option<Owner>> {
+    Ok(marker(folder)?.map(|m| m.owner))
+}
+
+pub(crate) fn lock(dir: &Path) -> io::Result<std::fs::File> {
+    romp_proto::save_file::create_dirs(dir)?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(".romp-lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+fn inventory(root: &Path) -> io::Result<Files> {
+    fn visit(root: &Path, rel: &Path, out: &mut Files) -> io::Result<()> {
+        if rel.components().count() > 64 {
+            return Err(io::Error::other("save folders go too deep"));
+        }
+        for entry in std::fs::read_dir(root.join(rel))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(".romp-") || crate::swap::is_leftover(&name) {
+                continue;
+            }
+            let path = rel.join(name);
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                visit(root, &path, out)?;
+            } else if meta.is_file() {
+                out.insert(
+                    path,
+                    Stamp {
+                        size: meta.len(),
+                        modified: meta.modified()?,
+                    },
+                );
+            } else {
+                return Err(io::Error::other(
+                    "a save folder contains a link or special file",
+                ));
+            }
+        }
+        Ok(())
+    }
+    let mut files = Files::new();
+    if root.try_exists()? {
+        visit(root, Path::new(""), &mut files)?;
+    }
+    Ok(files)
 }
 
 fn names(dir: &Path) -> io::Result<Vec<String>> {
@@ -121,10 +213,9 @@ fn names(dir: &Path) -> io::Result<Vec<String>> {
 
 /// Whether anything but the file that says whose it is is in a folder.
 fn used(folder: &Path) -> io::Result<bool> {
-    Ok(names(folder)?.iter().any(|name| !name.starts_with(CLAIM)))
+    Ok(names(folder)?.iter().any(|name| name != CLAIM))
 }
 
-/// Whether a folder has saves of which RomP can't tell whose they are.
 pub fn apart(folder: &Path, who: &SignIn) -> bool {
     used(folder).unwrap_or(true)
         && owner(folder).map_or(true, |owner| {
@@ -134,92 +225,32 @@ pub fn apart(folder: &Path, who: &SignIn) -> bool {
 
 const JUDGED: &str = "old_saves_judged";
 
-/// Writes down whose the saves of an older RomP are, once, before anything changes the settings
-/// it left. The mark that it is done comes last: until then the settings are the same and give
-/// the same answer. A folder that got none, as on a full disk, stays no one's.
-pub fn judge_once(store: &Store, data: &Path, server: Option<&str>, token: Option<&str>) {
+pub fn judge_once(store: &Store, data: &Path) {
     if store.get(JUDGED).is_some() {
         return;
     }
-    // Only this version says whose a sign-in is, or that it is another account's.
-    let newer = store.get("account").is_some() || server != store.get("server").as_deref();
-    let id = store.get("romm_user_id").and_then(|id| id.parse().ok());
-    let judged = servers(data).and_then(|here| {
-        let sole = here.first().filter(|_| here.len() == 1);
-        let maker = match (server, token, id, sole) {
-            _ if newer => None,
-            (Some(server), Some(token), _, _) => Some(Owner::of(&SignIn::new(server, token, None))),
-            (server, None, Some(id), Some(sole))
-                if server.is_none_or(|server| paths::server_key(server) == *sole) =>
-            {
-                Some(Owner::Account(Account {
-                    server: sole.clone(),
-                    id,
-                    name: String::new(),
-                }))
+    let judge = || -> io::Result<()> {
+        let saves = data.join("saves");
+        for parent in [&saves, data] {
+            let _guard = lock(parent)?;
+            for name in names(parent)? {
+                let folder = parent.join(&name);
+                let candidate = if parent == data {
+                    name == "lichii"
+                } else {
+                    name.starts_with("server-") || name.parse::<i64>().is_ok()
+                };
+                if candidate && folder.is_dir() && owner(&folder)?.is_none() && used(&folder)? {
+                    write(&folder, &UNKNOWN)?;
+                }
             }
-            _ => None,
-        };
-        judge(data, &here, maker.as_ref())
-    });
-    if let Err(e) = judged {
-        tracing::warn!("telling whose the saves here are: {e}");
-    }
-    store.set(JUDGED, "1");
-}
-
-/// The servers that saves or games here are from.
-fn servers(data: &Path) -> io::Result<Vec<String>> {
-    let mut here = names(&data.join("saves"))?;
-    here.extend(names(&data.join("roms"))?);
-    here.retain(|name| name.starts_with("server-"));
-    let key = paths::server_key("").len();
-    let mut here: Vec<String> = here
-        .into_iter()
-        .map(|name| name.chars().take(key).collect())
-        .collect();
-    here.sort();
-    here.dedup();
-    Ok(here)
-}
-
-/// `maker` made the saves of its server, and those of no server in particular when it is the
-/// only one.
-fn judge(data: &Path, here: &[String], maker: Option<&Owner>) -> io::Result<()> {
-    let saves = data.join("saves");
-    let at = |maker: &Owner| match maker {
-        Owner::Account(Account { server, .. }) | Owner::SignIn { server, .. } => server.clone(),
-        Owner::Unknown { .. } => String::new(),
-    };
-    let name = |folder: &Path, maker: Option<&Owner>| -> io::Result<()> {
-        if owner(folder)?.is_none() && used(folder)? {
-            write(folder, maker.unwrap_or(&UNKNOWN))?;
         }
         Ok(())
     };
-    for server in here {
-        name(&saves.join(server), maker.filter(|m| at(m) == *server))?;
+    match judge() {
+        Ok(()) => store.set(JUDGED, "1"),
+        Err(e) => tracing::warn!("marking old saves: {e}"),
     }
-    let sole = maker.filter(|maker| here.iter().all(|server| *server == at(maker)));
-    let lichii = data.join("lichii");
-    if lichii.is_dir() {
-        name(&lichii, sole)?;
-    }
-    let Some(maker) = sole else {
-        return Ok(());
-    };
-    // From before RomP told servers apart. Left where they are, they are no one's.
-    let first = saves.join(at(maker));
-    for game in names(&saves)?.iter().filter(|n| n.parse::<i64>().is_ok()) {
-        if owner(&first)?.is_none() {
-            write(&first, maker)?;
-        }
-        let to = first.join(game);
-        if owner(&first)?.as_ref() == Some(maker) && !to.exists() {
-            std::fs::rename(saves.join(game), to)?;
-        }
-    }
-    Ok(())
 }
 
 fn beside(first: &Path, ending: &str) -> PathBuf {
@@ -228,18 +259,126 @@ fn beside(first: &Path, ending: &str) -> PathBuf {
     first.with_file_name(name)
 }
 
-/// The folder a sign-in has where `first` is the one RomP used before it told accounts apart, and
-/// which is that sign-in's from now on. None when the ones here are or may be someone else's and
-/// RomM hasn't said who is signed in.
 pub fn enter(first: &Path, who: &SignIn) -> io::Result<Option<PathBuf>> {
-    let folder = folder(first, who)?;
-    if let Some(folder) = &folder {
-        let new = Owner::of(who);
-        if owner(folder)?.as_ref() != Some(&new) {
-            write(folder, &new)?;
+    let parent = first.parent().unwrap_or(Path::new("."));
+    let _guard = lock(parent)?;
+    crate::swap::recover(parent)?;
+    let Some(path) = folder(first, who)? else {
+        return Ok(None);
+    };
+    let new = Owner::of(who);
+    let before = marker(&path)?;
+    if before.as_ref().is_none_or(|m| m.owner.likeness(who) == 0)
+        && (used(&path)? || before.as_ref().is_some_and(|m| m.owner != UNKNOWN))
+    {
+        return Err(io::Error::other("the save folder is no longer empty"));
+    }
+    let mut current = before.clone().unwrap_or_else(|| Marker::new(new.clone()));
+    current.owner = new;
+    let shared = shared_pc(parent, &current.owner)?;
+    let mut files = tracked(&path)?;
+    if shared && before.is_some() {
+        let mut suspect = None;
+        for rel in files.keys().filter(|rel| {
+            current.files.get(*rel) != files.get(*rel)
+                && !current.playing.iter().any(|game| rel.starts_with(game))
+        }) {
+            let dest = match &suspect {
+                Some(folder) => folder,
+                None => {
+                    let folder = unclaimed(first)?;
+                    write(&folder, &UNKNOWN)?;
+                    suspect.insert(folder)
+                }
+            };
+            let to = dest.join(rel);
+            romp_proto::save_file::create_dirs(to.parent().unwrap())?;
+            crate::swap::rename(&path.join(rel), &to)?;
+        }
+        if suspect.is_some() {
+            files = tracked(&path)?;
         }
     }
-    Ok(folder)
+    current.files = files;
+    current.playing.clear();
+    if before.as_ref() != Some(&current) {
+        current.save(&path)?;
+    }
+    Ok(Some(path))
+}
+
+fn tracked(root: &Path) -> io::Result<Files> {
+    if root
+        .file_name()
+        .is_some_and(|s| s.to_string_lossy().starts_with("lichii"))
+    {
+        let saves = crate::lichii::Home(root.into()).save_root();
+        let rel = saves.strip_prefix(root).unwrap();
+        return Ok(inventory(&saves)?
+            .into_iter()
+            .map(|(p, s)| (rel.join(p), s))
+            .collect());
+    }
+    inventory(root)
+}
+
+fn shared_pc(parent: &Path, new: &Owner) -> io::Result<bool> {
+    let flag = parent.join(".romp-shared");
+    if flag.try_exists()? || parent.join("saves/.romp-shared").try_exists()? {
+        return Ok(true);
+    }
+    let Owner::Account(account) = new else {
+        return Ok(false);
+    };
+    for name in names(parent)? {
+        if !(name.starts_with("server-") || name.starts_with("lichii")) {
+            continue;
+        }
+        if let Some(Owner::Account(other)) = owner(&parent.join(name))? {
+            if !other.is(account) {
+                crate::saves::replace_file(&flag, b"1")?;
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn unclaimed(first: &Path) -> io::Result<PathBuf> {
+    for n in 1.. {
+        let path = beside(first, &format!("unknown-{n}"));
+        if !path.try_exists()? {
+            return Ok(path);
+        }
+    }
+    unreachable!()
+}
+
+pub(crate) fn remember(dir: &Path, playing: bool) -> io::Result<()> {
+    let Some(root) = dir.ancestors().skip(1).find(|p| p.join(CLAIM).is_file()) else {
+        return Ok(());
+    };
+    let Some(parent) = root.parent() else {
+        return Ok(());
+    };
+    let _guard = lock(parent)?;
+    let Some(mut mark) = marker(root)? else {
+        return Ok(());
+    };
+    if mark.owner == UNKNOWN {
+        return Ok(());
+    }
+    let rel = dir.strip_prefix(root).unwrap();
+    if playing {
+        mark.playing.insert(rel.into());
+    } else {
+        mark.playing.remove(rel);
+        mark.files.retain(|p, _| !p.starts_with(rel));
+        for (file, stamp) in inventory(dir)? {
+            mark.files.insert(rel.join(file), stamp);
+        }
+    }
+    mark.save(root)
 }
 
 fn folder(first: &Path, who: &SignIn) -> io::Result<Option<PathBuf>> {
@@ -266,7 +405,7 @@ fn folder(first: &Path, who: &SignIn) -> io::Result<Option<PathBuf>> {
     if best > 0 {
         return Ok(Some(found));
     }
-    let free = !matches!(taken, Some(Owner::Account(_))) && !used(first)?;
+    let free = matches!(taken, None | Some(Owner::Unknown { .. })) && !used(first)?;
     let Some(account) = &who.account else {
         return Ok((free && !others).then(|| first.to_path_buf()));
     };
@@ -284,7 +423,7 @@ fn folder(first: &Path, who: &SignIn) -> io::Result<Option<PathBuf>> {
 }
 
 fn write(folder: &Path, owner: &Owner) -> io::Result<()> {
-    crate::saves::replace_file(&folder.join(CLAIM), &serde_json::to_vec(owner)?)
+    Marker::new(owner.clone()).save(folder)
 }
 
 #[cfg(test)]
@@ -387,13 +526,13 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_user_and_a_server_installed_again_keep_their_folder() {
+    fn only_the_same_user_id_keeps_the_folder_after_a_rename() {
         let data = tempfile::tempdir().unwrap();
         let first = data.path().join("server-1");
         enter(&first, &who("server-1", 1, "ada"));
         let bos = enter(&first, &who("server-1", 2, "bo"));
         assert_eq!(enter(&first, &who("server-1", 1, "ada-l")), first);
-        assert_eq!(enter(&first, &who("server-1", 9, "Bo")), bos);
+        assert_ne!(enter(&first, &who("server-1", 9, "Bo")), bos);
     }
 
     #[test]
@@ -426,11 +565,10 @@ mod tests {
         _dir: tempfile::TempDir,
         data: PathBuf,
         store: Store,
-        token: Option<&'static str>,
     }
 
     impl Old {
-        fn new(server: Option<&str>, token: Option<&'static str>, id: Option<&str>) -> Self {
+        fn new(server: Option<&str>, id: Option<&str>) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let store = Store::open_in_memory().unwrap();
             for (key, value) in [("server", server), ("romm_user_id", id)] {
@@ -443,7 +581,6 @@ mod tests {
                 _dir: dir,
                 data,
                 store,
-                token,
             }
         }
 
@@ -459,47 +596,25 @@ mod tests {
         }
 
         fn judge(&self) {
-            let server = self.store.server();
-            judge_once(&self.store, &self.data, server.as_deref(), self.token);
+            judge_once(&self.store, &self.data);
         }
     }
 
-    fn named(server: &str, id: i64) -> Option<Owner> {
-        Some(Owner::Account(who(&paths::server_key(server), id, "")))
-    }
-
     #[test]
-    fn old_saves_are_the_old_sign_ins_only_where_that_is_certain() {
-        let signed_in = Some(Owner::of(&SignIn::new(A, "t", None)));
-        let unknown = Some(UNKNOWN);
-        for (server, token, id, two, here, lichii) in [
-            (Some(A), Some("t"), Some("1"), false, &signed_in, &signed_in),
-            (Some(A), Some("t"), None, true, &signed_in, &unknown),
-            (None, None, Some("1"), false, &named(A, 1), &named(A, 1)),
-            (Some(A), None, Some("1"), false, &named(A, 1), &named(A, 1)),
-            (Some(B), None, Some("1"), false, &unknown, &unknown),
-            (None, None, Some("1"), true, &unknown, &unknown),
-            (None, None, None, false, &unknown, &unknown),
-            (Some(B), Some("t"), Some("1"), false, &unknown, &unknown),
-        ] {
-            let old = Old::new(server, token, id);
+    fn old_settings_never_assign_a_folder() {
+        for server in [None, Some(A), Some(B)] {
+            let old = Old::new(server, Some("1"));
             let first = old.save(A);
             old.put(&old.data.join("lichii/user"));
-            if two {
-                let theirs = old.save(B);
-                old.judge();
-                assert_eq!(owner(&theirs).unwrap(), unknown);
-            }
             old.judge();
-            let case = format!("{server:?} {token:?} {id:?} {two}");
-            assert_eq!(owner(&first).unwrap(), *here, "{case}");
-            assert_eq!(owner(&old.data.join("lichii")).unwrap(), *lichii, "{case}");
+            assert_eq!(owner(&first).unwrap(), Some(UNKNOWN));
+            assert_eq!(owner(&old.data.join("lichii")).unwrap(), Some(UNKNOWN));
         }
     }
 
     #[test]
     fn games_of_two_servers_leave_it_open_whose_the_switch_saves_are() {
-        let old = Old::new(Some(A), Some("t"), None);
+        let old = Old::new(Some(A), None);
         old.put(&old.data.join("lichii/user"));
         for server in [A, B] {
             let games = old.data.join("roms").join(paths::server_key(server));
@@ -512,21 +627,21 @@ mod tests {
 
     #[test]
     fn a_kill_before_the_judging_is_marked_done_changes_nothing() {
-        let old = Old::new(None, None, Some("1"));
+        let old = Old::new(None, Some("1"));
         let first = old.save(A);
         old.put(&old.data.join("saves/8"));
+        use crate::swap::fault;
+        fault::at(2, fault::Kind::Crash, || old.judge());
+        assert!(old.store.get(JUDGED).is_none());
         old.judge();
-        assert!(first.join("8/game.srm").is_file());
-        old.store.remove(JUDGED);
-        std::fs::rename(first.join("8"), old.data.join("saves/8")).unwrap();
-        old.judge();
-        assert_eq!(owner(&first).unwrap(), named(A, 1));
-        assert!(first.join("8/game.srm").is_file());
+        assert_eq!(owner(&first).unwrap(), Some(UNKNOWN));
+        assert!(old.data.join("saves/8/game.srm").is_file());
+        assert!(old.store.get(JUDGED).is_some());
     }
 
     #[test]
     fn what_an_older_romp_writes_after_the_judging_is_no_ones() {
-        let old = Old::new(Some(A), Some("t"), Some("1"));
+        let old = Old::new(Some(A), Some("1"));
         old.judge();
         let first = old.save(A);
         old.judge();
@@ -536,9 +651,9 @@ mod tests {
     }
 
     #[test]
-    fn saves_from_before_servers_were_told_apart_go_only_to_the_only_server() {
+    fn saves_from_before_servers_were_told_apart_stay_unclaimed() {
         for two in [false, true] {
-            let old = Old::new(Some(A), Some("t"), None);
+            let old = Old::new(Some(A), None);
             let legacy = old.data.join("saves/7");
             old.put(&legacy);
             if two {
@@ -546,8 +661,61 @@ mod tests {
             }
             old.judge();
             let first = paths::server_saves_dir(&old.data, A);
-            assert_eq!(first.join("7/game.srm").is_file(), !two);
-            assert_eq!(legacy.exists(), two);
+            assert!(!first.join("7/game.srm").is_file());
+            assert!(legacy.exists());
         }
+    }
+
+    #[test]
+    fn regression_reused_username_and_idless_marker() {
+        let old = Old::new(None, None);
+        let first = old.data.join("server-1");
+        enter(&first, &who("server-1", 1, "Ann"));
+        old.put(&first.join("7"));
+        assert_ne!(enter(&first, &who("server-1", 2, "Ann")), first);
+        std::fs::write(first.join(CLAIM), br#"{"server":"server-1","name":"Ann"}"#).unwrap();
+        assert_ne!(enter(&first, &who("server-1", 1, "Ann")), first);
+    }
+
+    #[test]
+    fn regression_simultaneous_claims() {
+        let data = tempfile::tempdir().unwrap();
+        for n in 0..32 {
+            let first = data.path().join(format!("pc{n}/server-1"));
+            std::fs::create_dir_all(&first).unwrap();
+            let start = std::sync::Barrier::new(2);
+            let claim = |id| {
+                start.wait();
+                enter(&first, &who("server-1", id, ""))
+            };
+            std::thread::scope(|s| {
+                let b = s.spawn(|| claim(2));
+                assert_ne!(claim(1), b.join().unwrap());
+            });
+        }
+    }
+
+    #[test]
+    fn regression_pairing_does_not_prove_ownership() {
+        let old = Old::new(Some(A), Some("2"));
+        let first = old.save(A);
+        old.judge();
+        let bo = SignIn::new(A, "bo", Some(who(&paths::server_key(A), 2, "Bo")));
+        assert_ne!(super::enter(&first, &bo).unwrap(), Some(first));
+    }
+
+    #[test]
+    fn regression_unexpected_writes_on_shared_pc() {
+        let old = Old::new(None, None);
+        let first = old.data.join("server-1");
+        let ann = who("server-1", 1, "Ann");
+        enter(&first, &ann);
+        old.put(&first.join("7"));
+        enter(&first, &ann);
+        assert!(first.join("7/game.srm").exists());
+        enter(&first, &who("server-1", 2, "Bo"));
+        std::fs::write(first.join("7/game.srm"), b"Bo changed it").unwrap();
+        let mine = enter(&first, &ann);
+        assert!(!mine.join("7/game.srm").exists());
     }
 }

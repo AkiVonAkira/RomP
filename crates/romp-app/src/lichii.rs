@@ -226,8 +226,12 @@ impl Home {
         Ok(profile_dir(uuid))
     }
 
+    pub fn save_root(&self) -> PathBuf {
+        self.user().join(SAVES)
+    }
+
     pub fn saves_dir(&self, title_id: &str) -> Option<PathBuf> {
-        Some(self.user().join(SAVES).join(self.profile()?).join(title_id))
+        Some(self.save_root().join(self.profile()?).join(title_id))
     }
 
     pub fn save_folder(&self, title_id: &str) -> Option<Folder> {

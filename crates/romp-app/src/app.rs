@@ -10,6 +10,7 @@ mod outside;
 mod patches;
 mod play_status;
 mod playthroughs;
+mod recovery;
 mod save_sync;
 mod screenshots;
 mod settings;
@@ -125,6 +126,7 @@ struct Controller {
     account: RefCell<Option<SignIn>>,
     /// The folder of that account's saves; None when it isn't known whose the ones here are.
     save_root: RefCell<Option<PathBuf>>,
+    proof_task: RefCell<Option<AbortHandle>>,
     /// The sync begun for the game whose emulator is still finishing after its window closed.
     closing: Cell<Option<u64>>,
     shared: Shared,
@@ -308,6 +310,7 @@ fn new_controller(
         library_session: Cell::default(),
         account: RefCell::default(),
         save_root: RefCell::default(),
+        proof_task: RefCell::default(),
         closing: Cell::default(),
         shared,
         ui: ui.as_weak(),
@@ -606,6 +609,24 @@ impl Controller {
         ui.on_play_game(|| with_controller(|c| c.play_game()));
         ui.on_play_game_installing(|| with_controller(|c| c.play_game_installing()));
         ui.on_delete_game(|| with_controller(|c| c.delete_game()));
+        use crate::accounts::recovery::Action;
+        ui.on_claim_saves(|undo, all| {
+            with_controller(|c| {
+                c.change_claim(if undo { Action::Undo } else { Action::Claim }, all);
+            });
+        });
+        ui.on_choose_older(|older| {
+            with_controller(|c| {
+                c.change_claim(
+                    if older {
+                        Action::UseOlder
+                    } else {
+                        Action::KeepCurrent
+                    },
+                    false,
+                );
+            });
+        });
         ui.on_keep_local_save(|| with_controller(|c| c.keep_save(crate::saves::Keep::Local)));
         ui.on_keep_server_save(|| with_controller(|c| c.keep_save(crate::saves::Keep::Server)));
         ui.on_pair_again(|| with_controller(|c| c.pair_again()));
@@ -644,12 +665,7 @@ impl Controller {
     fn start(&self) {
         let server = self.shared.store.lock().unwrap().server();
         let token = server.as_deref().and_then(|s| self.shared.tokens.load(s));
-        crate::accounts::judge_once(
-            &self.shared.store.lock().unwrap(),
-            &paths::data_dir(),
-            server.as_deref(),
-            token.as_deref(),
-        );
+        crate::accounts::judge_once(&self.shared.store.lock().unwrap(), &paths::data_dir());
         self.save_retry.start(TimerMode::Repeated, SAVE_RETRY, || {
             with_controller(|c| {
                 if !c.offline.get() {
@@ -777,27 +793,6 @@ impl Controller {
             enter(&lichii);
         }
         *self.account.borrow_mut() = Some(who);
-    }
-
-    /// Tells on a game's page about saves of it that RomP doesn't use, as it can't tell whose
-    /// they are.
-    fn says_saves_apart(&self, detail: &crate::store::GameDetail) {
-        let Some(who) = self.account() else {
-            return;
-        };
-        let first = paths::server_saves_dir(&paths::data_dir(), &self.server());
-        let id = detail.id.to_string();
-        let old = crate::accounts::apart(&first, &who).then(|| first.join(&id));
-        let older = Some(first.with_file_name(&id));
-        let switch = outside::lichii_saves_apart(detail, &who);
-        let mut kept = [old, older, switch].into_iter().flatten();
-        let Some(kept) = kept.find(|dir| dir.is_dir()) else {
-            return;
-        };
-        if !self.game_statuses.borrow().contains_key(&detail.id) {
-            let folder = kept.display().to_string();
-            self.game_status(detail.id, tr!("RomP doesn't know which account made the older saves of this game, so it doesn't use or sync them. They are kept in {}.", folder));
-        }
     }
 
     /// Who is signed in, once RomM has said so.
@@ -1037,6 +1032,10 @@ impl Controller {
             Ok(user) => {
                 if let Some(user_id) = user.id {
                     self.identified(user_id, &user.username);
+                    self.check_older_saves();
+                    if let Some(detail) = self.current_game() {
+                        self.says_saves_apart(&detail);
+                    }
                     self.shared
                         .store
                         .lock()
@@ -1124,6 +1123,9 @@ impl Controller {
     }
 
     fn stop_sync(&self) {
+        if let Some(task) = self.proof_task.take() {
+            task.abort();
+        }
         self.sync_cancel.borrow().store(true, Ordering::SeqCst);
         self.sync_generation.set(self.sync_generation.get() + 1);
         if let Some(ui) = self.ui() {

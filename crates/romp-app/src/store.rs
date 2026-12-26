@@ -1355,6 +1355,20 @@ impl Store {
             .expect("delete channel record");
     }
 
+    pub fn reset_save_sync(&mut self, id: i64) {
+        let tx = self.conn.transaction().expect("start resetting save sync");
+        for table in [
+            "state_sync",
+            "in_game_save_sync",
+            "channel_sync",
+            "pending_saves",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE rom_id = ?1"), [id])
+                .expect("forget previous save");
+        }
+        tx.commit().expect("reset save sync");
+    }
+
     pub fn add_pending(&mut self, rom_id: i64) {
         self.conn
             .execute(

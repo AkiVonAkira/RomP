@@ -556,10 +556,11 @@ fn selected_saves(
     core: &'static CoreInfo,
     base: PathBuf,
     allow_channels: bool,
-) -> GameSaves {
+) -> std::io::Result<GameSaves> {
     let mut variant = store
         .chosen_file(detail.id)
-        .map(|file| saves::file_variant(&base, &file, &store.file_choices(detail.id)[1..]));
+        .map(|file| saves::file_variant(&base, &file, &store.file_choices(detail.id)[1..]))
+        .transpose()?;
     let mut base_dir = base;
     let mut playthrough = None;
     let mut patched = false;
@@ -583,7 +584,7 @@ fn selected_saves(
     );
     game.patched = patched;
     game.playthrough = playthrough;
-    game
+    Ok(game)
 }
 
 /// The saves of a game a program outside RomP keeps, synced as one zip in RomP's save folder.
@@ -710,19 +711,31 @@ impl Controller {
         }
         let core =
             crate::console_settings::chosen_core(&self.console_choices(), &detail.platform_slug)?;
-        Some(self.game_saves_for(detail, core))
+        self.game_saves_for(detail, core)
     }
 
     /// A game's saves as `core` keeps them, whichever emulator is chosen now.
-    pub(super) fn game_saves_for(&self, detail: &GameDetail, core: &'static CoreInfo) -> GameSaves {
+    pub(super) fn game_saves_for(
+        &self,
+        detail: &GameDetail,
+        core: &'static CoreInfo,
+    ) -> Option<GameSaves> {
         let base = self.save_dir(detail.id);
-        selected_saves(
+        let result = selected_saves(
             &self.shared.store.lock().unwrap(),
             detail,
             core,
             base,
             self.channels.get() != Some(false),
-        )
+        );
+        result.inspect_err(|e| {
+            let message=if e.kind()==std::io::ErrorKind::StorageFull {
+                tr!("RomP couldn't separate these saves. Free up disk space and start the game again.")
+            } else {
+                tr!("RomP couldn't start the game because it couldn't separate its saves. {e}",e)
+            };
+            self.game_status(detail.id,message);
+        }).ok()
     }
 
     /// Asks RomM which save sync it takes, once a session, then syncs what waits for that.
@@ -848,7 +861,7 @@ impl Controller {
             ui.set_save_conflict(false);
         }
         let game = match &pending.launch.start {
-            Start::Core { core, .. } => Some(self.game_saves_for(&pending.launch.detail, core)),
+            Start::Core { core, .. } => self.game_saves_for(&pending.launch.detail, core),
             Start::Outside(start) => start.saves.clone(),
         };
         let (Some(game), Some(client), Some(device)) = (
@@ -1071,6 +1084,7 @@ impl Controller {
         };
         let jobs: Vec<(GameSaves, Option<String>, u64)> = details
             .iter()
+            .filter(|detail| !self.choosing_save(detail))
             .filter_map(|detail| self.game_saves(detail))
             .map(|game| {
                 let version = self.shared.store.lock().unwrap().get(&version_key(&game));
@@ -1559,7 +1573,8 @@ mod tests {
         let detail = psx_detail();
         let core = crate::cores::core_for_platform_with("psx", Some("swanstation")).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let saves = |allowed| selected_saves(&store, &detail, core, dir.path().into(), allowed);
+        let saves =
+            |allowed| selected_saves(&store, &detail, core, dir.path().into(), allowed).unwrap();
         let original = saves(true);
         for id in ["first", "randomizer"] {
             store.set(&super::super::playthroughs::key(detail.id, core.id), id);
