@@ -58,3 +58,14 @@ fn restarting_a_personal_sign_in_never_claims_the_original_folder() {
     bo.identify(data, BO, Intent::Stored).unwrap();
     assert!(SignIn::pair(data, SERVER, ANN).unwrap().unconfirmed());
 }
+
+#[test]
+#[cfg(unix)]
+fn a_child_with_the_same_file_handle_does_not_keep_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let guard = lock(dir.path()).unwrap();
+    let _inherited = guard.0.try_clone().unwrap();
+    assert!(lock(dir.path()).is_err());
+    drop(guard);
+    let _next = lock(dir.path()).unwrap();
+}

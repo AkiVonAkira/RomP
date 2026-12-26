@@ -773,7 +773,7 @@ impl Controller {
         &self,
         detail: &GameDetail,
         action: crate::saves::PortAction,
-    ) -> std::io::Result<Option<std::fs::File>> {
+    ) -> std::io::Result<Option<crate::accounts::Lock>> {
         use crate::runners;
         let Some(rom) = downloaded_path(detail) else {
             return Ok(None);

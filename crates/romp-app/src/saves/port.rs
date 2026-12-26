@@ -18,7 +18,7 @@ pub fn prepare_port(
     store: &Store,
     game: &GameSaves,
     action: PortAction,
-) -> io::Result<Option<fs::File>> {
+) -> io::Result<Option<accounts::Lock>> {
     let Some(folder) = &game.folder else {
         return Ok(None);
     };

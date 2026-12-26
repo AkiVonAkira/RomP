@@ -147,7 +147,16 @@ pub enum Intent<'a> {
     Local(i64, &'a crate::store::Store),
 }
 
-pub(crate) fn lock(dir: &Path) -> io::Result<std::fs::File> {
+pub(crate) struct Lock(std::fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // A child between fork and exec can still have this file open.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock(dir: &Path) -> io::Result<Lock> {
     romp_proto::save_file::create_dirs(dir)?;
     let path = dir.join(".romp-lock");
     let file = std::fs::File::options()
@@ -159,5 +168,5 @@ pub(crate) fn lock(dir: &Path) -> io::Result<std::fs::File> {
         .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
     file.try_lock()
         .map_err(|e| io::Error::other(format!("{}: {e}", path.display())))?;
-    Ok(file)
+    Ok(Lock(file))
 }
