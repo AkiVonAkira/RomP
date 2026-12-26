@@ -1,13 +1,19 @@
 use crate::romm::client::{Client, Error};
+use image::ImageDecoder;
 use slint::{Rgba8Pixel, SharedPixelBuffer};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::Arc;
 use tokio::sync::Semaphore;
+
+mod cache;
 
 const PARALLEL_DOWNLOADS: usize = 6;
 const PARALLEL_DECODES: usize = 4;
+const MAX_INPUT: usize = 16 * 1024 * 1024;
+const MAX_SIDE: u32 = 8192;
+const MAX_DECODED: u64 = 64 * 1024 * 1024;
 /// Small enough to blur in no time, large enough to look smooth once stretched over a card.
 const BACKDROP: (u32, u32) = (36, 48);
 const BACKDROP_BLUR: f32 = 2.5;
@@ -59,12 +65,6 @@ impl Source {
 
     pub fn id(&self) -> i64 {
         self.id
-    }
-
-    /// The name of the thumbnail RomP made before it made them from the large cover.
-    fn old_thumb(&self) -> Option<String> {
-        let small = self.small.as_deref()?;
-        Some(format!("{}-{:016x}.png", self.id, hash(small)))
     }
 }
 
@@ -133,15 +133,44 @@ fn shrink(image: image::DynamicImage, room: Room) -> image::DynamicImage {
 }
 
 fn open(path: &Path) -> Result<image::DynamicImage, String> {
-    read(&std::fs::read(path).map_err(|e| e.to_string())?)
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_INPUT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    read(&bytes)
 }
 
 fn read(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    if bytes.len() > MAX_INPUT {
+        return Err("the picture is too large".into());
+    }
     let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
+    if !matches!(
+        format,
+        image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::WebP
+            | image::ImageFormat::Ico
+    ) {
+        return Err("unsupported picture format".into());
+    }
     if format == image::ImageFormat::Jpeg && !is_whole_jpeg(bytes) {
         return Err("the picture is cut short".to_string());
     }
-    image::load_from_memory_with_format(bytes, format).map_err(|e| e.to_string())
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODED);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let (width, height) = decoder.dimensions();
+    let rgba_bytes = u64::from(width) * u64::from(height) * 4;
+    if rgba_bytes == 0 || rgba_bytes.max(decoder.total_bytes()) > MAX_DECODED {
+        return Err("invalid or oversized picture".into());
+    }
+    image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())
 }
 
 /// Whether a JPEG's last scan has an end. The decoder fills in the rest of one that doesn't with
@@ -236,30 +265,13 @@ fn hash(url: &str) -> u64 {
 /// Whether asking again later could go better: the server is away or busy.
 fn passing(error: &Error) -> bool {
     match error {
+        Error::Decode(_) => false,
         Error::Status(code) => *code >= 500 || matches!(*code, 408 | 425 | 429),
         _ => true,
     }
 }
 
 const IMAGE_EXTENSIONS: [&str; 4] = ["png", "jpg", "webp", "gif"];
-
-async fn write_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!(
-        "{}-{}.tmp",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    tokio::fs::write(&tmp, bytes)
-        .await
-        .map_err(|e| e.to_string())?;
-    tokio::fs::rename(&tmp, path)
-        .await
-        .map_err(|e| e.to_string())
-}
 
 fn names_in(dir: &Path) -> impl Iterator<Item = String> {
     std::fs::read_dir(dir)
@@ -268,85 +280,95 @@ fn names_in(dir: &Path) -> impl Iterator<Item = String> {
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
 }
 
+enum Input {
+    File(PathBuf, Arc<cache::Cache>),
+    Download(Vec<u8>),
+}
+
 pub struct Covers {
-    dir: PathBuf,
-    /// The thumbnail of each game that has one on disk.
-    thumbs: Mutex<HashMap<i64, Thumb>>,
+    cache: Arc<cache::Cache>,
+    worker: tokio::runtime::Handle,
     downloads: Semaphore,
     decodes: Semaphore,
 }
 
 impl Covers {
-    pub fn new(dir: PathBuf) -> Self {
-        let mut thumbs: HashMap<i64, Thumb> = HashMap::new();
-        for thumb in names_in(&dir).filter_map(|name| Thumb::parse(&name)) {
-            match thumbs.get(&thumb.id) {
-                Some(other) if other.room >= thumb.room => {}
-                _ => {
-                    thumbs.insert(thumb.id, thumb);
-                }
-            }
-        }
+    pub fn new(dir: PathBuf, worker: tokio::runtime::Handle) -> Self {
         Self {
-            dir,
-            thumbs: Mutex::new(thumbs),
+            worker,
+            cache: Arc::new(cache::Cache::new(dir)),
             downloads: Semaphore::new(PARALLEL_DOWNLOADS),
             decodes: Semaphore::new(PARALLEL_DECODES),
         }
     }
 
-    /// A cover's width over its height, once it has been seen.
-    pub fn aspect(&self, id: i64) -> Option<f32> {
-        let (width, height) = self.thumbs.lock().unwrap().get(&id)?.size;
+    pub fn aspect(&self, server: &str, id: i64) -> Option<f32> {
+        let (width, height) = self
+            .cache
+            .thumbs
+            .lock()
+            .unwrap()
+            .get(&(hash(server), id))?
+            .size;
         Some(width as f32 / height as f32)
     }
 
-    /// Deletes every image, the ones known by name included.
+    pub fn grid(&self, server: &str, ids: HashSet<i64>) {
+        self.cache.grid(server, ids);
+        self.cache.retry_trim(&self.worker);
+    }
+
+    pub fn showing_page(&self, ids: HashSet<i64>) {
+        self.cache.page(ids);
+        self.cache.retry_trim(&self.worker);
+    }
+
+    pub fn wanted(&self, server: &str, id: i64) -> bool {
+        self.cache.wanted(server, id)
+    }
+
     pub fn clear(&self) {
-        self.thumbs.lock().unwrap().clear();
-        crate::storage::clear_dir(&self.dir);
+        self.cache.clear();
     }
 
-    /// Deletes the thumbnails of games that are gone, and any a better one has replaced.
-    pub fn prune(&self, games: &HashSet<i64>) {
-        self.prune_files(games, names_in(&self.dir));
+    pub fn prune(&self, server: &str, games: &HashSet<i64>) {
+        self.cache.prune(Some((hash(server), games)));
     }
 
-    fn prune_files(&self, games: &HashSet<i64>, names: impl Iterator<Item = String>) {
-        let mut thumbs = self.thumbs.lock().unwrap();
-        thumbs.retain(|id, _| games.contains(id));
-        for name in names {
-            let needed = if let Some(thumb) = Thumb::parse(&name) {
-                thumbs.get(&thumb.id) == Some(&thumb)
-            } else if let Some(id) = is_old_thumb(&name) {
-                games.contains(&id) && !thumbs.contains_key(&id)
-            } else {
-                true
-            };
-            if !needed {
-                let _ = std::fs::remove_file(self.dir.join(name));
-            }
-        }
+    pub fn maintain(&self) {
+        self.cache.prune(None);
     }
 
-    /// Runs image work off the async threads, a few at a time.
     async fn decode<T: Send + 'static>(
         &self,
+        wanted: &impl Fn() -> bool,
         work: impl FnOnce() -> Result<T, String> + Send + 'static,
-    ) -> Result<T, String> {
+    ) -> Result<Option<T>, String> {
         let _permit = self.decodes.acquire().await;
+        if !wanted() {
+            return Ok(None);
+        }
         tokio::task::spawn_blocking(work)
             .await
             .map_err(|e| e.to_string())?
+            .map(Some)
     }
 
-    async fn open(&self, path: PathBuf, room: Room) -> Result<Art, String> {
-        self.decode(move || Ok(Art::new(open(&path)?, room))).await
+    async fn open(
+        &self,
+        path: PathBuf,
+        room: Room,
+        wanted: &impl Fn() -> bool,
+    ) -> Result<Option<Art>, String> {
+        let cache = self.cache.clone();
+        self.decode(wanted, move || {
+            let image = open(&path)?;
+            cache.touch(&path);
+            Ok(Art::new(image, room))
+        })
+        .await
     }
 
-    /// A game's cover for a card, from this computer or the server; `None` when it's no longer
-    /// `wanted` by the time its turn comes. The thumbnail made on the way is large enough for
-    /// `kept`, the most room a card can have.
     pub async fn card(
         &self,
         client: &Client,
@@ -355,142 +377,172 @@ impl Covers {
         kept: Room,
         wanted: impl Fn() -> bool,
     ) -> Result<Option<Art>, String> {
-        let known = self.thumbs.lock().unwrap().get(&source.id).cloned();
+        if !wanted() {
+            return Ok(None);
+        }
+        let base = client.base().as_str();
+        let server = hash(base);
+        let id = source.id;
+        let known = self
+            .cache
+            .thumbs
+            .lock()
+            .unwrap()
+            .get(&(server, id))
+            .cloned();
         let made_from = |url: &str| {
-            let sharp = |t: &&Thumb| t.cover == hash(url) && t.room >= kept.width;
-            known.as_ref().filter(sharp).map(Thumb::name)
+            known
+                .as_ref()
+                .filter(|t| t.cover == hash(url) && t.room >= kept.width)
+                .map(|t| self.cache.path(server, &t.name()))
         };
-        if let Some(thumb) = made_from(&source.best) {
-            drop(self.decodes.acquire().await);
-            if !wanted() {
-                return Ok(None);
-            }
-            if let Ok(art) = self.open(self.dir.join(thumb), room).await {
-                return Ok(Some(art));
+        if let Some(path) = made_from(&source.best) {
+            if let Ok(art) = self.open(path, room, &wanted).await {
+                return Ok(art);
             }
         }
-        if let Some(path) = self.cached_large(source.id, &source.best) {
-            if let Ok(bytes) = tokio::fs::read(&path).await {
-                if let Ok(art) = self.keep(source, &source.best, bytes, room, kept).await {
-                    return Ok(Some(art));
-                }
+        let make = |url: &str, input| {
+            let cover = hash(url);
+            self.decode(&wanted, move || {
+                let image = match input {
+                    Input::File(path, cache) => {
+                        let image = open(&path)?;
+                        cache.touch(&path);
+                        image
+                    }
+                    Input::Download(bytes) => read(&bytes)?,
+                };
+                Thumb::make(id, cover, image, room, kept)
+            })
+        };
+        if !wanted() {
+            return Ok(None);
+        }
+        if let Some(path) = self.cached_large(base, id, &source.best) {
+            if let Ok(made) = make(&source.best, Input::File(path, self.cache.clone())).await {
+                return self.keep(server, made, &wanted).await;
             }
         }
         let _permit = self.downloads.acquire().await;
         if !wanted() {
             return Ok(None);
         }
-        let error = match client.fetch_bytes(&source.best).await {
-            Ok(bytes) => match self.keep(source, &source.best, bytes, room, kept).await {
-                Ok(art) => return Ok(Some(art)),
+        let error = match client.fetch_image(&source.best, MAX_INPUT).await {
+            Ok(bytes) => match make(&source.best, Input::Download(bytes)).await {
+                Ok(made) => return self.keep(server, made, &wanted).await,
                 Err(e) => e,
             },
             Err(e) if passing(&e) => {
-                return match self.older(source, known, room).await {
-                    Some(art) => Ok(Some(art)),
-                    None => Err(e.to_string()),
-                };
+                if let Some(known) = known.as_ref() {
+                    return self
+                        .open(self.cache.path(server, &known.name()), room, &wanted)
+                        .await;
+                }
+                return Err(e.to_string());
             }
             Err(e) => e.to_string(),
         };
-        // Kept as the small one's, so the large one gets another chance next time.
+        if !wanted() {
+            return Ok(None);
+        }
         let Some(small) = source.small.as_ref().filter(|s| **s != source.best) else {
             return Err(error);
         };
-        if let Some(thumb) = made_from(small) {
-            if let Ok(art) = self.open(self.dir.join(thumb), room).await {
-                return Ok(Some(art));
+        if let Some(path) = made_from(small) {
+            if let Ok(art) = self.open(path, room, &wanted).await {
+                return Ok(art);
             }
         }
-        let bytes = client.fetch_bytes(small).await.map_err(|e| e.to_string())?;
-        self.keep(source, small, bytes, room, kept).await.map(Some)
-    }
-
-    /// What this computer still has of a cover the server can't send now.
-    async fn older(&self, source: &Source, known: Option<Thumb>, room: Room) -> Option<Art> {
-        if let Some(thumb) = known {
-            if let Ok(art) = self.open(self.dir.join(thumb.name()), room).await {
-                return Some(art);
-            }
+        if !wanted() {
+            return Ok(None);
         }
-        let old = self.dir.join(source.old_thumb()?);
-        self.open(old, room).await.ok()
+        let bytes = client
+            .fetch_image(small, MAX_INPUT)
+            .await
+            .map_err(|e| e.to_string())?;
+        let made = make(small, Input::Download(bytes)).await?;
+        self.keep(server, made, &wanted).await
     }
 
-    /// Makes a thumbnail from a cover and puts it in place of the ones the game had.
     async fn keep(
         &self,
-        source: &Source,
-        url: &str,
-        bytes: Vec<u8>,
-        room: Room,
-        kept: Room,
-    ) -> Result<Art, String> {
-        let (id, cover) = (source.id, hash(url));
-        let Made { thumb, png, art } = self
-            .decode(move || Thumb::make(id, cover, read(&bytes)?, room, kept))
+        server: u64,
+        made: Option<Made>,
+        wanted: &impl Fn() -> bool,
+    ) -> Result<Option<Art>, String> {
+        let Some(Made { thumb, png, art }) = made.filter(|_| wanted()) else {
+            return Ok(None);
+        };
+        self.cache
+            .write(self.cache.path(server, &thumb.name()), png)
             .await?;
-        // Listed before it's written: `prune` deletes the ones that aren't.
-        let path = self.dir.join(thumb.name());
-        let replaced = self
-            .thumbs
-            .lock()
-            .unwrap()
-            .insert(id, thumb.clone())
-            .filter(|old| *old != thumb);
-        write_atomic(&self.dir, &path, &png).await?;
-        let old = replaced.map(|t| t.name()).into_iter();
-        for name in old.chain(source.old_thumb()) {
-            let _ = tokio::fs::remove_file(self.dir.join(name)).await;
-        }
-        Ok(art)
+        Ok(Some(art))
     }
 
-    /// A game's cover for its page: the large one, kept as RomM has it unless it's broken.
     pub async fn page(&self, client: &Client, source: &Source, room: Room) -> Result<Art, String> {
         let path = self.ensure_large(client, source.id, &source.best).await?;
-        let art = self.open(path.clone(), room).await;
+        let art = self.open(path.clone(), room, &|| true).await;
         if art.is_err() {
-            let _ = tokio::fs::remove_file(path).await;
+            let cache = self.cache.clone();
+            let _ = self
+                .worker
+                .spawn_blocking(move || cache.discard(&path))
+                .await;
         }
-        art
+        art?.ok_or_else(|| "cancelled".into())
     }
 
-    fn original_base(&self, kind: &str, game_id: i64, url: &str) -> PathBuf {
-        self.dir
-            .join(format!("{kind}-{game_id}-{:016x}", hash(url)))
+    fn original_base(&self, server: &str, kind: &str, game_id: i64, url: &str) -> PathBuf {
+        self.cache.path(
+            hash(server),
+            &format!("{kind}-{game_id}-{:016x}", hash(url)),
+        )
     }
 
-    pub fn cached_icon(&self, slug: &str) -> Option<PathBuf> {
+    fn used(&self, path: &Path) {
+        let path = path.to_owned();
+        let cache = self.cache.clone();
+        self.worker.spawn_blocking(move || cache.touch(&path));
+    }
+
+    pub fn cached_icon(&self, server: &str, slug: &str) -> Option<PathBuf> {
         ["svg", "png"]
             .iter()
-            .map(|ext| self.dir.join(format!("platform-{slug}.{ext}")))
+            .map(|ext| {
+                self.cache
+                    .path(hash(server), &format!("platform-{slug}.{ext}"))
+            })
             .find(|p| p.exists())
+            .inspect(|path| self.used(path))
     }
 
     pub async fn ensure_icon(&self, client: &Client, slug: &str) -> Result<PathBuf, String> {
         if !crate::layout::safe_component(slug) {
             return Err(format!("invalid platform slug: {slug}"));
         }
-        if let Some(path) = self.cached_icon(slug) {
+        if let Some(path) = self.cached_icon(client.base().as_str(), slug) {
             return Ok(path);
         }
+        let _permit = self.downloads.acquire().await;
         match client
-            .fetch_bytes(&format!("/assets/platforms/{slug}.svg"))
+            .fetch_image(&format!("/assets/platforms/{slug}.svg"), MAX_INPUT)
             .await
         {
             Ok(bytes) => {
-                let path = self.dir.join(format!("platform-{slug}.svg"));
-                write_atomic(&self.dir, &path, &bytes).await?;
+                let path = self.cache.path(
+                    hash(client.base().as_str()),
+                    &format!("platform-{slug}.svg"),
+                );
+                self.cache.write(path.clone(), bytes).await?;
                 Ok(path)
             }
             Err(Error::Status(404)) => {
                 let ico = client
-                    .fetch_bytes(&format!("/assets/platforms/{slug}.ico"))
+                    .fetch_image(&format!("/assets/platforms/{slug}.ico"), MAX_INPUT)
                     .await
                     .map_err(|e| e.to_string())?;
                 let png = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-                    let image = image::load_from_memory(&ico).map_err(|e| e.to_string())?;
+                    let image = read(&ico)?;
                     let mut out = std::io::Cursor::new(Vec::new());
                     image
                         .write_to(&mut out, image::ImageFormat::Png)
@@ -499,16 +551,25 @@ impl Covers {
                 })
                 .await
                 .map_err(|e| e.to_string())??;
-                let path = self.dir.join(format!("platform-{slug}.png"));
-                write_atomic(&self.dir, &path, &png).await?;
+                let path = self.cache.path(
+                    hash(client.base().as_str()),
+                    &format!("platform-{slug}.png"),
+                );
+                self.cache.write(path.clone(), png).await?;
                 Ok(path)
             }
             Err(e) => Err(e.to_string()),
         }
     }
 
-    fn cached_original(&self, kind: &str, game_id: i64, url: &str) -> Option<PathBuf> {
-        let base = self.original_base(kind, game_id, url);
+    fn cached_original(
+        &self,
+        server: &str,
+        kind: &str,
+        game_id: i64,
+        url: &str,
+    ) -> Option<PathBuf> {
+        let base = self.original_base(server, kind, game_id, url);
         IMAGE_EXTENSIONS
             .iter()
             .map(|ext| base.with_extension(ext))
@@ -522,24 +583,30 @@ impl Covers {
         game_id: i64,
         url: &str,
     ) -> Result<PathBuf, String> {
-        if let Some(path) = self.cached_original(kind, game_id, url) {
+        if let Some(path) = self.cached_original(client.base().as_str(), kind, game_id, url) {
+            self.used(&path);
             return Ok(path);
         }
-        let bytes = client.fetch_bytes(url).await.map_err(|e| e.to_string())?;
+        let _permit = self.downloads.acquire().await;
+        let bytes = client
+            .fetch_image(url, MAX_INPUT)
+            .await
+            .map_err(|e| e.to_string())?;
         let ext = match image::guess_format(&bytes) {
             Ok(image::ImageFormat::Jpeg) => "jpg",
             Ok(image::ImageFormat::WebP) => "webp",
-            Ok(image::ImageFormat::Gif) => "gif",
             Ok(image::ImageFormat::Png) => "png",
             _ => return Err(format!("{url} is not an image")),
         };
-        let path = self.original_base(kind, game_id, url).with_extension(ext);
-        write_atomic(&self.dir, &path, &bytes).await?;
+        let path = self
+            .original_base(client.base().as_str(), kind, game_id, url)
+            .with_extension(ext);
+        self.cache.write(path.clone(), bytes).await?;
         Ok(path)
     }
 
-    pub fn cached_large(&self, game_id: i64, cover: &str) -> Option<PathBuf> {
-        self.cached_original("large", game_id, cover)
+    pub fn cached_large(&self, server: &str, game_id: i64, cover: &str) -> Option<PathBuf> {
+        self.cached_original(server, "large", game_id, cover)
     }
 
     pub async fn ensure_large(
@@ -551,8 +618,9 @@ impl Covers {
         self.ensure_original(client, "large", game_id, cover).await
     }
 
-    pub fn cached_screenshot(&self, game_id: i64, url: &str) -> Option<PathBuf> {
-        self.cached_original("shot", game_id, url)
+    pub fn cached_screenshot(&self, server: &str, game_id: i64, url: &str) -> Option<PathBuf> {
+        self.cached_original(server, "shot", game_id, url)
+            .inspect(|path| self.used(path))
     }
 
     pub async fn ensure_screenshot(
@@ -611,15 +679,18 @@ mod tests {
             .ok()?
     }
 
-    #[test]
-    fn regression_aspects_are_available_while_prune_lists_files() {
+    #[tokio::test]
+    async fn regression_aspects_are_available_while_prune_lists_files() {
         let dir = tempfile::tempdir().unwrap();
-        let covers = Covers::new(dir.path().into());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let names = std::iter::once_with(|| {
-            assert!(covers.thumbs.try_lock().is_ok(), "listing blocks the grid");
+            assert!(
+                covers.cache.thumbs.try_lock().is_ok(),
+                "listing blocks the grid"
+            );
             String::from("unknown")
         });
-        covers.prune_files(&HashSet::new(), names);
+        covers.cache.prune_files(None, names);
     }
 
     #[tokio::test]
@@ -633,7 +704,7 @@ mod tests {
         .await;
         let client = Client::new(base_of(&server, "/"));
         let dir = tempfile::tempdir().unwrap();
-        let covers = Covers::new(dir.path().into());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         covers.ensure_large(&client, 7, LARGE).await.unwrap();
         let source = source(7);
         let wanted = std::cell::Cell::new(true);
@@ -675,7 +746,7 @@ mod tests {
         let a = Client::new(base_of(&a, "/"));
         let b = Client::new(base_of(&b, "/"));
         let dir = tempfile::tempdir().unwrap();
-        let covers = Covers::new(dir.path().into());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let original = covers.ensure_large(&a, 7, LARGE).await.unwrap();
         assert_eq!(
             size(&card(&covers, &a, &source(7), ROOM).await.unwrap()),
@@ -686,7 +757,7 @@ mod tests {
             (18, 30)
         );
         assert_ne!(original, covers.ensure_large(&b, 7, LARGE).await.unwrap());
-        let restarted = Covers::new(dir.path().into());
+        let restarted = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         assert_eq!(
             size(&card(&restarted, &a, &source(7), ROOM).await.unwrap()),
             (32, 32)
@@ -704,14 +775,14 @@ mod tests {
         .await;
         let client = Client::new(base_of(&server, "/"));
         let dir = tempfile::tempdir().unwrap();
-        let covers = Covers::new(dir.path().into());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let old = covers.ensure_large(&client, 1, LARGE).await.unwrap();
         let file = std::fs::File::options().write(true).open(&old).unwrap();
         file.set_len(1 << 30).unwrap();
         file.set_modified(std::time::UNIX_EPOCH).unwrap();
         drop(file);
         let new = covers.ensure_large(&client, 2, LARGE).await.unwrap();
-        covers.prune(&HashSet::from([1, 2]));
+        covers.prune(client.base().as_str(), &HashSet::from([1, 2]));
         assert!(!old.exists() && new.exists());
     }
 
@@ -737,6 +808,26 @@ mod tests {
                 bytes.len()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn image_downloads_stop_at_the_byte_limit() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/big.png",
+            ResponseTemplate::new(200).set_body_bytes(png(32, 32)),
+        )
+        .await;
+        let client = Client::new(base_of(&server, "/"));
+        assert!(matches!(
+            client.fetch_image(LARGE, 8).await,
+            Err(Error::Decode(_))
+        ));
+        assert_eq!(
+            client.fetch_image(LARGE, MAX_INPUT).await.unwrap(),
+            png(32, 32)
+        );
     }
 
     fn size(art: &Art) -> (u32, u32) {
@@ -835,18 +926,22 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let client = Client::new(base_of(&server, "/"));
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let old = format!("7-{:016x}.png", hash(SMALL));
         std::fs::write(dir.path().join(&old), png(162, 216)).unwrap();
-        assert_eq!(covers.aspect(7), None);
+        assert_eq!(covers.aspect(client.base().as_str(), 7), None);
         let art = card(&covers, &client, &source(7), ROOM).await.unwrap();
         assert_eq!(size(&art), (172, 229));
-        assert_eq!(covers.aspect(7), Some(172.0 / 229.0));
+        assert_eq!(
+            covers.aspect(client.base().as_str(), 7),
+            Some(172.0 / 229.0)
+        );
+        covers.maintain();
         assert_eq!(files(dir.path()).len(), 1, "the old small one is gone");
 
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         assert_eq!(
-            covers.aspect(7),
+            covers.aspect(client.base().as_str(), 7),
             Some(172.0 / 229.0),
             "known after a restart"
         );
@@ -872,7 +967,7 @@ mod tests {
         .await;
         let dir = tempfile::tempdir().unwrap();
         let client = Client::new(base_of(&server, "/"));
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         for (id, large) in [(1, Some("/gone.png")), (2, Some("/broken.png")), (3, None)] {
             let source = Source::new(id, Some(SMALL), large).unwrap();
             let art = card(&covers, &client, &source, ROOM).await.unwrap();
@@ -910,14 +1005,15 @@ mod tests {
         let away = Client::new("http://127.0.0.1:1/".parse().unwrap());
         let old = format!("7-{:016x}.png", hash(SMALL));
         std::fs::write(dir.path().join(&old), png(162, 216)).unwrap();
-        let covers = Covers::new(dir.path().to_path_buf());
-        let art = card(&covers, &away, &source(7), ROOM).await.unwrap();
-        assert_eq!(size(&art), (162, 216));
-        assert_eq!(files(dir.path()), [old], "kept until a better one comes");
-        assert!(card(&covers, &away, &source(8), ROOM).await.is_none());
-
-        let kept = format!("large-9-{:016x}.png", hash(LARGE));
-        std::fs::write(dir.path().join(kept), png(810, 1080)).unwrap();
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
+        assert!(card(&covers, &away, &source(7), ROOM).await.is_none());
+        let unscoped = format!("large-9-{:016x}.png", hash(LARGE));
+        std::fs::write(dir.path().join(&unscoped), png(20, 20)).unwrap();
+        assert!(card(&covers, &away, &source(9), ROOM).await.is_none());
+        covers.maintain();
+        assert!(files(dir.path()).is_empty());
+        let kept = covers.cache.path(hash(away.base().as_str()), &unscoped);
+        std::fs::write(kept, png(810, 1080)).unwrap();
         let art = card(&covers, &away, &source(9), ROOM).await.unwrap();
         assert_eq!(
             size(&art),
@@ -940,7 +1036,7 @@ mod tests {
             .await;
         let dir = tempfile::tempdir().unwrap();
         let client = Client::new(base_of(&server, "/"));
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let widest = Room::new(crate::details::WIDEST_CARD_COVER, 1.0);
         for width in [172, 186, 199, 220] {
             let height = width * 230 / 172;
@@ -957,7 +1053,7 @@ mod tests {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let client = Client::new(base_of(&server, "/"));
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let art = covers.card(&client, &source(7), ROOM, ROOM, || false).await;
         assert!(matches!(art, Ok(None)));
         assert!(server.received_requests().await.unwrap().is_empty());
@@ -970,7 +1066,7 @@ mod tests {
         serve(&server, "/big.png", big).await;
         let dir = tempfile::tempdir().unwrap();
         let client = Client::new(base_of(&server, "/"));
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         for id in [1, 2] {
             card(&covers, &client, &source(id), ROOM).await.unwrap();
         }
@@ -986,14 +1082,13 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(name), b"x").unwrap();
         }
-        covers.prune(&HashSet::from([1, 3]));
+        covers.prune(client.base().as_str(), &HashSet::from([1, 3]));
         let left = files(dir.path());
-        assert_eq!(left.len(), 4, "{left:?}");
-        assert!(left[0] == old(3) && left[1] == "large-2-x.png");
-        assert!(left[2] == "platform-gba.svg" && left[3].starts_with("thumb-1-"));
-        assert_eq!(covers.aspect(2), None);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].contains("_thumb-1-"));
+        assert_eq!(covers.aspect(client.base().as_str(), 2), None);
         covers.clear();
-        assert!(files(dir.path()).is_empty() && covers.aspect(1).is_none());
+        assert!(files(dir.path()).is_empty() && covers.aspect(client.base().as_str(), 1).is_none());
         card(&covers, &client, &source(1), ROOM).await.unwrap();
     }
 
@@ -1008,7 +1103,7 @@ mod tests {
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let client = Client::new(base_of(&server, "/"));
         let cover = "/assets/romm/resources/roms/1/7/cover/big.png?ts=1";
         let first = covers.ensure_large(&client, 7, cover).await.unwrap();
@@ -1019,7 +1114,7 @@ mod tests {
             .unwrap()
             .to_str()
             .unwrap()
-            .starts_with("large-7-"));
+            .contains("_large-7-"));
         assert_eq!(first.extension().unwrap(), "png");
     }
 
@@ -1039,7 +1134,7 @@ mod tests {
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let client = Client::new(base_of(&server, "/"));
         let (a, b) = tokio::join!(
             covers.ensure_large(&client, 9, "/cover"),
@@ -1048,7 +1143,10 @@ mod tests {
         let (a, b) = (a.unwrap(), b.unwrap());
         assert_eq!(a, b);
         assert_eq!(a.extension().unwrap(), "jpg");
-        assert_eq!(covers.cached_large(9, "/cover"), Some(a));
+        assert_eq!(
+            covers.cached_large(client.base().as_str(), 9, "/cover"),
+            Some(a)
+        );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
@@ -1067,7 +1165,7 @@ mod tests {
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let client = Client::new(base_of(&server, "/"));
         let shot = covers
             .ensure_screenshot(&client, 3, "/shot.jpg")
@@ -1080,13 +1178,22 @@ mod tests {
                 .unwrap(),
             shot
         );
-        assert_eq!(covers.cached_screenshot(3, "/shot.jpg"), Some(shot));
-        assert_eq!(covers.cached_large(3, "/shot.jpg"), None);
+        assert_eq!(
+            covers.cached_screenshot(client.base().as_str(), 3, "/shot.jpg"),
+            Some(shot)
+        );
+        assert_eq!(
+            covers.cached_large(client.base().as_str(), 3, "/shot.jpg"),
+            None
+        );
         assert!(covers
             .ensure_screenshot(&client, 3, "/missing.jpg")
             .await
             .is_err());
-        assert_eq!(covers.cached_screenshot(3, "/missing.jpg"), None);
+        assert_eq!(
+            covers.cached_screenshot(client.base().as_str(), 3, "/missing.jpg"),
+            None
+        );
     }
 
     #[tokio::test]
@@ -1099,7 +1206,7 @@ mod tests {
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let client = Client::new(base_of(&server, "/"));
         let icon = covers.ensure_icon(&client, "snes").await.unwrap();
         assert_eq!(covers.ensure_icon(&client, "snes").await.unwrap(), icon);
@@ -1133,11 +1240,14 @@ mod tests {
             .mount(&server)
             .await;
         let dir = tempfile::tempdir().unwrap();
-        let covers = Covers::new(dir.path().to_path_buf());
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
         let client = Client::new(base_of(&server, "/"));
         let icon = covers.ensure_icon(&client, "sms").await.unwrap();
         assert_eq!(icon.extension().unwrap(), "png");
-        assert_eq!(covers.cached_icon("sms"), Some(icon.clone()));
+        assert_eq!(
+            covers.cached_icon(client.base().as_str(), "sms"),
+            Some(icon.clone())
+        );
         assert_eq!(image::open(icon).unwrap().width(), 16);
     }
 }

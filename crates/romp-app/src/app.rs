@@ -79,7 +79,6 @@ struct Library {
     covers: CoverSlots,
     loading: HashSet<i64>,
     recent: RecentRows,
-    wanted: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl Default for Library {
@@ -94,7 +93,6 @@ impl Default for Library {
             covers: CoverSlots::default(),
             loading: HashSet::new(),
             recent: RecentRows::new(RECENT_ROWS),
-            wanted: Arc::default(),
         }
     }
 }
@@ -249,12 +247,14 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
         Keychain,
         FileSecrets::new(paths::data_dir().join("sign-ins.json")),
     ));
+    let rt = Runtime::new()?;
+    let covers = Arc::new(Covers::new(paths::covers_dir(), rt.handle().clone()));
     let shared = Shared {
-        rt: Runtime::new()?,
+        rt,
         store: Arc::new(Mutex::new(open_store()?)),
         tokens: sign_ins.romm(),
         ra_tokens: sign_ins.retro_achievements(),
-        covers: Arc::new(Covers::new(paths::covers_dir())),
+        covers,
         cores: Arc::new(Cores::new(paths::cores_dir())),
         http: reqwest::Client::builder()
             .user_agent(concat!("Romp/", env!("CARGO_PKG_VERSION")))
@@ -262,6 +262,8 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
             .read_timeout(Duration::from_secs(30))
             .build()?,
     };
+    let covers = shared.covers.clone();
+    shared.rt.spawn_blocking(move || covers.maintain());
     let ui = AppWindow::new()?;
     let players = crate::players::Assignments::from_json(
         shared.store.lock().unwrap().get("players").as_deref(),
@@ -790,6 +792,9 @@ impl Controller {
         if let Some(ui) = self.ui() {
             ui.set_server_label(client.base().host_str().unwrap_or_default().into());
         }
+        self.shared
+            .covers
+            .grid(client.base().as_str(), HashSet::new());
         *self.client.borrow_mut() = Some(client.clone());
         self.channels.set(None);
         self.forget_history();
@@ -1026,6 +1031,11 @@ impl Controller {
             store.clear_library();
             store.remove("server");
         }
+        self.game.take();
+        self.shared.covers.showing_page(HashSet::new());
+        self.badges.borrow_mut().clear();
+        self.icon_requests.borrow_mut().clear();
+        self.library.borrow_mut().loading.clear();
         self.library.borrow_mut().games.clear();
         self.rebuild_rows();
         self.reload_sidebar();
@@ -1188,7 +1198,8 @@ impl Controller {
         let mut lib = self.library.borrow_mut();
         lib.covers.clear();
         lib.recent.clear();
-        lib.wanted.lock().unwrap().clear();
+        let server = self.server();
+        self.shared.covers.grid(&server, HashSet::new());
         let total = lib.games.len();
         // A game in a library folder that can't be opened now is, for now, only on the server.
         let set = self.library_folder_set();
@@ -1215,7 +1226,7 @@ impl Controller {
                             focused: focus == Some(start + j),
                             favorite: g.favorite,
                             versions: g.versions as i32,
-                            aspect: shapes.aspect(self.shared.covers.aspect(g.id)),
+                            aspect: shapes.aspect(self.shared.covers.aspect(&server, g.id)),
                             ..GameCard::default()
                         };
                         if card_covers::item_source(g).is_none() {

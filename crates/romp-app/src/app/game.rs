@@ -18,7 +18,7 @@ use crate::store::GameDetail;
 use crate::xemu::{self, Xemu};
 use crate::{GameCard, Shot};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -38,8 +38,19 @@ struct CoverRequest {
 }
 
 impl CoverRequest {
-    fn current(self, latest: Option<Self>, _room: Option<Room>) -> bool {
-        latest.is_some_and(|request| request.id == self.id)
+    fn start(id: i64, room: Room, slot: &Cell<Option<Self>>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let request = Self {
+            id,
+            room,
+            number: NEXT.fetch_add(1, Ordering::Relaxed),
+        };
+        slot.set(Some(request));
+        request
+    }
+
+    fn current(self, latest: Option<Self>, room: Option<Room>) -> bool {
+        latest == Some(self) && room == Some(self.room)
     }
 }
 
@@ -47,6 +58,8 @@ pub(super) struct GameState {
     detail: GameDetail,
     pub(super) shots: Rc<VecModel<Shot>>,
     similar: Rc<VecModel<GameCard>>,
+    page_request: Cell<Option<CoverRequest>>,
+    similar_request: Cell<Option<CoverRequest>>,
     versions: Vec<i64>,
     pub(super) playthroughs: Option<super::playthroughs::Choices>,
 }
@@ -209,6 +222,7 @@ impl Controller {
         let Some(detail) = self.shared.store.lock().unwrap().game(id) else {
             return;
         };
+        self.shared.covers.showing_page(HashSet::from([id]));
         let local = self.local_shots(id);
         let offset = local.len();
         let shots = Rc::new(VecModel::from(
@@ -218,7 +232,7 @@ impl Controller {
                     let image = self
                         .shared
                         .covers
-                        .cached_screenshot(id, url)
+                        .cached_screenshot(&self.server(), id, url)
                         .and_then(|p| load_image(&p));
                     Shot {
                         loaded: image.is_some(),
@@ -232,6 +246,8 @@ impl Controller {
             detail: detail.clone(),
             shots: shots.clone(),
             similar: similar.clone(),
+            page_request: Cell::default(),
+            similar_request: Cell::default(),
             versions: Vec::new(),
             playthroughs: None,
         });
@@ -305,7 +321,7 @@ impl Controller {
             .filter(|(_, url)| {
                 self.shared
                     .covers
-                    .cached_screenshot(detail.id, url)
+                    .cached_screenshot(&self.server(), detail.id, url)
                     .is_none()
             })
             .map(|(i, url)| (i, url.clone()))
@@ -320,7 +336,11 @@ impl Controller {
         self.shared.rt.spawn(async move {
             for (index, url) in missing {
                 if let Ok(path) = covers.ensure_screenshot(&client, id, &url).await {
+                    let server = client.base().clone();
                     on_ui(move |c| {
+                        if c.server() != server.as_str() {
+                            return;
+                        }
                         let taken_since = c.shot_count(id).saturating_sub(offset + total);
                         c.show_screenshot(id, offset + taken_since + index, &path);
                     });
@@ -385,7 +405,13 @@ impl Controller {
         };
         self.shared.rt.spawn(async move {
             match client.similar(id, SIMILAR_LIMIT).await {
-                Ok(ids) => on_ui(move |c| c.show_similar(id, ids)),
+                Ok(ids) => on_ui(move |c| {
+                    if c.server() == client.base().as_str()
+                        && c.ui().is_some_and(|ui| ui.get_screen() == SCREEN_GAME)
+                    {
+                        c.show_similar(id, ids);
+                    }
+                }),
                 Err(e) => tracing::warn!("similar games for {id}: {e}"),
             }
         });
@@ -418,7 +444,7 @@ impl Controller {
                     focused: false,
                     favorite: false,
                     versions: 1,
-                    aspect: shapes.aspect(self.shared.covers.aspect(g.id)),
+                    aspect: shapes.aspect(self.shared.covers.aspect(&self.server(), g.id)),
                     ..GameCard::default()
                 };
                 if detail_source(g).is_none() {
@@ -434,6 +460,9 @@ impl Controller {
         if let Some(ui) = self.ui() {
             ui.set_game_similar_shelf(shelf);
         }
+        self.shared
+            .covers
+            .showing_page(games.iter().map(|g| g.id).chain([id]).collect());
         self.load_similar_covers(id);
     }
 
@@ -451,17 +480,27 @@ impl Controller {
         let (Some(client), (Some(room), Some(kept))) = (client, rooms) else {
             return;
         };
+        let Some(request) =
+            self.with_game(id, |g| CoverRequest::start(id, room, &g.similar_request))
+        else {
+            return;
+        };
         let covers = self.shared.covers.clone();
         self.shared.rt.spawn(async move {
             for source in sources {
                 let game = source.id();
                 let art = covers.card(&client, &source, room, kept, || true).await;
-                on_ui(move |c| c.show_similar_cover(id, game, art.ok().flatten().as_ref()));
+                on_ui(move |c| c.show_similar_cover(request, game, art.ok().flatten().as_ref()));
             }
         });
     }
 
-    fn show_similar_cover(&self, id: i64, game: i64, art: Option<&Art>) {
+    fn show_similar_cover(&self, request: CoverRequest, game: i64, art: Option<&Art>) {
+        let id = request.id;
+        let latest = self.with_game(id, |g| g.similar_request.get()).flatten();
+        if !request.current(latest, self.card_room()) {
+            return;
+        }
         let shapes = self.prefs.get().cover_shapes();
         let slug = || Some(self.shared.store.lock().unwrap().game(game)?.platform_slug);
         let badge = art
@@ -570,7 +609,7 @@ impl Controller {
         let id = detail.id;
         let source = detail_source(detail);
         let shapes = self.prefs.get().cover_shapes();
-        ui.set_game_cover_aspect(shapes.aspect(self.shared.covers.aspect(id)));
+        ui.set_game_cover_aspect(shapes.aspect(self.shared.covers.aspect(&self.server(), id)));
         self.set_page_badge(detail);
         // The library's own picture stands in until the large one is ready.
         let card = self.library_card(id).filter(|c| c.has_cover);
@@ -585,6 +624,10 @@ impl Controller {
         else {
             return;
         };
+        let Some(request) = self.with_game(id, |g| CoverRequest::start(id, room, &g.page_request))
+        else {
+            return;
+        };
         let covers = self.shared.covers.clone();
         self.shared.rt.spawn(async move {
             let art = match covers.page(&client, &source, room).await {
@@ -595,7 +638,7 @@ impl Controller {
                     .ok()
                     .flatten(),
             };
-            on_ui(move |c| c.show_game_cover(id, art.as_ref()));
+            on_ui(move |c| c.show_game_cover(request, art.as_ref()));
         });
     }
 
@@ -605,8 +648,11 @@ impl Controller {
         lib.rows.row_data(row)?.cards.row_data(column)
     }
 
-    fn show_game_cover(&self, id: i64, art: Option<&Art>) {
-        if self.current_game().map(|g| g.id) != Some(id) {
+    fn show_game_cover(&self, request: CoverRequest, art: Option<&Art>) {
+        let latest = self
+            .with_game(request.id, |g| g.page_request.get())
+            .flatten();
+        if !request.current(latest, self.page_room()) {
             return;
         }
         let Some(ui) = self.ui() else { return };
@@ -632,6 +678,7 @@ impl Controller {
     }
 
     pub(super) fn back_to_library(&self) {
+        self.shared.covers.showing_page(HashSet::new());
         self.clear_conflict();
         self.close_settings();
         if let Some(ui) = self.ui() {
@@ -2027,21 +2074,15 @@ mod tests {
     #[test]
     fn regression_only_the_latest_cover_for_this_scale_can_replace_the_picture() {
         for size in [details::CARD_COVER, details::PAGE_COVER] {
-            let first = CoverRequest {
-                id: 7,
-                room: Room::new(size, 1.0),
-                number: 1,
-            };
-            let second = CoverRequest {
-                id: 7,
-                room: Room::new(size, 2.0),
-                number: 2,
-            };
-            let third = CoverRequest { number: 3, ..first };
-            assert!(second.current(Some(second), Some(second.room)));
-            assert!(!first.current(Some(second), Some(second.room)));
-            assert!(!first.current(Some(third), Some(first.room)));
-            assert!(!second.current(Some(second), Some(first.room)));
+            let slot = Cell::default();
+            let first = CoverRequest::start(7, Room::new(size, 1.0), &slot);
+            let second = CoverRequest::start(7, Room::new(size, 2.0), &slot);
+            assert!(second.current(slot.get(), Some(second.room)));
+            assert!(!first.current(slot.get(), Some(second.room)));
+            assert!(!second.current(slot.get(), Some(first.room)));
+            let third = CoverRequest::start(7, first.room, &slot);
+            assert!(third.current(slot.get(), Some(first.room)));
+            assert!(!first.current(slot.get(), Some(first.room)));
             assert!(!first.current(None, Some(first.room)));
         }
     }

@@ -81,7 +81,7 @@ impl Controller {
         if let Some(badge) = self.badges.borrow().get(slug) {
             return badge.clone();
         }
-        let icon = self.shared.covers.cached_icon(slug);
+        let icon = self.shared.covers.cached_icon(&self.server(), slug);
         let Some(icon) = icon.and_then(|path| Image::load_from_path(&path).ok()) else {
             if self.icon_requests.borrow_mut().insert(slug.to_string()) {
                 self.fetch_icons(vec![slug.to_string()]);
@@ -147,7 +147,7 @@ impl Controller {
     }
 
     pub(super) fn row_shown(&self, row: usize) {
-        let (sources, wanted) = {
+        let sources: Vec<Source> = {
             let mut lib = self.library.borrow_mut();
             let (total, columns) = (lib.games.len(), lib.columns);
             lib.recent.push(row);
@@ -160,13 +160,12 @@ impl Controller {
                 .flat_map(|r| lib.games[row_range(r, total, columns)].iter())
                 .map(|g| g.id)
                 .collect();
-            *lib.wanted.lock().unwrap() = visible;
-            let sources: Vec<Source> = near(row)
+            self.shared.covers.grid(&self.server(), visible);
+            near(row)
                 .into_iter()
                 .flat_map(|r| lib.games[row_range(r, total, columns)].iter())
                 .filter_map(item_source)
-                .collect();
-            (sources, lib.wanted.clone())
+                .collect()
         };
         let client = self.client.borrow().clone();
         let rooms = (self.grid_room(), self.kept_room());
@@ -182,12 +181,14 @@ impl Controller {
                 }
             }
             let covers = self.shared.covers.clone();
-            let wanted = wanted.clone();
             let client = client.clone();
             self.shared.rt.spawn(async move {
-                let still = || wanted.lock().unwrap().contains(&id);
+                let still = || covers.wanted(client.base().as_str(), id);
                 let result = covers.card(&client, &source, room, kept, still).await;
                 on_ui(move |c| {
+                    if c.server() != client.base().as_str() {
+                        return;
+                    }
                     c.library.borrow_mut().loading.remove(&id);
                     match result {
                         Ok(Some(art)) => c.show_cover(id, room, &art),
@@ -203,7 +204,7 @@ impl Controller {
     }
 
     fn is_wanted(&self, id: i64) -> bool {
-        self.library.borrow().wanted.lock().unwrap().contains(&id)
+        self.shared.covers.wanted(&self.server(), id)
     }
 
     /// Loads a cover whose turn came while the rows were being laid out anew, and so was skipped.
@@ -284,11 +285,12 @@ impl Controller {
     }
 
     pub(super) fn prune_covers(&self) {
+        let server = self.server();
         let covers: Arc<_> = self.shared.covers.clone();
         let store = self.shared.store.clone();
         self.shared.rt.spawn_blocking(move || {
             let games = store.lock().unwrap().game_ids();
-            covers.prune(&games);
+            covers.prune(&server, &games);
         });
     }
 }

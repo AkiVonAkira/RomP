@@ -1087,9 +1087,15 @@ impl Controller {
     }
 
     pub(super) fn clear_images(&self) {
-        self.shared.covers.clear();
-        self.icon_requests.borrow_mut().clear();
-        self.measure_storage();
+        let covers = self.shared.covers.clone();
+        self.shared.rt.spawn_blocking(move || {
+            covers.clear();
+            on_ui(|c| {
+                c.icon_requests.borrow_mut().clear();
+                c.badges.borrow_mut().clear();
+                c.measure_storage();
+            });
+        });
     }
 
     pub(super) fn show_folder(&self) {
