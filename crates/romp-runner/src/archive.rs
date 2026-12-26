@@ -792,10 +792,10 @@ fn rename_data_files_to_index_refs(
     let mut consumed: Vec<usize> = Vec::new();
     let mut renamed_count = 0usize;
     for ref_name in references {
-        let ref_basename = Path::new(ref_name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(ref_name);
+        // A line such as `..` names no file, and joined as it is would leave the folder.
+        let Some(ref_basename) = Path::new(ref_name).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
         let target_path = base.join(ref_basename);
         if target_path.exists() {
             if let Some(idx) = extracted.iter().position(|(_, p)| p == &target_path) {
@@ -954,6 +954,22 @@ fn is_running(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sheet_line_that_names_no_file_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("game");
+        std::fs::create_dir(&base).unwrap();
+        let track = base.join("track");
+        std::fs::write(&track, b"data").unwrap();
+        let extracted = [("Game/track".to_string(), track.clone())];
+        let sheet = b"FILE \"..\" BINARY\nFILE \"a/..\" BINARY\n";
+        let refs = parse_cue_referenced_files(sheet);
+        assert_eq!(refs, ["..", "a/.."]);
+        let renamed = rename_data_files_to_index_refs(&base, &extracted, &refs, "Game/a.cue");
+        assert_eq!(renamed.unwrap(), 0);
+        assert_eq!(std::fs::read(track).unwrap(), b"data");
+    }
 
     #[test]
     fn scummvm_keeps_the_game_tree_and_prefers_its_hook() {
