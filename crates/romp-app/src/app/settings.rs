@@ -118,6 +118,7 @@ impl Controller {
         ui.set_pref_language(i32::from(prefs.language));
         ui.set_pref_appearance(i32::from(prefs.appearance));
         ui.set_pref_console_order(i32::from(prefs.console_order));
+        ui.set_pref_cover_look(i32::from(prefs.cover_look));
         ui.set_pref_ui_scale(
             UI_SCALES
                 .iter()
@@ -160,6 +161,7 @@ impl Controller {
             whats_new: self.prefs.get().whats_new,
             keep_unpacked_discs: ui.get_pref_keep_unpacked_discs(),
             console_order: u8::try_from(ui.get_pref_console_order()).unwrap_or(0),
+            cover_look: u8::try_from(ui.get_pref_cover_look()).unwrap_or(0),
         };
         let before = self.prefs.get();
         if prefs == before {
@@ -187,6 +189,9 @@ impl Controller {
         }
         if prefs.console_order != before.console_order {
             self.reload_sidebar();
+        }
+        if prefs.cover_look != before.cover_look {
+            self.rebuild_rows();
         }
         if prefs.language != before.language {
             crate::i18n::apply(crate::i18n::pick(prefs.language));
@@ -1082,9 +1087,15 @@ impl Controller {
     }
 
     pub(super) fn clear_images(&self) {
-        storage::clear_dir(&paths::covers_dir());
-        self.icon_requests.borrow_mut().clear();
-        self.measure_storage();
+        let covers = self.shared.covers.clone();
+        self.shared.rt.spawn_blocking(move || {
+            covers.clear();
+            on_ui(|c| {
+                c.icon_requests.borrow_mut().clear();
+                c.badges.borrow_mut().clear();
+                c.measure_storage();
+            });
+        });
     }
 
     pub(super) fn show_folder(&self) {

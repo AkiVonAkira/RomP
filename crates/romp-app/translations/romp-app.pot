@@ -602,6 +602,24 @@ msgid "Newest first"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint
+msgid "Covers"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid ""
+"Posters all have the same size. Real boxes keep the shape each game was sold "
+"in."
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "Posters"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "Real boxes"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
 msgid "Check for updates"
 msgstr ""
 

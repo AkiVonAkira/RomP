@@ -5,7 +5,7 @@ pub use collections::{CollectionItem, CollectionKind, CollectionRecord};
 use crate::romm::types::{Platform, PlayStatus, Progress, Rom, RomMetadata, ServerFile};
 use crate::versions;
 use rusqlite::{params, Connection};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +25,8 @@ pub struct GameItem {
     pub title: String,
     pub platform: String,
     pub platform_slug: String,
-    pub cover: Option<String>,
+    pub cover_small: Option<String>,
+    pub cover_large: Option<String>,
     pub downloaded: bool,
     pub favorite: bool,
     /// How many ROMs are versions of this game, itself included.
@@ -747,7 +748,7 @@ impl Store {
                  )
                  SELECT g.id, g.title, COALESCE(p.name, ''), g.cover_small, g.local_path IS NOT NULL,
                         g.group_favorite, COALESCE(p.slug, ''),
-                        1 + (SELECT COUNT(*) FROM ({linked})), g.local_path
+                        1 + (SELECT COUNT(*) FROM ({linked})), g.local_path, g.cover_large
                  FROM ranked g LEFT JOIN platforms p ON p.id = g.platform_id
                  WHERE (g.n = 1 OR (?3 = 0 AND g.picked = 1))
                    AND (?3 = 0 OR g.local_path IS NOT NULL)
@@ -782,12 +783,13 @@ impl Store {
                     id: r.get(0)?,
                     title: r.get(1)?,
                     platform: r.get(2)?,
-                    cover: r.get(3)?,
+                    cover_small: r.get(3)?,
                     downloaded: r.get(4)?,
                     favorite: r.get(5)?,
                     platform_slug: r.get(6)?,
                     versions: r.get(7)?,
                     local_path: r.get(8)?,
+                    cover_large: r.get(9)?,
                 })
             },
         )
@@ -1404,6 +1406,14 @@ impl Store {
         }
     }
 
+    pub fn game_ids(&self) -> HashSet<i64> {
+        let mut stmt = self.conn.prepare("SELECT id FROM games").expect("prepare");
+        stmt.query_map([], |r| r.get(0))
+            .expect("query")
+            .filter_map(Result::ok)
+            .collect()
+    }
+
     pub fn game_count(&self) -> usize {
         self.conn
             .query_row("SELECT COUNT(*) FROM games", [], |r| r.get::<_, i64>(0))
@@ -1766,7 +1776,7 @@ mod tests {
         let mut r = rom(1, 1, "A", "t");
         r.path_cover_small = Some(String::new());
         s.upsert_games(&[r]);
-        assert_eq!(s.games(&GameFilter::default())[0].cover, None);
+        assert_eq!(s.games(&GameFilter::default())[0].cover_small, None);
     }
 
     #[test]

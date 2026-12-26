@@ -94,7 +94,17 @@ struct Args {
     smoke: Option<PathBuf>,
 }
 
+/// Has large buffers go back to the system once they're freed. glibc otherwise keeps those from
+/// decoding pictures for every thread that did some: about 100 MB after scrolling the library.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn return_large_buffers() {
+    // SAFETY: `mallopt` only sets a number, before any other thread runs.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20) };
+}
+
 fn main() -> anyhow::Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    return_large_buffers();
     // The old data folder only moves into a data folder that isn't there yet, so the log
     // folder inside it comes after.
     let adopted = paths::adopt_legacy_data(&paths::data_dir());

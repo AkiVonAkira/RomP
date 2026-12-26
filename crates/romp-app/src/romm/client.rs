@@ -655,6 +655,25 @@ impl Client {
         self.get_json("/api/roms/identifiers", &[]).await
     }
 
+    pub async fn fetch_image(&self, path: &str, limit: usize) -> Result<Vec<u8>, Error> {
+        let mut response = self.send(self.request(reqwest::Method::GET, path)).await?;
+        let too_large = || Error::Decode("the picture is too large".into());
+        if response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+        {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Unreachable)? {
+            if chunk.len() > limit - bytes.len() {
+                return Err(too_large());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     pub async fn fetch_bytes(&self, path: &str) -> Result<Vec<u8>, Error> {
         let resp = self.send(self.request(reqwest::Method::GET, path)).await?;
         Ok(resp.bytes().await.map_err(|_| Error::Unreachable)?.to_vec())

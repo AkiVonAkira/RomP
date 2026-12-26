@@ -29,6 +29,8 @@ pub struct Preferences {
     pub keep_unpacked_discs: bool,
     /// The sidebar's consoles: 0 by name, 1 oldest first and 2 newest first.
     pub console_order: u8,
+    /// How covers look: 0 as posters of one size, 1 as boxes in their own shapes.
+    pub cover_look: u8,
 }
 
 impl Default for Preferences {
@@ -49,6 +51,7 @@ impl Default for Preferences {
             whats_new: true,
             keep_unpacked_discs: false,
             console_order: 0,
+            cover_look: 0,
         }
     }
 }
@@ -75,6 +78,9 @@ impl Preferences {
         if prefs.console_order > 2 {
             prefs.console_order = 0;
         }
+        if prefs.cover_look > 1 {
+            prefs.cover_look = 0;
+        }
         prefs
     }
 
@@ -84,6 +90,14 @@ impl Preferences {
             1 => ColorScheme::Light,
             2 => ColorScheme::Dark,
             _ => ColorScheme::Unknown,
+        }
+    }
+
+    pub fn cover_shapes(self) -> crate::details::CoverShapes {
+        use crate::details::CoverShapes;
+        match self.cover_look {
+            1 => CoverShapes::Own,
+            _ => CoverShapes::Posters,
         }
     }
 
@@ -218,5 +232,14 @@ mod tests {
         let p = Preferences::from_json(Some(r#"{"language": 2}"#));
         assert_eq!(p.language, 2);
         assert_eq!(Preferences::default().language, 0);
+    }
+
+    #[test]
+    fn covers_are_posters_unless_real_boxes_are_chosen() {
+        use crate::details::CoverShapes;
+        let shapes = |json| Preferences::from_json(Some(json)).cover_shapes();
+        assert_eq!(shapes("{}"), CoverShapes::Posters);
+        assert_eq!(shapes(r#"{"cover_look": 1}"#), CoverShapes::Own);
+        assert_eq!(shapes(r#"{"cover_look": 9}"#), CoverShapes::Posters);
     }
 }

@@ -8,6 +8,16 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 - Play ScummVM adventure games from folders, ZIP or 7z archives with a mouse, keyboard or controller. RomP installs the core and its system files, supports automatic game detection and `.scummvm` launchers, and syncs in-game saves with RomM.
 - Adjust captured mouse speed from 10% to 300% in General settings or the in-game menu. The setting applies across systems in both windowed and full-screen play.
+- Choose how covers look under **Covers** in General settings: **Posters** all have the same size, and **Real boxes** keep the shape each game was sold in.
+
+### Changed
+
+- Covers are sharp at every interface size and screen scale: RomP makes them from RomM's large cover, at the size they're shown.
+- A game with no cover shows its title and its console's icon and colour.
+
+### Fixed
+
+- Covers are never cut off, in the library, on a game's page or among similar games.
 
 ## [0.25.0] - 2026-12-20
 

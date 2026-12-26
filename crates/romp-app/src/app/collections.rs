@@ -351,7 +351,7 @@ impl Controller {
             let image = self
                 .shared
                 .covers
-                .cached_icon(&p.slug)
+                .cached_icon(&self.server(), &p.slug)
                 .and_then(|icon| Image::load_from_path(&icon).ok());
             if image.is_none() && self.icon_requests.borrow_mut().insert(p.slug.clone()) {
                 missing_icons.push(p.slug.clone());
