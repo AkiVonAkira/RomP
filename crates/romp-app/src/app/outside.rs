@@ -276,7 +276,17 @@ impl Controller {
                 with_controller(|c| c.external_closed(&name, code, log));
             });
         };
-        match crate::external::launch(start.spawn.command(), &start.name, on_exit) {
+        let is_port = start
+            .saves
+            .as_ref()
+            .and_then(|s| s.folder.as_ref())
+            .is_some_and(|f| f.port.is_some());
+        let launched = if is_port {
+            crate::external::launch_tree(start.spawn.command(), &start.name, on_exit)
+        } else {
+            crate::external::launch(start.spawn.command(), &start.name, on_exit)
+        };
+        match launched {
             Ok(running) => {
                 *self.running.borrow_mut() = Some(play::RunningGame::External(running));
                 *self.outside_saves.borrow_mut() = start.saves;

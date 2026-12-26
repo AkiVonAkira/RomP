@@ -435,7 +435,7 @@ impl Spawn {
     }
 }
 
-/// A program that was started. It counts as running until its process tree has ended.
+/// A program that was started.
 pub struct Running {
     waiter: Option<std::thread::JoinHandle<()>>,
 }
@@ -519,19 +519,18 @@ mod tree {
     use std::io;
     use std::os::windows::{io::AsRawHandle, process::CommandExt};
     use std::process::{Child, Command};
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
-        SetInformationJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
     };
-    use windows_sys::Win32::System::SystemServices::JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO;
     use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, CREATE_SUSPENDED, INFINITE, THREAD_SUSPEND_RESUME,
+        OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
     };
-    use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
 
     struct Handle(HANDLE);
     impl Drop for Handle {
@@ -539,18 +538,19 @@ mod tree {
             unsafe { CloseHandle(self.0) };
         }
     }
-    // SAFETY: Win32 job and IO completion port handles can be waited on and closed from any thread.
+    // SAFETY: Win32 job handles can be queried and closed from any thread.
     unsafe impl Send for Handle {}
 
-    pub(super) struct Tree(Option<(Handle, Handle)>);
+    pub(super) struct Tree(Option<Handle>);
 
     pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
-        let prepared = create_job();
-        if prepared.is_some() {
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        let job = (!job.is_null()).then_some(Handle(job));
+        if job.is_some() {
             command.creation_flags(CREATE_SUSPENDED);
         }
         let mut child = command.spawn()?;
-        let Some((job, iocp)) = prepared else {
+        let Some(job) = job else {
             return Ok((child, Tree(None)));
         };
         let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
@@ -565,51 +565,37 @@ mod tree {
                 io::Error::last_os_error()
             );
         }
-        Ok((child, Tree((assigned != 0).then_some((job, iocp)))))
+        Ok((child, Tree((assigned != 0).then_some(job))))
     }
 
     impl Tree {
         pub(super) fn wait(self, child: &mut Child) -> Option<i32> {
-            if let Some((job, iocp)) = self.0 {
-                let (mut msg, mut key, mut overlapped) = (0u32, 0usize, std::ptr::null_mut());
-                while unsafe {
-                    GetQueuedCompletionStatus(iocp.0, &mut msg, &mut key, &mut overlapped, INFINITE)
-                } != 0
-                {
-                    if key == job.0 as usize && msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO {
-                        break;
-                    }
+            let code = child.wait().ok().and_then(|status| status.code());
+            if let Some(job) = self.0 {
+                while active_processes(job.0) > 0 {
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
-            child.wait().ok().and_then(|status| status.code())
+            code
         }
     }
 
-    fn create_job() -> Option<(Handle, Handle)> {
-        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        if job.is_null() {
-            return None;
-        }
-        let job = Handle(job);
-        let iocp =
-            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
-        if iocp.is_null() {
-            return None;
-        }
-        let iocp = Handle(iocp);
-        let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
-            CompletionKey: job.0,
-            CompletionPort: iocp.0,
-        };
+    fn active_processes(job: HANDLE) -> u32 {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         let ok = unsafe {
-            SetInformationJobObject(
-                job.0,
-                JobObjectAssociateCompletionPortInformation,
-                std::ptr::from_ref(&assoc).cast(),
-                std::mem::size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
             )
         };
-        (ok != 0).then_some((job, iocp))
+        if ok == 0 {
+            0
+        } else {
+            info.ActiveProcesses
+        }
     }
 
     fn resume_process(pid: u32) -> io::Result<()> {
@@ -643,8 +629,26 @@ mod tree {
 
 /// Starts the emulator and calls `on_exit` with its exit code and the last lines it printed.
 pub fn launch(
+    command: std::process::Command,
+    label: &str,
+    on_exit: impl FnOnce(Option<i32>, Vec<String>) + Send + 'static,
+) -> std::io::Result<Running> {
+    launch_inner(command, label, false, on_exit)
+}
+
+/// Starts a port and waits for its whole process tree before calling `on_exit`.
+pub fn launch_tree(
+    command: std::process::Command,
+    label: &str,
+    on_exit: impl FnOnce(Option<i32>, Vec<String>) + Send + 'static,
+) -> std::io::Result<Running> {
+    launch_inner(command, label, true, on_exit)
+}
+
+fn launch_inner(
     mut command: std::process::Command,
     label: &str,
+    wait_for_tree: bool,
     on_exit: impl FnOnce(Option<i32>, Vec<String>) + Send + 'static,
 ) -> std::io::Result<Running> {
     let label = label.to_string();
@@ -652,10 +656,18 @@ pub fn launch(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let (mut child, tree) = tree::spawn(&mut command)?;
+    let (mut child, tree) = if wait_for_tree {
+        let (child, tree) = tree::spawn(&mut command)?;
+        (child, Some(tree))
+    } else {
+        (command.spawn()?, None)
+    };
     let stderr = spawn_stderr_reader(child.stderr.take().expect("stderr is piped"), label);
     let waiter = std::thread::spawn(move || {
-        let code = tree.wait(&mut child);
+        let code = match tree {
+            Some(tree) => tree.wait(&mut child),
+            None => child.wait().ok().and_then(|status| status.code()),
+        };
         let tail = take_stderr_tail(&stderr);
         on_exit(code, tail);
     });
@@ -937,13 +949,42 @@ mod tests {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", &script]);
         let (tx, rx) = std::sync::mpsc::channel();
-        let _running = launch(cmd, "launcher", move |code, _| {
+        let _running = launch_tree(cmd, "launcher", move |code, _| {
             let _ = tx.send((code, done.is_file()));
         })
         .unwrap();
         let (code, wrote) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(code, Some(0));
         assert!(wrote, "on_exit fired before the launched child finished");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn emulator_launch_does_not_wait_for_outliving_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = format!(
+            "sh -c 'echo $$ > \"$1\"; exec sleep 30' _ '{}' </dev/null >/dev/null 2>&1 & while [ ! -s '{}' ]; do sleep 0.01; done",
+            pid_file.display(),
+            pid_file.display()
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &script]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _running = launch(cmd, "emu", move |code, _| {
+            let _ = tx.send(code);
+        })
+        .unwrap();
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid.trim().parse::<i32>() {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+        assert_eq!(
+            result.expect("emulator launch waited for an outliving child"),
+            Some(0)
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -959,7 +1000,7 @@ mod tests {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", &script]);
         let (tx, rx) = std::sync::mpsc::channel();
-        let _running = launch(cmd, "detached", move |code, log| {
+        let _running = launch_tree(cmd, "detached", move |code, log| {
             let _ = tx.send((code, log));
         })
         .unwrap();

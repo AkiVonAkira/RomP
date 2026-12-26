@@ -6,7 +6,7 @@ pub(crate) use port::{prepare_port, PortAction, PortLock};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn md5_hex(bytes: &[u8]) -> String {
@@ -540,7 +540,7 @@ fn save_files(root: &Path) -> io::Result<Vec<PathBuf>> {
 
 /// Only a whole copy becomes visible. The staging folder can be discarded after a crash.
 fn copy_saves(from: &Path, to: &Path) -> io::Result<()> {
-    let _held = hold(&[from]);
+    let _held = hold();
     if to.try_exists()? {
         return Ok(());
     }
@@ -608,7 +608,7 @@ pub fn before_change(store: &Store, dir: &Path, game: Option<&GameSaves>) -> io:
     if store.get(&key).is_some() {
         return Ok(());
     }
-    let _held = hold(&[dir]);
+    let _held = hold();
     crate::swap::recover(dir)?;
     if let Some(game) = game {
         if let Some(folder) = game.folder.as_ref().filter(|f| f.port.is_none()) {
@@ -674,12 +674,12 @@ pub fn before_claim(
         if !crate::azahar_saves::is_save_folder(&dir)? {
             continue;
         }
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_CLAIM_HOOK.lock().unwrap().clone() {
+            hook(&dir);
+        }
         let generation = {
-            let _held = hold(&[&dir]);
-            #[cfg(test)]
-            if let Some(hook) = BEFORE_CLAIM_HOOK.lock().unwrap().clone() {
-                hook(&dir);
-            }
+            let _held = hold();
             crate::swap::recover(&dir)?;
             permanent_copy(&dir)?
         };
@@ -767,7 +767,7 @@ pub fn begin_play(
     let port = prepare_port(store, game, PortAction::Use)?;
     keep_cut_short(store, game)?;
     before_change(store, &game.dir, Some(game))?;
-    let _held = hold(&[&game.dir]);
+    let _held = hold();
     crate::swap::recover(&game.dir)?;
     if let Some(folder) = game.sram_path().parent() {
         std::fs::create_dir_all(folder)?;
@@ -793,7 +793,7 @@ pub fn keep_cut_short(store: &mut Store, game: &GameSaves) -> io::Result<()> {
         return Ok(());
     }
     {
-        let _held = hold(&[&game.dir]);
+        let _held = hold();
         crate::swap::recover(&game.dir)?;
         backup(&game.dir, &game.save_file)?;
     }
@@ -810,49 +810,13 @@ pub(crate) fn settle_last_play(store: &SyncStore, game: &GameSaves) -> Result<()
         .map_err(|e| Error::Refused(format!("could not prepare the last save: {e}")))
 }
 
-pub(super) struct FolderGuard(Vec<PathBuf>);
-
-fn folder_locks() -> &'static (
-    Mutex<std::collections::HashSet<PathBuf>>,
-    std::sync::Condvar,
-) {
-    static LOCKS: std::sync::OnceLock<(
-        Mutex<std::collections::HashSet<PathBuf>>,
-        std::sync::Condvar,
-    )> = std::sync::OnceLock::new();
-    LOCKS.get_or_init(Default::default)
-}
-
-impl Drop for FolderGuard {
-    fn drop(&mut self) {
-        let (lock, cv) = folder_locks();
-        let mut held = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for path in &self.0 {
-            held.remove(path);
-        }
-        cv.notify_all();
-    }
-}
-
-/// Held per save folder while saves are read or replaced: reading packs a folder save, and would
-/// pack a folder that is only half replaced, while copying one folder must not stall another.
-pub(super) fn hold(dirs: &[&Path]) -> FolderGuard {
-    let mut paths: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
-    paths.sort();
-    paths.dedup();
-    let (lock, cv) = folder_locks();
-    let mut held = lock
+/// Held while saves are read or replaced: reading packs a folder save, and would pack a folder
+/// that is only half replaced.
+fn hold() -> MutexGuard<'static, ()> {
+    static SAVES: Mutex<()> = Mutex::new(());
+    SAVES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    while paths.iter().any(|p| held.contains(p)) {
-        held = cv
-            .wait(held)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
-    held.extend(paths.iter().cloned());
-    FolderGuard(paths)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The file a core keeps its in-game saves in, relative to the game's save folder, and the
@@ -899,7 +863,7 @@ pub fn in_game_save(core_id: &str, dir: &Path, rom: Option<&Path>) -> (String, S
 /// The in-game save as it is now. Folder saves are packed from their folders
 /// first, so a game played since the last sync is seen.
 pub(crate) fn read_save(game: &GameSaves) -> io::Result<Vec<u8>> {
-    let _held = hold(&[&game.dir]);
+    let _held = hold();
     read_held(game)
 }
 
@@ -1535,7 +1499,7 @@ fn install_at(
         );
         return Ok(SramOutcome::Unreadable);
     }
-    let _held = hold(&[&game.dir]);
+    let _held = hold();
     let cut =
         cut_short(game).map_err(|e| Error::Refused(format!("could not read its saves: {e}")))?;
     if cut {
