@@ -98,6 +98,10 @@ impl Default for Library {
 }
 
 impl Library {
+    fn enter_server(&mut self, covers: &Covers, server: &str) {
+        covers.grid(server, HashSet::new());
+    }
+
     fn shelf_heights(&self) -> Vec<f32> {
         let grown = self.card_width / CARD_COVER.0;
         self.shelves.iter().map(|s| (s * grown).round()).collect()
@@ -792,9 +796,9 @@ impl Controller {
         if let Some(ui) = self.ui() {
             ui.set_server_label(client.base().host_str().unwrap_or_default().into());
         }
-        self.shared
-            .covers
-            .grid(client.base().as_str(), HashSet::new());
+        self.library
+            .borrow_mut()
+            .enter_server(&self.shared.covers, client.base().as_str());
         *self.client.borrow_mut() = Some(client.clone());
         self.channels.set(None);
         self.forget_history();
@@ -1395,5 +1399,26 @@ async fn poll_until_done(client: Client, auth: DeviceAuth) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn review_pairing_again_allows_the_same_game_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let covers = Covers::new(dir.path().into(), tokio::runtime::Handle::current());
+        let mut library = Library::default();
+        library.enter_server(&covers, "https://first.example/");
+        covers.grid("https://first.example/", HashSet::from([7]));
+        assert!(library.loading.insert(7));
+        library.enter_server(&covers, "https://second.example/");
+        assert!(!covers.wanted("https://first.example/", 7));
+        assert!(
+            library.loading.insert(7),
+            "the first server still owns the request"
+        );
     }
 }

@@ -286,6 +286,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_a_cached_picture_never_waits_for_the_disk_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into());
+        let path = cache.path(hash("one"), "thumb-1-0000000000000001-172-12x23.png");
+        cache.store(path.clone(), b"1234").unwrap();
+        std::thread::scope(|scope| {
+            let scan = cache.disk.lock().unwrap();
+            let (done, result) = std::sync::mpsc::channel();
+            let reader = &cache;
+            scope.spawn(move || {
+                reader.touch(&path);
+                let _ = done.send(());
+            });
+            let ready = result.recv_timeout(std::time::Duration::from_secs(2));
+            drop(scan);
+            assert!(
+                ready.is_ok(),
+                "showing the picture waited for the disk scan"
+            );
+        });
+    }
+
+    #[test]
+    fn review_another_windows_new_thumbnails_survive_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Cache::new(dir.path().into());
+        let server = hash("one");
+        let old = first.path(server, "thumb-1-0000000000000001-172-12x23.png");
+        first.store(old, b"1234").unwrap();
+        let second = Cache::new(dir.path().into());
+        let sharper = first.path(server, "thumb-1-0000000000000001-344-24x46.png");
+        let new = first.path(server, "thumb-2-0000000000000002-172-12x23.png");
+        first.store(sharper.clone(), b"sharp").unwrap();
+        first.store(new.clone(), b"new").unwrap();
+        second.prune(Some((server, &HashSet::from([1]))));
+        assert!(sharper.exists() && new.exists());
+        assert_eq!(second.disk.lock().unwrap().bytes, 8);
+    }
+
+    #[test]
+    fn review_only_abandoned_temporary_files_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into());
+        let path = cache.path(hash("one"), "thumb-1-0000000000000001-172-12x23.png");
+        let fresh = path.with_extension("4321.tmp");
+        let old = path.with_extension("1234.tmp");
+        let legacy = dir.path().join("large-2-0000000000000002.1234-1.tmp");
+        std::fs::write(&fresh, b"writing").unwrap();
+        for file in [&old, &legacy] {
+            std::fs::File::create(file)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        cache.prune(None);
+        assert!(fresh.exists());
+        assert!(!old.exists() && !legacy.exists());
+    }
+
+    #[test]
     fn least_recently_used_files_go_first_across_servers_except_visible_games() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::new(dir.path().into());
