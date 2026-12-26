@@ -562,15 +562,6 @@ fn cut_short(game: &GameSaves) -> io::Result<bool> {
     game.dir.join(PLAYING).try_exists()
 }
 
-fn remember_saves(game: &GameSaves, playing: bool) -> io::Result<()> {
-    if let Some(folder) = game.folder.as_ref().filter(|_| game.emulator == "lichii") {
-        for path in folder.paths() {
-            crate::accounts::remember(path, playing)?;
-        }
-    }
-    crate::accounts::remember(&game.dir, playing)
-}
-
 /// Makes a game's saves ready for its emulator. A game must not start when this fails: its save
 /// may still be half replaced. Makes the folder the in-game save goes in too, as ARMSX2 won't
 /// make its memory card's: the game then finds no card inserted, and has nothing to save to.
@@ -584,14 +575,11 @@ pub fn begin_play(store: &mut Store, game: &GameSaves) -> io::Result<()> {
     if !crate::session::Ending::CutShort.trusts(game) {
         crate::swap::write(&game.dir.join(PLAYING), b"")?;
     }
-    remember_saves(game, true).inspect_err(|_| end_play(game))
+    Ok(())
 }
 
 /// The emulator finished its saves, or never started.
 pub fn end_play(game: &GameSaves) {
-    if let Err(e) = remember_saves(game, false) {
-        tracing::warn!("recording saves: {e}");
-    }
     if let Err(e) = crate::swap::remove(&game.dir.join(PLAYING)) {
         tracing::warn!("noting that {} ended: {e}", game.title);
     }
@@ -610,7 +598,6 @@ pub fn keep_cut_short(store: &mut Store, game: &GameSaves) -> io::Result<()> {
         backup(&game.dir, &game.save_file)?;
     }
     forget_synced(store, game);
-    remember_saves(game, false)?;
     crate::swap::remove(&game.dir.join(PLAYING))
 }
 
@@ -1367,7 +1354,6 @@ fn install_at(
         });
     }
     crate::swap::replace(&game.dir, &targets).map_err(io_err)?;
-    remember_saves(game, false).map_err(io_err)?;
     Ok(SramOutcome::Downloaded {
         backup: backup_path,
     })
@@ -1406,8 +1392,7 @@ pub(crate) fn install_state(
         Some(png) => replace_file(&picture_path, &png),
         None => crate::swap::remove(&picture_path),
     }
-    .map_err(io_err)?;
-    remember_saves(game, false).map_err(io_err)
+    .map_err(io_err)
 }
 
 /// What a sync does with a game's in-game save.
@@ -1483,7 +1468,17 @@ pub async fn sync_sram(
         (SramAction::Download, local, Some(server)) => {
             download_into(client, store, device_id, game, &server, local.as_deref()).await
         }
-        (SramAction::Ask, _, server) => Ok(conflict(server)),
+        (SramAction::Ask, _, server) => {
+            if let Some(save) = server.as_ref().filter(|save| save.content_hash.is_none()) {
+                let bytes = client.download_save(save.id, device_id, None, None).await?;
+                let hash = content_hash(&bytes);
+                if local_md5.as_ref() == Some(&hash) {
+                    record_save(store, game, &hash)?;
+                    return Ok(SramOutcome::InSync);
+                }
+            }
+            Ok(conflict(server))
+        }
         _ => {
             if let Some(md5) = local_md5 {
                 record_save(store, game, &md5)?;
@@ -2852,33 +2847,6 @@ mod tests {
         std::fs::write(path, body).unwrap();
     }
 
-    #[test]
-    fn upgrade_packed_zip_survives_shared_restart() {
-        use crate::accounts::{enter, Account, SignIn};
-        let dir = tempfile::tempdir().unwrap();
-        let server = "http://fixture/";
-        let first = dir.path().join(crate::paths::server_key(server));
-        let player = |id| {
-            SignIn::new(
-                server,
-                &format!("token-{id}"),
-                Some(Account {
-                    server: crate::paths::server_key(server),
-                    id,
-                    name: String::new(),
-                }),
-            )
-        };
-        enter(&first, &player(1)).unwrap();
-        enter(&first, &player(2)).unwrap();
-        let game = azahar_game(&first.join("7"));
-        begin_play(&mut Store::open_in_memory().unwrap(), &game).unwrap();
-        put(&game.dir, AZAHAR_SAVE, b"played");
-        end_play(&game);
-        let packed = read_save(&game).unwrap();
-        enter(&first, &player(1)).unwrap();
-        assert_eq!(std::fs::read(game.sram_path()).unwrap(), packed);
-    }
     fn azahar_zip(body: &[u8]) -> Vec<u8> {
         let from = tempfile::tempdir().unwrap();
         put(from.path(), AZAHAR_SAVE, body);
@@ -3543,6 +3511,28 @@ mod tests {
                 md5: content_hash(bytes),
                 synced_at: 1,
             }))
+        }
+
+        #[tokio::test]
+        async fn no_question_for_identical_bytes_without_a_hash_or_record() {
+            let server = MockServer::start().await;
+            let dir = tempfile::tempdir().unwrap();
+            let game = plain_game(dir.path());
+            put(dir.path(), SRAM_FILE, b"played");
+            lists(&server, json!([remote(4, None, "snes9x")])).await;
+            answers(&server, "GET", "/api/saves/4/content", |_| {
+                ResponseTemplate::new(200).set_body_bytes(b"played".to_vec())
+            })
+            .await;
+            let store = synced_store(None);
+            assert_eq!(
+                sync_sram(&client(&server), &store, "dev", &game)
+                    .await
+                    .unwrap(),
+                SramOutcome::InSync
+            );
+            assert_eq!(last(&store), Some(content_hash(b"played")));
+            assert_eq!(sent(&server, "POST").await, 0);
         }
 
         #[tokio::test]

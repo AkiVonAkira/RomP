@@ -113,11 +113,12 @@ pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
+pub fn server_hash(server: &str) -> u32 {
+    fnv1a(server.trim_end_matches('/').as_bytes()) as u32
+}
+
 pub fn server_key(server: &str) -> String {
-    format!(
-        "server-{:08x}",
-        fnv1a(server.trim_end_matches('/').as_bytes()) as u32
-    )
+    format!("server-{:08x}", server_hash(server))
 }
 
 pub fn server_roms_dir(server: &str) -> PathBuf {

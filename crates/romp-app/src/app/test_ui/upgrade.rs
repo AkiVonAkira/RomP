@@ -103,8 +103,7 @@ fn upgrade_one_person_one_pc() {
                 assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), *date);
             }
             c.open_game(game.rom_id);
-            assert!(ui.get_recovery_text().is_empty());
-            assert!(!ui.get_recovery_choice() && !ui.get_save_conflict() && !ui.get_dialog_open());
+            assert!(!ui.get_save_conflict() && !ui.get_dialog_open());
         }
     };
     c.shared.tokens.save(&url, "fixture").unwrap();
@@ -126,12 +125,8 @@ fn upgrade_one_person_one_pc() {
     c.start();
     c.signed_in(Ok(user(1, "ada")));
     check(&expected);
-    let who = c.account().unwrap();
     let other_store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
-    let other_sync = crate::store::SyncStore::new(&other_store);
-    let other_root = paths::server_saves_dir(&second_data, &url);
-    crate::accounts::enter(&other_root, &who).unwrap();
-    crate::accounts::enter(&second_data.join("lichii"), &who).unwrap();
+    let other_sync = crate::store::SyncStore::new(&other_store, None);
     let client = c.client.borrow().clone().unwrap();
     for (((game, _), (other, other_file)), (raw, packed, date)) in
         first.iter().zip(&second).zip(&expected)
@@ -155,7 +150,7 @@ fn upgrade_one_person_one_pc() {
                     .and(query_param("rom_id", id.to_string()))
                     .and(query_param("device_id", device))
                     .respond_with(ResponseTemplate::new(200).set_body_json(listed))
-                    .expect(1)
+                    .expect(if id == 1 && device == "first" { 2 } else { 1 })
                     .mount(&mock)
                     .await;
             }
@@ -173,12 +168,33 @@ fn upgrade_one_person_one_pc() {
                 .expect(1)
                 .mount(&mock)
                 .await;
-            assert!(matches!(
-                saves::sync_sram(&client, &c.sync_store(), "first", game)
-                    .await
-                    .unwrap(),
-                SramOutcome::Uploaded
-            ));
+            let sync = c.sync_store();
+            let mut outcome = saves::sync_sram(&client, &sync, "first", game)
+                .await
+                .unwrap();
+            if id == 1 {
+                let SramOutcome::Conflict(question) = outcome else {
+                    panic!("unscoped record decided a conflict")
+                };
+                check(&expected);
+                Mock::given(path("/api/saves/1/content"))
+                    .and(query_param("device_id", "first"))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(b"previous".to_vec()))
+                    .expect(1)
+                    .mount(&mock)
+                    .await;
+                outcome = saves::answer_save(
+                    &client,
+                    &sync,
+                    "first",
+                    game,
+                    &question,
+                    saves::Keep::Local,
+                )
+                .await
+                .unwrap();
+            }
+            assert!(matches!(outcome, SramOutcome::Uploaded));
             assert!(matches!(
                 saves::sync_sram(&client, &other_sync, "second", other)
                     .await
@@ -201,20 +217,374 @@ fn upgrade_one_person_one_pc() {
 }
 
 #[test]
-fn upgrade_crashed_emulator_does_not_block_claims() {
-    let (c, ui, _dir) = controller();
+fn continuity_repair_keeps_progress_from_before_confirmation() {
+    let (c, _ui, _dir) = controller();
     let old = old_saves(SERVER);
+    old_settings(&c);
     c.start();
+    c.set_offline(true);
+    std::fs::write(c.save_dir(1).join("game.srm"), b"offline progress").unwrap();
+    c.signed_in(Err(Error::Unauthorized));
     pair(&c, Some(user(1, "ada")));
-    kept_apart(&c, &ui, &old);
-    let mut card = games(&paths::data_dir(), SERVER).remove(1).0;
-    card.dir = c.save_dir(2);
-    saves::begin_play(&mut c.shared.store.lock().unwrap(), &card).unwrap();
-    assert!(!c.trusted(&card, crate::session::Ending::CutShort));
-    c.change_claim(crate::accounts::recovery::Action::Claim, false);
+    assert_eq!(c.save_dir(1), old);
     assert_eq!(
         std::fs::read(c.save_dir(1).join("game.srm")).unwrap(),
-        b"old"
+        b"offline progress"
     );
-    assert!(ui.get_recovery_claimed());
+}
+
+#[test]
+fn continuity_failed_record_write_does_not_redirect_play() {
+    use crate::swap::fault;
+    let (c, _ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    old_settings(&c);
+    fault::at(0, fault::Kind::Once, || c.start());
+    let selected = c.save_dir(1);
+    std::fs::create_dir_all(&selected).unwrap();
+    std::fs::write(selected.join("game.srm"), b"newer").unwrap();
+    c.start();
+    assert_eq!(selected, old);
+    assert_eq!(
+        std::fs::read(c.save_dir(1).join("game.srm")).unwrap(),
+        b"newer"
+    );
+}
+
+#[test]
+fn continuity_leftover_roms_cannot_reassign_a_save_or_reuse_a_sync_record() {
+    let (c, _ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    old_settings(&c);
+    std::fs::create_dir_all(paths::data_dir().join("roms/server-00000000")).unwrap();
+    c.shared.store.lock().unwrap().set_in_game_save_record(
+        1,
+        "",
+        &saves::content_hash(b"remote"),
+        1,
+    );
+    c.start();
+    assert_eq!(c.save_dir(1), old);
+    assert!(c
+        .shared
+        .store
+        .lock()
+        .unwrap()
+        .in_game_save_record(1, "")
+        .is_none());
+}
+
+#[test]
+fn continuity_xbox_disk_stays_with_its_player() {
+    let (c, _ui, dir) = controller();
+    pair(&c, Some(user(1, "ada")));
+    let template = dir.path().join("template");
+    std::fs::write(&template, b"blank").unwrap();
+    let disk = crate::xemu::prepare_hdd(&template, &c.save_dir(1)).unwrap();
+    std::fs::write(&disk, b"played").unwrap();
+    c.sign_out();
+    pair(&c, Some(user(2, "bo")));
+    assert_ne!(
+        crate::xemu::prepare_hdd(&template, &c.save_dir(1)).unwrap(),
+        disk
+    );
+    c.sign_out();
+    pair(&c, Some(user(1, "ada")));
+    assert_eq!(
+        std::fs::read(crate::xemu::prepare_hdd(&template, &c.save_dir(1)).unwrap()).unwrap(),
+        b"played"
+    );
+}
+
+#[test]
+fn continuity_resume_record_stays_with_the_real_save() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "ada")));
+    let game = games(&paths::data_dir(), SERVER).remove(0).0;
+    saves::begin_play(&mut c.shared.store.lock().unwrap(), &game).unwrap();
+    std::fs::write(game.sram_path(), b"real").unwrap();
+    std::fs::write(game.states_dir().join(saves::AUTO_STATE), b"resume").unwrap();
+    saves::end_play(&game);
+    saves::note_left_off(&game);
+    c.sign_out();
+    pair(&c, Some(user(2, "bo")));
+    assert!(!c.save_dir(1).join("game.srm").exists());
+    c.sign_out();
+    pair(&c, Some(user(1, "ada")));
+    assert!(c.save_dir(1).join("auto.resume.json").exists());
+    assert_eq!(
+        std::fs::read(c.save_dir(1).join("game.srm")).unwrap(),
+        b"real"
+    );
+}
+
+fn manifest(data: &Path) -> std::collections::BTreeMap<PathBuf, String> {
+    let mut files = Vec::new();
+    for dir in [data.join("saves"), data.join("lichii")] {
+        if dir.exists() {
+            crate::azahar_saves::files_in(&dir, &mut files).unwrap();
+        }
+    }
+    files
+        .into_iter()
+        .map(|file| {
+            (
+                file.strip_prefix(data).unwrap().to_owned(),
+                saves::md5_hex(&std::fs::read(file).unwrap()),
+            )
+        })
+        .collect()
+}
+
+fn unchanged(layout: &str) {
+    let (c, _ui, dir) = controller();
+    let data = paths::data_dir();
+    let game = paths::server_saves_dir(&data, SERVER).join("1");
+    let date = UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+    let write = |name: &str| write_at(&game.join(name), name.as_bytes(), date);
+    match layout {
+        "retroarch" => {
+            write("game.srm");
+            write("auto.state");
+            write("auto.resume.json");
+            write("backup/001500000000000/game.srm");
+        }
+        "pcsx2" => {
+            write("pcsx2/memcards/Mcd001.ps2");
+            write("First.ps2");
+        }
+        "dolphin" => write("User/GC/MemoryCardA.USA.raw"),
+        "azahar" => {
+            write(AZAHAR);
+            crate::azahar_saves::pack_into(&game.join("Azahar"), &game.join("azahar-saves.zip"))
+                .unwrap();
+        }
+        "vita" => {
+            write(VITA);
+            crate::title_saves::VITA
+                .pack_into(&game.join("vita3k"), &game.join("vita3k-saves.zip"))
+                .unwrap();
+        }
+        "switch" => {
+            let home = crate::lichii::Home(data.join("lichii"));
+            home.ensure_profile(date).unwrap();
+            write_at(
+                &home.saves_dir(TITLE).unwrap().join("save.dat"),
+                b"played",
+                date,
+            );
+            home.save_folder(TITLE)
+                .unwrap()
+                .pack_into(&game.join("lichii-saves.zip"))
+                .unwrap();
+        }
+        "xbox" => {
+            let template = dir.path().join("template");
+            std::fs::write(&template, b"blank").unwrap();
+            write_at(
+                &crate::xemu::prepare_hdd(&template, &game).unwrap(),
+                b"played",
+                date,
+            );
+        }
+        "packed" => {
+            write("Cemu/mlc01/usr/save/00050000/1234abcd/user/80000001/main");
+            crate::title_saves::CEMU
+                .pack_into(&game.join("Cemu"), &game.join("cemu-saves.zip"))
+                .unwrap();
+        }
+        _ => unreachable!(),
+    }
+    let before = manifest(&data);
+    assert!(!before.is_empty());
+    old_settings(&c);
+    c.start();
+    assert_eq!(c.save_dir(1), game);
+    assert_eq!(manifest(&data), before);
+    c.signed_in(Ok(user(1, "ada")));
+    assert_eq!(manifest(&data), before);
+    c.sign_out();
+    pair(&c, Some(user(2, "ada")));
+    assert!(!c.save_dir(1).exists());
+    assert!(!outside::lichii_home(c.account().as_ref())
+        .unwrap()
+        .0
+        .exists());
+    assert_eq!(manifest(&data), before);
+    c.start();
+    assert_eq!(c.account().unwrap().account().unwrap().id, 2);
+    assert!(!c.save_dir(1).exists());
+    pair(&c, Some(user(1, "renamed")));
+    assert_eq!(c.save_dir(1), game);
+    assert_eq!(manifest(&data), before);
+}
+
+#[test]
+fn upgrade_retroarch() {
+    unchanged("retroarch");
+}
+#[test]
+fn upgrade_pcsx2() {
+    unchanged("pcsx2");
+}
+#[test]
+fn upgrade_dolphin() {
+    unchanged("dolphin");
+}
+#[test]
+fn upgrade_3ds() {
+    unchanged("azahar");
+}
+#[test]
+fn upgrade_vita() {
+    unchanged("vita");
+}
+#[test]
+fn upgrade_switch() {
+    unchanged("switch");
+}
+#[test]
+fn upgrade_xbox() {
+    unchanged("xbox");
+}
+#[test]
+fn upgrade_packed() {
+    unchanged("packed");
+}
+
+#[test]
+fn pairing_failures_leave_the_previous_session_active() {
+    let (c, ui, _dir) = controller();
+    pair(&c, Some(user(1, "ann")));
+    let active = c.account().unwrap();
+    let token = c.shared.tokens.load(SERVER);
+    let mut missing = user(2, "bo");
+    missing.id = None;
+    for (result, reason) in [
+        (Err(Error::Status(403)), "me.read"),
+        (Err(Error::Unreachable), "try again"),
+        (Err(Error::Status(500)), "try again"),
+        (Ok(missing), "try again"),
+    ] {
+        c.pairing.borrow_mut().client = Some(Client::new(SERVER.parse().unwrap()));
+        c.pairing_finished(
+            PollOutcome::Approved {
+                token: "replacement".into(),
+                scopes: vec![],
+            },
+            result,
+        );
+        assert!(ui.get_pair_failed() && ui.get_pair_status().contains(reason));
+        assert_eq!(c.account(), Some(active));
+        assert_eq!(c.shared.tokens.load(SERVER), token);
+        assert_eq!(c.shared.store.lock().unwrap().account(), Some(active));
+    }
+}
+
+#[test]
+fn locked_records_never_block_stored_play_or_activate_a_replacement() {
+    let (c, ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    old_settings(&c);
+    let data = paths::data_dir();
+    for copy in ["save-owner.json", "save-owner.backup.json"] {
+        std::fs::create_dir(data.join(copy)).unwrap();
+    }
+    c.start();
+    assert_eq!(c.save_dir(1), old);
+    pair(&c, Some(user(2, "bo")));
+    assert!(ui.get_pair_failed() && ui.get_pair_status().contains("save-owner.json"));
+    assert_eq!(c.shared.tokens.load(SERVER).as_deref(), Some("old token"));
+    assert_eq!(c.save_dir(1), old);
+    assert!(c.account().unwrap().account().is_none());
+    for copy in ["save-owner.json", "save-owner.backup.json"] {
+        std::fs::remove_dir(data.join(copy)).unwrap();
+    }
+    c.signed_in(Ok(user(1, "ann")));
+    pair(&c, Some(user(2, "bo")));
+    assert_ne!(c.save_dir(1), old);
+}
+
+#[test]
+fn address_changes_keep_the_same_folder_and_scope_but_a_different_user_row_does_not() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "ann")));
+    let old = old_saves(SERVER);
+    c.shared
+        .store
+        .lock()
+        .unwrap()
+        .set_in_game_save_record(1, "", "abc", 1);
+    let address = "http://127.0.0.1:9/";
+    let mut renamed = user(1, "new");
+    renamed.created_at = Some("2020-01-01T01:00:00.123456+01:00".into());
+    c.finish_sign_in(
+        Client::new(address.parse().unwrap()),
+        "next".into(),
+        vec![],
+        Ok(renamed),
+    )
+    .unwrap();
+    c.start();
+    assert_eq!(c.server(), address);
+    assert_eq!(c.save_dir(1), old);
+    assert!(c
+        .shared
+        .store
+        .lock()
+        .unwrap()
+        .in_game_save_record(1, "")
+        .is_some());
+    let mut another = user(1, "new");
+    another.created_at = Some("2020-01-01T00:00:00.123457Z".into());
+    pair(&c, Some(another));
+    assert_ne!(c.save_dir(1), old);
+    assert!(c
+        .shared
+        .store
+        .lock()
+        .unwrap()
+        .in_game_save_record(1, "")
+        .is_none());
+}
+
+#[test]
+fn failed_pairing_write_keeps_the_stored_sign_in_until_retry() {
+    use crate::swap::fault;
+    let (c, ui, _dir) = controller();
+    old_settings(&c);
+    c.start();
+    let before = c.account();
+    let (_, failed) = fault::at(0, fault::Kind::DiskFull, || pair(&c, Some(user(2, "bo"))));
+    assert!(failed && ui.get_pair_failed());
+    assert_eq!(c.account(), before);
+    assert_eq!(c.shared.tokens.load(SERVER).as_deref(), Some("old token"));
+    pair(&c, Some(user(2, "bo")));
+    assert_eq!(c.account().unwrap().account().unwrap().id, 2);
+    assert_eq!(
+        c.save_dir(1),
+        before.unwrap().saves(&paths::data_dir()).join("1")
+    );
+}
+
+#[test]
+fn a_second_process_changing_account_invalidates_an_in_flight_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    let first =
+        crate::accounts::pair(dir.path(), 7, Account::from_user(&user(1, "ann")).unwrap()).unwrap();
+    let second =
+        crate::accounts::pair(dir.path(), 7, Account::from_user(&user(2, "bo")).unwrap()).unwrap();
+    store.sign_in(SERVER, first);
+    let sync = crate::store::SyncStore::of(store);
+    sync.with(|s| s.set_in_game_save_record(1, "", "before", 1))
+        .unwrap();
+    let mut other = Store::open(&path).unwrap();
+    other.sign_in(SERVER, second);
+    assert!(matches!(
+        sync.with(|s| s.set_in_game_save_record(1, "", "after", 2)),
+        Err(Error::Cancelled)
+    ));
+    assert!(other.in_game_save_record(1, "").is_none());
 }

@@ -168,10 +168,6 @@ pub struct Folder {
 }
 
 impl Folder {
-    pub fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.entries.iter().map(|(_, path)| path.as_path())
-    }
-
     pub fn new(entries: Vec<(String, PathBuf)>) -> Option<Folder> {
         (!entries.is_empty() && entries.iter().all(|(name, _)| safe_name(name)))
             .then_some(Folder { entries })

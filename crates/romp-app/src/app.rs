@@ -10,7 +10,6 @@ mod outside;
 mod patches;
 mod play_status;
 mod playthroughs;
-mod recovery;
 mod save_sync;
 mod screenshots;
 mod settings;
@@ -123,9 +122,7 @@ impl LibrarySession {
 
 struct Controller {
     library_session: Cell<LibrarySession>,
-    account: RefCell<Option<SignIn>>,
-    /// The folder of that account's saves; None when it isn't known whose the ones here are.
-    save_root: RefCell<Option<PathBuf>>,
+    account: Cell<Option<SignIn>>,
     /// The sync begun for the game whose emulator is still finishing after its window closed.
     closing: Cell<Option<u64>>,
     shared: Shared,
@@ -307,8 +304,7 @@ fn new_controller(
     );
     Rc::new(Controller {
         library_session: Cell::default(),
-        account: RefCell::default(),
-        save_root: RefCell::default(),
+        account: Cell::default(),
         closing: Cell::default(),
         shared,
         ui: ui.as_weak(),
@@ -607,30 +603,6 @@ impl Controller {
         ui.on_play_game(|| with_controller(|c| c.play_game()));
         ui.on_play_game_installing(|| with_controller(|c| c.play_game_installing()));
         ui.on_delete_game(|| with_controller(|c| c.delete_game()));
-        use crate::accounts::recovery::Action;
-        ui.on_claim_saves(|undo, all| {
-            with_controller(|c| {
-                if undo {
-                    if let Some(id) = c.current_game_id() {
-                        c.open_dialog(collections::DialogAction::UndoClaims { id, all });
-                    }
-                } else {
-                    c.change_claim(Action::Claim, all);
-                }
-            });
-        });
-        ui.on_choose_older(|older| {
-            with_controller(|c| {
-                c.change_claim(
-                    if older {
-                        Action::UseOlder
-                    } else {
-                        Action::KeepCurrent
-                    },
-                    false,
-                );
-            });
-        });
         ui.on_keep_local_save(|| with_controller(|c| c.keep_save(crate::saves::Keep::Local)));
         ui.on_keep_server_save(|| with_controller(|c| c.keep_save(crate::saves::Keep::Server)));
         ui.on_pair_again(|| with_controller(|c| c.pair_again()));
@@ -668,15 +640,11 @@ impl Controller {
 
     fn start(&self) {
         let server = self.shared.store.lock().unwrap().server();
-        let token = server.as_deref().and_then(|s| self.shared.tokens.load(s));
-        {
-            let store = self.shared.store.lock().unwrap();
-            let sign_in = server
-                .as_deref()
-                .zip(token.as_deref())
-                .map(|(s, t)| SignIn::new(s, t, store.account(t)));
-            crate::accounts::judge_once(&store, &paths::data_dir(), sign_in.as_ref());
-        }
+        let stored = self.shared.store.lock().unwrap().account();
+        let token = server.as_deref().and_then(|s| {
+            let who = stored.unwrap_or_else(|| SignIn::stored(s));
+            self.shared.tokens.load(&who.token_key(s))
+        });
         self.save_retry.start(TimerMode::Repeated, SAVE_RETRY, || {
             with_controller(|c| {
                 if !c.offline.get() {
@@ -694,8 +662,15 @@ impl Controller {
         self.start_notifications();
         match (server.as_deref().map(url::Url::parse), token) {
             (Some(Ok(base)), Some(token)) => {
-                let who = self.shared.store.lock().unwrap().account(&token);
-                self.use_account(base.as_str(), &token, who);
+                let who = stored.unwrap_or_else(|| {
+                    let mut store = self.shared.store.lock().unwrap();
+                    store.forget_synced_saves();
+                    let who = SignIn::stored(base.as_str());
+                    store.set_account(base.as_str(), who);
+                    who
+                });
+                self.account.set(Some(who));
+                self.confirm_account(base.as_str(), None);
                 self.enter_library(Client::new(base).with_token(token));
             }
             _ => {
@@ -788,81 +763,75 @@ impl Controller {
         };
     }
 
-    /// The saves of whoever is signed in from now on.
-    fn use_account(&self, server: &str, token: &str, who: Option<Account>) {
-        let who = SignIn::new(server, token, who);
-        let data = paths::data_dir();
-        let enter = |first: &Path| {
-            crate::accounts::enter(first, &who)
-                .inspect_err(|e| {
-                    tracing::warn!("finding this account's folder: {e}");
-                })
-                .ok()
-        };
-        *self.save_root.borrow_mut() = enter(&paths::server_saves_dir(&data, server));
-        let lichii = data.join("lichii");
-        if lichii.is_dir() {
-            enter(&lichii);
-        }
-        *self.account.borrow_mut() = Some(who);
-    }
-
-    /// Who is signed in, once RomM has said so.
-    fn identified(&self, id: i64, name: &str) {
-        let (server, token) = {
-            let client = self.client.borrow();
-            let Some(client) = client.as_ref() else {
-                return;
-            };
-            let server = client.base().to_string();
-            let Some(token) = self.shared.tokens.load(&server) else {
-                return;
-            };
-            (server, token)
-        };
-        let who = Account {
-            server: paths::server_key(&server),
-            id,
-            name: name.into(),
-        };
-        let known = self.account().and_then(|sign_in| sign_in.account);
-        if known.as_ref() == Some(&who) && self.save_root.borrow().is_some() {
-            return;
-        }
-        let before = self.save_root.borrow().clone();
-        self.use_account(&server, &token, Some(who.clone()));
-        let now = self.save_root.borrow().clone();
-        let first = now.as_deref() == Some(&*paths::server_saves_dir(&paths::data_dir(), &server));
-        let mut store = self.shared.store.lock().unwrap();
-        store.set_account(&server, Some(&who), &token, first);
-        if now != before {
-            store.forget_synced_saves();
-            if let Some(saves) = &now {
-                crate::saves::queue_saves(&mut store, saves);
+    fn confirm_account(&self, server: &str, account: Option<Account>) {
+        let Some(who) = self.account() else { return };
+        match who.confirm(&paths::data_dir(), account) {
+            Ok(confirmed) if confirmed != who => {
+                let store = self.shared.store.lock().unwrap();
+                if store.account() == Some(who) {
+                    store.set_account(server, confirmed);
+                    self.account.set(Some(confirmed));
+                }
             }
+            Err(e) => tracing::warn!("recording save ownership: {e}"),
+            _ => {}
         }
     }
 
     pub(crate) fn account(&self) -> Option<SignIn> {
-        self.account.borrow().clone()
+        self.account.get()
     }
 
-    /// Where a game's saves are for whoever is signed in. While that isn't known and the saves
-    /// here are someone's, a folder with nothing in it, and no game starts (`knows_saves`).
     pub(crate) fn save_dir(&self, rom_id: i64) -> PathBuf {
-        let first = paths::server_saves_dir(&paths::data_dir(), &self.server());
-        let account = self.save_root.borrow();
-        let account = account
-            .clone()
-            .unwrap_or_else(|| first.with_file_name("unknown-account"));
-        account.join(rom_id.to_string())
+        let data = paths::data_dir();
+        self.account()
+            .map_or_else(
+                || paths::server_saves_dir(&data, &self.server()),
+                |who| who.saves(&data),
+            )
+            .join(rom_id.to_string())
     }
 
     pub(crate) fn knows_saves(&self) -> bool {
-        self.save_root.borrow().is_some()
+        self.account().is_some()
     }
 
-    fn pairing_finished(&self, outcome: PollOutcome, user: Option<User>) {
+    fn finish_sign_in(
+        &self,
+        client: Client,
+        token: String,
+        scopes: Vec<String>,
+        user: Result<User, Error>,
+    ) -> Result<(), String> {
+        let account = match user {
+            Err(Error::Status(403)) => return Err(tr!("Allow the me.read permission on RomM and pair again.")),
+            result => result.ok().as_ref().and_then(Account::from_user)
+                .ok_or_else(|| tr!("RomP couldn't confirm your account. Check the connection to RomM and try again."))?,
+        };
+        let server = client.base().to_string();
+        let folder = self.shared.store.lock().unwrap().original_folder(&server);
+        let who = crate::accounts::pair(&paths::data_dir(), folder, account)
+            .map_err(|e| tr!("RomP couldn't open the save ownership file. {e}", e))?;
+        let key = who.token_key(&server);
+        self.shared.tokens.save(&key, &token)?;
+        self.stop_sync();
+        let old_key = self.account().map(|old| old.token_key(&self.server()));
+        {
+            let mut store = self.shared.store.lock().unwrap();
+            store.sign_in(&server, who);
+            self.dosbox_firmware_checked.set(false);
+            store.set("scopes", &scopes.join(" "));
+            crate::saves::queue_saves(&mut store, &who.saves(&paths::data_dir()));
+        }
+        if let Some(old) = old_key.filter(|old| *old != key) {
+            self.shared.tokens.delete(&old);
+        }
+        self.account.set(Some(who));
+        self.enter_library(client.with_token(token));
+        Ok(())
+    }
+
+    fn pairing_finished(&self, outcome: PollOutcome, user: Result<User, Error>) {
         let Some(ui) = self.ui() else { return };
         let client = {
             let mut pairing = self.pairing.borrow_mut();
@@ -872,35 +841,10 @@ impl Controller {
         };
         let message = match (outcome, client) {
             (PollOutcome::Approved { token, scopes }, Some(client)) => {
-                let server = client.base().to_string();
-                if let Err(e) = self.shared.tokens.save(&server, &token) {
-                    ui.set_pair_failed(true);
-                    ui.set_pair_status(e.into());
-                    return;
+                match self.finish_sign_in(client, token, scopes, user) {
+                    Ok(()) => return,
+                    Err(message) => message,
                 }
-                self.stop_sync();
-                let who = user.and_then(|user| {
-                    Some(Account {
-                        server: paths::server_key(&server),
-                        id: user.id?,
-                        name: user.username,
-                    })
-                });
-                self.use_account(&server, &token, who.clone());
-                let first = self.save_root.borrow().as_deref()
-                    == Some(&*paths::server_saves_dir(&paths::data_dir(), &server));
-                {
-                    let mut store = self.shared.store.lock().unwrap();
-                    store.sign_in(&server, who.as_ref(), &token, first);
-                    self.dosbox_firmware_checked.set(false);
-                    store.set("scopes", &scopes.join(" "));
-                    store.remove("device_uuid");
-                    if let Some(saves) = &*self.save_root.borrow() {
-                        crate::saves::queue_saves(&mut store, saves);
-                    }
-                }
-                self.enter_library(client.with_token(token));
-                return;
             }
             (PollOutcome::Denied, _) => tr!("The request was declined."),
             _ => tr!("The code expired."),
@@ -1047,10 +991,7 @@ impl Controller {
         match me {
             Ok(user) => {
                 if let Some(user_id) = user.id {
-                    self.identified(user_id, &user.username);
-                    if let Some(detail) = self.current_game() {
-                        self.says_saves_apart(&detail);
-                    }
+                    self.confirm_account(&self.server(), Account::from_user(&user));
                     self.shared
                         .store
                         .lock()
@@ -1197,7 +1138,9 @@ impl Controller {
             .take()
             .map(|c| c.base().to_string());
         if let Some(server) = server {
-            self.shared.tokens.delete(&server);
+            if let Some(who) = self.account() {
+                self.shared.tokens.delete(&who.token_key(&server));
+            }
         }
         {
             let mut store = self.shared.store.lock().unwrap();
@@ -1205,7 +1148,6 @@ impl Controller {
             store.forget_account();
         }
         self.account.take();
-        self.save_root.take();
         self.library.borrow_mut().games.clear();
         self.rebuild_rows();
         self.reload_sidebar();
@@ -1544,7 +1486,7 @@ impl Controller {
         ui.set_syncing(false);
         match result {
             Ok(_) => {
-                if self.offline.get() || self.account().is_some_and(|who| who.account.is_none()) {
+                if self.offline.get() || self.account().is_some_and(|who| who.account().is_none()) {
                     if let Some(client) = self.client.borrow().clone() {
                         self.ask_identity(client);
                     }
@@ -1572,9 +1514,6 @@ impl Controller {
         self.reload_games();
         if let Some(id) = self.current_game_id() {
             self.refresh_status_controls(id);
-            if let Some(detail) = self.current_game() {
-                self.says_saves_apart(&detail);
-            }
         }
     }
 }
@@ -1635,9 +1574,9 @@ async fn poll_until_done(client: Client, auth: DeviceAuth) {
                 let user = match &outcome {
                     PollOutcome::Approved { token, .. } => {
                         let me = client.with_token(token.clone());
-                        me.me().await.ok()
+                        me.me().await
                     }
-                    _ => None,
+                    _ => Err(Error::Cancelled),
                 };
                 on_ui(move |c| c.pairing_finished(outcome, user));
                 return;

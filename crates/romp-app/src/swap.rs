@@ -23,7 +23,6 @@ pub enum New {
     Dated(Vec<u8>, std::time::SystemTime),
     /// Files by their path inside the folder.
     Folder(Files),
-    Copy(PathBuf, Vec<PathBuf>),
 }
 
 pub struct Target {
@@ -236,11 +235,6 @@ fn put(targets: &[Target], entries: &[Entry]) -> io::Result<()> {
             New::Dated(bytes, at) => {
                 write(&entry.new, bytes)?;
                 set_time(&entry.new, *at)?;
-            }
-            New::Copy(root, files) => {
-                for name in files {
-                    copy(&root.join(name), &entry.new.join(name))?;
-                }
             }
             New::Folder(files) => {
                 for (name, bytes) in files {

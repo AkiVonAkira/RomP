@@ -901,8 +901,7 @@ impl Controller {
             );
             return;
         }
-        if self.choosing_save(&detail) {
-            self.says_saves_apart(&detail);
+        if !self.check_save_folder(detail.id) {
             return;
         }
         let Some(rom) = downloaded_path(&detail) else {

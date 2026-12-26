@@ -40,10 +40,7 @@ pub(super) struct OutsideStart {
 
 /// Lichii's folder for whoever is signed in, as it keeps the saves of all its games in one.
 pub(super) fn lichii_home(who: Option<&SignIn>) -> std::io::Result<lichii::Home> {
-    let first = paths::data_dir().join("lichii");
-    who.map(|who| crate::accounts::enter(&first, who))
-        .transpose()?
-        .map(lichii::Home)
+    who.map(|who| lichii::Home(who.lichii(&paths::data_dir())))
         .ok_or_else(|| std::io::Error::other(super::save_sync::unknown_account_text()))
 }
 

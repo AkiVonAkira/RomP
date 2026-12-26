@@ -653,15 +653,28 @@ fn saves_for(
 }
 
 impl Controller {
+    pub(super) fn check_save_folder(&self, id: i64) -> bool {
+        let path = self.save_dir(id);
+        let checked = crate::azahar_saves::is_save_folder(&path).and_then(|exists| {
+            if exists {
+                crate::azahar_saves::files_in(&path, &mut Vec::new())?;
+            }
+            Ok(())
+        });
+        if let Err(e) = checked {
+            self.game_status(id, tr!("Could not check the saves. {e}", e));
+            return false;
+        }
+        true
+    }
+
     /// The store for a sync begun now.
     pub(super) fn sync_store(&self) -> SyncStore {
-        SyncStore::new(&self.shared.store)
+        SyncStore::new(&self.shared.store, self.account())
     }
 
     pub(super) fn sync_device(&self) -> Option<String> {
-        if !self.knows_saves() {
-            return None;
-        }
+        self.account()?.account()?;
         let store = self.shared.store.lock().unwrap();
         let scopes = store.get("scopes")?;
         scopes
@@ -1086,7 +1099,7 @@ impl Controller {
         };
         let jobs: Vec<(GameSaves, Option<String>, u64)> = details
             .iter()
-            .filter(|detail| !self.choosing_save(detail))
+            .filter(|detail| self.check_save_folder(detail.id))
             .filter_map(|detail| self.game_saves(detail))
             .map(|game| {
                 let version = self.shared.store.lock().unwrap().get(&version_key(&game));
