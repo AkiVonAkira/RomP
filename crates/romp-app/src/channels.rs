@@ -4726,12 +4726,17 @@ mod sync_tests {
             let local = card_here.then(|| h(&here));
             held_card(&store, 3, Some(h(&card(0))), local);
             let before = card_record(&store);
-            assert_eq!(
-                card_sync(&server, &store, dir.path()).await.unwrap(),
-                Outcome::Unreadable,
-                "{} bytes, card here {card_here}",
-                reply.len()
-            );
+            let outcome = card_sync(&server, &store, dir.path()).await;
+            if reply.is_empty() {
+                assert!(matches!(outcome, Err(Error::Refused(_))), "{outcome:?}");
+            } else {
+                assert_eq!(
+                    outcome.unwrap(),
+                    Outcome::Unreadable,
+                    "{} bytes, card here {card_here}",
+                    reply.len()
+                );
+            }
             assert_eq!(read(dir.path(), SRAM_FILE), card_here.then_some(here));
             assert!(backups(dir.path()).is_empty());
             assert_eq!(card_record(&store), before);

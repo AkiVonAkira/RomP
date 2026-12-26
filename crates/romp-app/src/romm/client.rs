@@ -948,6 +948,8 @@ impl Client {
             Some("the server sent a web page instead of the save")
         } else if hash.is_some_and(|hash| !crate::saves::has_hash(&bytes, hash)) {
             Some("the save arrived damaged from the server")
+        } else if bytes.is_empty() && hash.is_none_or(str::is_empty) {
+            Some("the server sent an empty save")
         } else {
             None
         };
@@ -1070,10 +1072,7 @@ impl Client {
         offset: u64,
         version: Option<&str>,
     ) -> Result<reqwest::Response, Error> {
-        let mut req = self.transfer.get(url);
-        if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
-        }
+        let mut req = self.signed(&url, self.transfer.get(url.clone()));
         if offset > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
             if let Some(version) = version {
@@ -1087,10 +1086,16 @@ impl Client {
     }
 
     pub(crate) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let req = self.http.request(method, self.url(path));
+        let url = self.url(path);
+        self.signed(&url, self.http.request(method, url.clone()))
+    }
+
+    /// Only the server itself gets the sign-in: a path it hands out can be a whole address, and
+    /// lead to another host.
+    fn signed(&self, url: &Url, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.token {
-            Some(token) => req.bearer_auth(token),
-            None => req,
+            Some(token) if url.origin() == self.base.origin() => req.bearer_auth(token),
+            _ => req,
         }
     }
 
@@ -1176,6 +1181,50 @@ pub(crate) mod tests {
                 .as_str(),
             "https://host/romm/assets/romm/resources/roms/1/2/cover/small.png?ts=2026-09-25%2009:38:20"
         );
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_goes_to_the_server_alone() {
+        let (server, other) = (MockServer::start().await, MockServer::start().await);
+        for mock in [&server, &other] {
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("bytes"))
+                .mount(mock)
+                .await;
+        }
+        let client = Client::new(base_of(&server, "/")).with_token("secret".into());
+        let host = other.address();
+        for path in [
+            "/api/raw/save".to_string(),
+            format!("http://{host}/save"),
+            format!("\\\\{host}/save"),
+        ] {
+            client.download_path(&path, None).await.unwrap();
+            client.download(client.url(&path), 0, None).await.unwrap();
+        }
+        let signed = |requests: Vec<wiremock::Request>| {
+            let signed = |r: &wiremock::Request| r.headers.contains_key("authorization");
+            (
+                requests.len(),
+                requests.iter().filter(|r| signed(r)).count(),
+            )
+        };
+        assert_eq!(signed(server.received_requests().await.unwrap()), (2, 2));
+        assert_eq!(signed(other.received_requests().await.unwrap()), (4, 0));
+    }
+
+    #[tokio::test]
+    async fn an_empty_save_without_a_hash_is_no_save() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = Client::new(base_of(&server, "/"));
+        for hash in [None, Some("")] {
+            let got = client.download_path("/api/raw/save", hash).await;
+            assert!(matches!(got, Err(Error::Refused(_))), "{got:?}");
+        }
     }
 
     #[tokio::test]

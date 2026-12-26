@@ -1133,7 +1133,8 @@ pub async fn other_save_bytes(
             {
                 return Ok(Some(bytes));
             }
-            Ok(_) | Err(Error::Conflict | Error::Status(400 | 422 | 500 | 503)) => {}
+            Ok(_)
+            | Err(Error::Refused(_) | Error::Conflict | Error::Status(400 | 422 | 500 | 503)) => {}
             Err(e) => return Err(e),
         }
     }

@@ -95,13 +95,17 @@ pub async fn already_there(path: &Path, sha1: Option<&str>, size: Option<u64>) -
     tokio::fs::metadata(path).await.is_ok() && matches(path, sha1, size).await
 }
 
+/// Whether a file is the one RomM has. An empty one is only when RomM says that it is empty.
 async fn matches(path: &Path, sha1: Option<&str>, size: Option<u64>) -> bool {
+    let len = tokio::fs::metadata(path).await.map(|m| m.len()).ok();
+    if len == Some(0) && size != Some(0) {
+        return false;
+    }
     let owned = path.to_path_buf();
     let archive = tokio::task::spawn_blocking(move || is_archive(&owned))
         .await
         .unwrap_or(false);
     let Some(expected) = sha1.filter(|h| !h.is_empty() && !archive) else {
-        let len = tokio::fs::metadata(path).await.map(|m| m.len()).ok();
         return size.is_none() || len == size;
     };
     let path = path.to_path_buf();
@@ -589,6 +593,43 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), BODY);
+    }
+
+    #[tokio::test]
+    async fn an_empty_or_cut_answer_is_never_a_whole_file() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/empty"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cut = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let _ = stream.read(&mut [0; 4096]).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n0123456789")
+                    .await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        for (n, url) in [base_of(&server, "/empty"), cut.parse().unwrap()]
+            .into_iter()
+            .enumerate()
+        {
+            let client = Client::new(url.join("/").unwrap());
+            let dest = dir.path().join(format!("{n}.bin"));
+            let cancel = AtomicBool::new(false);
+            let got = download_file(&client, url, &dest, None, None, &|_| {}, &cancel).await;
+            assert!(got.is_err(), "{n}");
+            assert!(!dest.exists(), "{n}");
+        }
+        let empty = dir.path().join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(!already_there(&empty, None, None).await);
+        assert!(already_there(&empty, None, Some(0)).await);
     }
 
     #[tokio::test]
