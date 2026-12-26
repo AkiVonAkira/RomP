@@ -365,20 +365,21 @@ fn runner_plan(platform: &str, runner: &Runner, vars: &Vars) -> Result<Plan, Str
     })
 }
 
+fn bad_port_path(what: &str) -> String {
+    tr::tr!(
+        "{name} names a path outside its folder: {what}",
+        name = MANIFEST,
+        what
+    )
+}
+
 fn port_plan(manifest: &Path, port: &Port, vars: &Vars) -> Result<Plan, String> {
     let dir = manifest.parent().unwrap_or(Path::new(""));
-    let bad = |what: &str| {
-        tr::tr!(
-            "{name} names a path outside its folder: {what}",
-            name = MANIFEST,
-            what
-        )
-    };
     let exe = port
         .exe
         .here()
         .ok_or_else(|| tr::tr!("{name} names no program for this computer", name = MANIFEST))?;
-    let exe = dir.join(inside(exe).ok_or_else(|| bad(exe))?);
+    let exe = dir.join(inside(exe).ok_or_else(|| bad_port_path(exe))?);
     if !exe.is_file() {
         let path = exe.display().to_string();
         return Err(tr::tr!(
@@ -396,9 +397,20 @@ fn port_plan(manifest: &Path, port: &Port, vars: &Vars) -> Result<Plan, String> 
         .map(|a| vars.expand(a, dir).into())
         .collect();
     spawn.cwd = Some(match &port.cwd {
-        Some(cwd) => dir.join(inside(cwd).ok_or_else(|| bad(cwd))?),
+        Some(cwd) => dir.join(inside(cwd).ok_or_else(|| bad_port_path(cwd))?),
         None => dir.to_path_buf(),
     });
+    let (emulator, saves) = port_saves(manifest, port)?;
+    Ok(Plan {
+        emulator,
+        name,
+        spawn,
+        saves,
+    })
+}
+
+pub fn port_saves(manifest: &Path, port: &Port) -> Result<(String, Option<Folder>), String> {
+    let dir = manifest.parent().unwrap_or(Path::new(""));
     // A save path from a downloaded game is only ever inside the game's folder: a sync
     // replaces what is there.
     let mut declared: Vec<PathBuf> = Vec::new();
@@ -407,13 +419,13 @@ fn port_plan(manifest: &Path, port: &Port, vars: &Vars) -> Result<Plan, String> 
         .list()
         .iter()
         .map(|save| {
-            let rel = inside(save).ok_or_else(|| bad(save))?;
+            let rel = inside(save).ok_or_else(|| bad_port_path(save))?;
             if rel.components().next().is_some_and(|p| {
                 p.as_os_str()
                     .as_encoded_bytes()
                     .eq_ignore_ascii_case(b".romp-player")
             }) {
-                return Err(bad(save));
+                return Err(bad_port_path(save));
             }
             let name = rel.to_string_lossy().replace('\\', "/");
             let key = PathBuf::from(name.to_lowercase());
@@ -430,12 +442,17 @@ fn port_plan(manifest: &Path, port: &Port, vars: &Vars) -> Result<Plan, String> 
             Ok((name, dir.join(rel)))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok(Plan {
-        emulator: emulator_name(&name),
-        name,
-        spawn,
-        saves: Folder::port(dir, entries),
-    })
+
+    let name = label(
+        port.name.as_deref(),
+        Path::new(port.exe.here().unwrap_or("port")),
+    );
+    let saves = if entries.is_empty() {
+        None
+    } else {
+        Some(Folder::port(dir, entries).ok_or_else(|| bad_port_path("saves"))?)
+    };
+    Ok((emulator_name(&name), saves))
 }
 
 /// A zip keeps no Unix permissions, so a port's program may come out unable to run.

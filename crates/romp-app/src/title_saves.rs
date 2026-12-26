@@ -168,6 +168,61 @@ pub struct Folder {
     entries: Vec<(String, PathBuf)>,
 }
 
+#[cfg(test)]
+thread_local! { static TEST_REPARSE: std::cell::Cell<u32> = const {std::cell::Cell::new(0)}; }
+
+#[cfg(windows)]
+fn reparse_tag(path: &Path, meta: &std::fs::Metadata) -> io::Result<u32> {
+    use std::os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return Ok(0);
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+    // The handle stays open and FileAttributeTagInfo writes exactly this structure.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileAttributeTagInfo,
+            std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.ReparseTag)
+}
+
+fn redirects(_path: &Path, _meta: &std::fs::Metadata) -> io::Result<bool> {
+    #[cfg(windows)]
+    let tag = reparse_tag(_path, _meta)?;
+    #[cfg(not(windows))]
+    let tag = 0u32;
+    #[cfg(test)]
+    let tag = if TEST_REPARSE.get() != 0 {
+        TEST_REPARSE.get()
+    } else {
+        tag
+    };
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xa000000c;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xa0000003;
+    Ok(matches!(
+        tag,
+        IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+    ))
+}
+
 impl Folder {
     pub fn new(entries: Vec<(String, PathBuf)>) -> Option<Folder> {
         (!entries.is_empty() && entries.iter().all(|(name, _)| safe_name(name))).then_some(Folder {
@@ -200,15 +255,7 @@ impl Folder {
         };
         let check = |part: &Path| -> io::Result<()> {
             if let Some(meta) = meta_of(part)? {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    // Directory junctions also redirect writes outside the game.
-                    if meta.file_attributes() & 0x400 != 0 {
-                        return Err(linked(part.to_owned()));
-                    }
-                }
-                if meta.is_symlink() {
+                if meta.is_symlink() || redirects(part, &meta)? {
                     return Err(linked(part.to_owned()));
                 }
             }
@@ -335,6 +382,25 @@ fn safe_name(name: &str) -> bool {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn port_reparse_tags_allow_cloud_and_compressed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        put(root, "slot", b"data");
+        let folder = Folder::port(root, vec![("slot".into(), root.join("slot"))]).unwrap();
+        for (tag, allowed) in [
+            (0xa000000c, false),
+            (0xa0000003, false),
+            (0x9000001a, true),
+            (0x80000017, true),
+        ] {
+            TEST_REPARSE.set(tag);
+            let result = folder.save_files();
+            TEST_REPARSE.set(0);
+            assert_eq!(result.is_ok(), allowed, "tag {tag:#x}: {result:?}");
+        }
+    }
 
     const SAVE: &str = "ux0/user/00/savedata/PCSE00286/MainData.bin";
     const TROPHY: &str = "ux0/user/00/trophy/data/NPWR04600_00/TROPUSR.DAT";
