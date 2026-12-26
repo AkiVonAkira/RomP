@@ -1,3 +1,4 @@
+mod orders;
 use super::*;
 use crate::saves::{self, GameSaves, SramOutcome};
 use serde_json::json;
@@ -406,13 +407,10 @@ fn unchanged(layout: &str) {
     c.sign_out();
     pair(&c, Some(user(2, "ada")));
     assert!(!c.save_dir(1).exists());
-    assert!(!outside::lichii_home(c.account().as_ref())
-        .unwrap()
-        .0
-        .exists());
+    assert!(!c.lichii_home().unwrap().0.exists());
     assert_eq!(manifest(&data), before);
     c.start();
-    assert_eq!(c.account().unwrap().account().unwrap().id, 2);
+    assert_eq!(c.account().unwrap().player.unwrap().id, 2);
     assert!(!c.save_dir(1).exists());
     pair(&c, Some(user(1, "renamed")));
     assert_eq!(c.save_dir(1), game);
@@ -457,7 +455,9 @@ fn pairing_failures_leave_the_previous_session_active() {
     let (c, ui, _dir) = controller();
     pair(&c, Some(user(1, "ann")));
     let active = c.account().unwrap();
-    let token = c.shared.tokens.load(SERVER);
+    let key = active.player.unwrap().token_key(SERVER);
+    let token = c.shared.tokens.load(&key);
+    assert!(token.is_some());
     let mut missing = user(2, "bo");
     missing.id = None;
     for (result, reason) in [
@@ -476,7 +476,7 @@ fn pairing_failures_leave_the_previous_session_active() {
         );
         assert!(ui.get_pair_failed() && ui.get_pair_status().contains(reason));
         assert_eq!(c.account(), Some(active));
-        assert_eq!(c.shared.tokens.load(SERVER), token);
+        assert_eq!(c.shared.tokens.load(&key), token);
         assert_eq!(c.shared.store.lock().unwrap().account(), Some(active));
     }
 }
@@ -487,7 +487,7 @@ fn locked_records_never_block_stored_play_or_activate_a_replacement() {
     let old = old_saves(SERVER);
     old_settings(&c);
     let data = paths::data_dir();
-    for copy in ["save-owner.json", "save-owner.backup.json"] {
+    for copy in SignIn::stored(SERVER).copies(&data) {
         std::fs::create_dir(data.join(copy)).unwrap();
     }
     c.start();
@@ -496,8 +496,8 @@ fn locked_records_never_block_stored_play_or_activate_a_replacement() {
     assert!(ui.get_pair_failed() && ui.get_pair_status().contains("save-owner.json"));
     assert_eq!(c.shared.tokens.load(SERVER).as_deref(), Some("old token"));
     assert_eq!(c.save_dir(1), old);
-    assert!(c.account().unwrap().account().is_none());
-    for copy in ["save-owner.json", "save-owner.backup.json"] {
+    assert!(c.account().unwrap().player.is_none());
+    for copy in SignIn::stored(SERVER).copies(&data) {
         std::fs::remove_dir(data.join(copy)).unwrap();
     }
     c.signed_in(Ok(user(1, "ann")));
@@ -506,7 +506,7 @@ fn locked_records_never_block_stored_play_or_activate_a_replacement() {
 }
 
 #[test]
-fn address_changes_keep_the_same_folder_and_scope_but_a_different_user_row_does_not() {
+fn address_changes_reset_sync_and_a_new_user_row_has_its_own_saves() {
     let (c, _ui, _dir) = controller();
     pair(&c, Some(user(1, "ann")));
     let old = old_saves(SERVER);
@@ -527,14 +527,14 @@ fn address_changes_keep_the_same_folder_and_scope_but_a_different_user_row_does_
     .unwrap();
     c.start();
     assert_eq!(c.server(), address);
-    assert_eq!(c.save_dir(1), old);
+    assert_ne!(c.save_dir(1), old);
     assert!(c
         .shared
         .store
         .lock()
         .unwrap()
         .in_game_save_record(1, "")
-        .is_some());
+        .is_none());
     let mut another = user(1, "new");
     another.created_at = Some("2020-01-01T00:00:00.123457Z".into());
     pair(&c, Some(another));
@@ -559,8 +559,11 @@ fn failed_pairing_write_keeps_the_stored_sign_in_until_retry() {
     assert!(failed && ui.get_pair_failed());
     assert_eq!(c.account(), before);
     assert_eq!(c.shared.tokens.load(SERVER).as_deref(), Some("old token"));
+    old_saves(SERVER);
     pair(&c, Some(user(2, "bo")));
-    assert_eq!(c.account().unwrap().account().unwrap().id, 2);
+    assert!(c.account().unwrap().unconfirmed());
+    assert!(matches!(sync_probe(&c, None), SramOutcome::Conflict(_)));
+    assert_eq!(c.account().unwrap().player.unwrap().id, 2);
     assert_eq!(
         c.save_dir(1),
         before.unwrap().saves(&paths::data_dir()).join("1")
@@ -572,10 +575,18 @@ fn a_second_process_changing_account_invalidates_an_in_flight_sync() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite");
     let mut store = Store::open(&path).unwrap();
-    let first =
-        crate::accounts::pair(dir.path(), 7, Account::from_user(&user(1, "ann")).unwrap()).unwrap();
-    let second =
-        crate::accounts::pair(dir.path(), 7, Account::from_user(&user(2, "bo")).unwrap()).unwrap();
+    let first = SignIn::pair(
+        dir.path(),
+        SERVER,
+        Account::from_user(&user(1, "ann")).unwrap(),
+    )
+    .unwrap();
+    let second = SignIn::pair(
+        dir.path(),
+        SERVER,
+        Account::from_user(&user(2, "bo")).unwrap(),
+    )
+    .unwrap();
     store.sign_in(SERVER, first);
     let sync = crate::store::SyncStore::of(store);
     sync.with(|s| s.set_in_game_save_record(1, "", "before", 1))
@@ -587,4 +598,283 @@ fn a_second_process_changing_account_invalidates_an_in_flight_sync() {
         Err(Error::Cancelled)
     ));
     assert!(other.in_game_save_record(1, "").is_none());
+}
+
+const SECOND: &str = "http://127.0.0.1:9/";
+
+fn at_address(c: &Controller, address: &str, who: User) {
+    c.finish_sign_in(
+        Client::new(address.parse().unwrap()),
+        format!("fixture-{}", who.id.unwrap()),
+        vec!["devices.write".into()],
+        Ok(who),
+    )
+    .unwrap();
+}
+
+fn first_game(root: PathBuf) -> GameSaves {
+    GameSaves {
+        rom_id: 1,
+        dir: root,
+        title: "First".into(),
+        emulator: "snes9x".into(),
+        save_file: "game.srm".into(),
+        save_emulator: "snes9x".into(),
+        patched: false,
+        playthrough: None,
+        variant: None,
+        states_core: None,
+        state_base: "First".into(),
+        channel_file_id: None,
+        channel_file_name: None,
+        platform_slug: "snes".into(),
+        folder: None,
+    }
+}
+
+fn sync_probe(c: &Controller, remote: Option<(&[u8], &str)>) -> SramOutcome {
+    let game = first_game(c.save_dir(1));
+    let sync = c.sync_store();
+    c.shared.rt.block_on(async {
+        let mock = MockServer::start().await;
+        let client = Client::new(mock.uri().parse().unwrap()).with_token("fixture".into());
+        let listed = remote.map(|(bytes, at)| {
+            json!({"id":4,"rom_id":1,"file_name":"First.srm","slot":"autosave","updated_at":at,
+                "content_hash":saves::content_hash(bytes),"emulator":"snes9x"})
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/saves"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(listed.into_iter().collect::<Vec<_>>()),
+            )
+            .mount(&mock)
+            .await;
+        if let Some((bytes, _)) = remote {
+            Mock::given(path("/api/saves/4/content"))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes.to_vec()))
+                .mount(&mock)
+                .await;
+        }
+        let outcome = saves::sync_sram(&client, &sync, "dev", &game).await;
+        assert!(
+            !mock
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.method.as_str() == "POST" && r.url.path() == "/api/saves"),
+            "unanswered upload"
+        );
+        outcome.unwrap()
+    })
+}
+
+#[test]
+fn probe_refused_token_does_not_send_anns_save_to_bo() {
+    let (c, _ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    old_settings(&c);
+    c.shared.store.lock().unwrap().set("romm_user_id", "1");
+    c.start();
+    c.signed_in(Err(Error::Unauthorized));
+    pair(&c, Some(user(2, "bo")));
+    assert_eq!(c.save_dir(1), old);
+    assert!(matches!(sync_probe(&c, None), SramOutcome::Conflict(_)));
+    assert_eq!(std::fs::read(old.join("game.srm")).unwrap(), b"old");
+}
+
+#[test]
+fn probe_switch_server_before_confirmation() {
+    let (c, _ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    old_settings(&c);
+    c.start();
+    c.set_offline(true);
+    c.sign_out();
+    at_address(&c, SECOND, user(2, "bo"));
+    assert_ne!(c.save_dir(1), old);
+    assert!(c.shared.store.lock().unwrap().pending().is_empty());
+}
+
+#[test]
+fn probe_two_servers_find_their_own_old_saves() {
+    let (c, _ui, _dir) = controller();
+    let a = old_saves(SERVER);
+    let b = old_saves(SECOND);
+    old_settings(&c);
+    c.start();
+    c.signed_in(Ok(user(1, "ann")));
+    at_address(&c, SECOND, user(2, "bo"));
+    assert_eq!(c.save_dir(1), b);
+    pair(&c, Some(user(1, "ann")));
+    assert_eq!(c.save_dir(1), a);
+}
+
+#[test]
+fn probe_same_account_two_addresses() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "ann")));
+    old_saves(SERVER);
+    let b = old_saves(SECOND);
+    std::fs::write(b.join("game.srm"), b"newer").unwrap();
+    at_address(&c, SECOND, user(1, "ann"));
+    assert_eq!(
+        std::fs::read(c.save_dir(1).join("game.srm")).unwrap(),
+        b"newer"
+    );
+}
+
+#[test]
+fn probe_flat_folder_moves_when_the_game_opens() {
+    let (c, _ui, _dir) = controller();
+    let flat = paths::data_dir().join("saves/1");
+    std::fs::create_dir_all(&flat).unwrap();
+    std::fs::write(flat.join("game.srm"), b"original").unwrap();
+    old_settings(&c);
+    c.start();
+    let game = c.save_dir(1);
+    assert_eq!(std::fs::read(game.join("game.srm")).unwrap(), b"original");
+    assert!(!flat.exists());
+}
+
+#[test]
+fn probe_restored_server_asks_before_replacing() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "ann")));
+    let dir = old_saves(SERVER);
+    c.shared.store.lock().unwrap().set_in_game_save_record(
+        1,
+        "",
+        &saves::content_hash(b"old"),
+        1_700_000_000,
+    );
+    assert!(matches!(
+        sync_probe(&c, Some((b"older", "2020-01-01T00:00:00Z"))),
+        SramOutcome::Conflict(_)
+    ));
+    assert_eq!(std::fs::read(dir.join("game.srm")).unwrap(), b"old");
+    assert!(matches!(
+        sync_probe(&c, Some((b"newer", "2026-01-01T00:00:00Z"))),
+        SramOutcome::Downloaded { .. }
+    ));
+}
+
+#[test]
+fn probe_recreated_account_explains_the_new_folder() {
+    let window = display();
+    let (c, ui, _dir) = controller_on_display();
+    pair(&c, Some(user(1, "ann")));
+    let old = old_saves(SERVER);
+    let mut again = user(1, "ann");
+    again.created_at = Some("2026-01-01T00:00:00Z".into());
+    pair(&c, Some(again));
+    assert_ne!(c.save_dir(1), old);
+    assert!(ui
+        .get_save_account_note()
+        .contains(&paths::server_key(SERVER)));
+    ui.set_whats_new_open(false);
+    ui.set_screen(SCREEN_SETTINGS);
+    ui.set_settings_section(1);
+    ui.set_user_label("Ann".into());
+    ui.set_settings_server("romm.example".into());
+    ui.show().unwrap();
+    let after = render(&window, 900);
+    ui.set_save_account_note("".into());
+    let before = render(&window, 900);
+    assert!(before != after);
+    if let Some(dir) = std::env::var_os("ROMP_ACCOUNT_CAPTURE") {
+        for (name, pixels) in [
+            ("account-secondary-visible.png", after),
+            ("account-original-visible.png", before),
+        ] {
+            let bytes: Vec<_> = pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
+            image::save_buffer(
+                Path::new(&dir).join(name),
+                &bytes,
+                900,
+                760,
+                image::ColorType::Rgb8,
+            )
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn probe_two_damaged_records_never_authorize_an_upload() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "ann")));
+    let old = old_saves(SERVER);
+    c.sign_out();
+    for file in SignIn::stored(SERVER).copies(&paths::data_dir()) {
+        std::fs::write(paths::data_dir().join(file), b"{").unwrap();
+    }
+    pair(&c, Some(user(2, "bo")));
+    assert_eq!(c.save_dir(1), old);
+    assert!(matches!(sync_probe(&c, None), SramOutcome::Conflict(_)));
+}
+
+#[test]
+fn an_unconfirmed_restart_preserves_the_original_beyond_ten_backups() {
+    let (c, _ui, _dir) = controller();
+    let dir = old_saves(SERVER);
+    pair(&c, Some(user(2, "Bo")));
+    c.start();
+    c.signed_in(Ok(user(2, "Bo")));
+    assert!(c.sync_store().unconfirmed());
+    assert!(matches!(
+        sync_probe(&c, Some((b"old", "2026-01-01T00:00:00Z"))),
+        SramOutcome::InSync
+    ));
+    let game = first_game(dir.clone());
+    for i in 0..12 {
+        saves::begin_play(&mut c.shared.store.lock().unwrap(), &game).unwrap();
+        saves::backup(&dir, "game.srm").unwrap();
+        saves::replace_file(&game.sram_path(), &[i]).unwrap();
+        saves::end_play(&game);
+    }
+    assert_eq!(
+        std::fs::read(dir.join("backup/before-pairing/game.srm")).unwrap(),
+        b"old"
+    );
+    assert_eq!(romp_proto::save_file::stamped_backups(&dir).len(), 10);
+    assert!(!c.can_modify_saves(1));
+}
+
+#[test]
+fn a_confirmed_sign_in_before_a_refused_token_keeps_anns_folder() {
+    let (c, _ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    old_settings(&c);
+    c.start();
+    c.signed_in(Ok(user(1, "Ann")));
+    c.signed_in(Err(Error::Unauthorized));
+    pair(&c, Some(user(2, "Ann")));
+    assert_ne!(c.save_dir(1), old);
+    assert!(!c.save_dir(1).join("game.srm").exists());
+    c.sign_out();
+    pair(&c, Some(user(1, "Renamed")));
+    assert_eq!(c.save_dir(1), old);
+}
+
+#[test]
+fn interrupted_pairing_does_not_replace_the_active_token() {
+    let (c, _ui, _dir) = controller();
+    old_settings(&c);
+    old_saves(SERVER);
+    c.start();
+    let bo = Account::from_user(&user(2, "Bo")).unwrap();
+    let next = SignIn::pair(&paths::data_dir(), SERVER, bo).unwrap();
+    assert!(next.unconfirmed());
+    c.shared
+        .tokens
+        .save(&bo.token_key(SERVER), "Bo fixture")
+        .unwrap();
+    c.start();
+    assert_eq!(
+        c.client.borrow().as_ref().unwrap().token(),
+        Some("old token")
+    );
+    c.signed_in(Ok(user(1, "Ann")));
+    assert_eq!(c.account().unwrap().owner.unwrap().id, 1);
 }

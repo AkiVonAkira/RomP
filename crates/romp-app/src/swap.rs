@@ -320,10 +320,26 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
-    let bytes = std::fs::read(from)?;
-    write(to, &bytes)?;
-    if std::fs::read(to)? != bytes {
-        return Err(io::Error::other("the copy is not the same"));
+    use std::io::{Read, Seek};
+    let mut source = std::fs::File::open(from)?;
+    write(to, &[])?;
+    let mut dest = std::fs::File::options().read(true).write(true).open(to)?;
+    let copied = io::copy(&mut source, &mut dest)?;
+    if copied != source.metadata()?.len() {
+        return Err(io::Error::other("the save changed during the copy"));
+    }
+    source.rewind()?;
+    dest.rewind()?;
+    let (mut original, mut saved) = ([0; 16384], [0; 16384]);
+    loop {
+        let n = source.read(&mut original)?;
+        if n == 0 {
+            break;
+        }
+        dest.read_exact(&mut saved[..n])?;
+        if original[..n] != saved[..n] {
+            return Err(io::Error::other("the copy is not the same"));
+        }
     }
     copy_time(from, to)
 }

@@ -3,7 +3,6 @@
 use super::game::{downloaded_path, fetching_status};
 use super::save_sync::{outside_saves_for, sync_before_play, Launch, Start};
 use super::{with_controller, Controller};
-use crate::accounts::SignIn;
 use crate::bios;
 use crate::external::Spawn;
 use crate::lichii;
@@ -38,14 +37,23 @@ pub(super) struct OutsideStart {
     pub saves: Option<GameSaves>,
 }
 
-/// Lichii's folder for whoever is signed in, as it keeps the saves of all its games in one.
-pub(super) fn lichii_home(who: Option<&SignIn>) -> std::io::Result<lichii::Home> {
-    who.map(|who| lichii::Home(who.lichii(&paths::data_dir())))
-        .ok_or_else(|| std::io::Error::other(super::save_sync::unknown_account_text()))
+impl Controller {
+    pub(super) fn lichii_home(&self) -> Option<lichii::Home> {
+        let who = self.account()?;
+        let first = self
+            .shared
+            .store
+            .lock()
+            .unwrap()
+            .get("lichii_server")
+            .as_deref()
+            == Some(&self.server());
+        Some(lichii::Home(who.lichii(&paths::data_dir(), first)))
+    }
 }
 
 fn save_folder(
-    who: Option<&SignIn>,
+    home: Option<lichii::Home>,
     outside: &Outside,
     rom: &Path,
     save_dir: &Path,
@@ -54,7 +62,7 @@ fn save_folder(
     match outside {
         Outside::Lichii => {
             let title = lichii::title_id(&rom.file_name()?.to_string_lossy())?;
-            Some(("lichii".into(), lichii_home(who).ok()?.save_folder(&title)?))
+            Some(("lichii".into(), home?.save_folder(&title)?))
         }
         Outside::Runner(choice) => {
             let vars = runners::Vars {
@@ -81,7 +89,7 @@ async fn fetch_switch_system(client: &Client, detail: &GameDetail) {
 
 async fn prepare_lichii(
     library_session: super::LibrarySession,
-    who: Option<&SignIn>,
+    home: Option<lichii::Home>,
     http: &reqwest::Client,
     offline: bool,
     detail: &GameDetail,
@@ -99,13 +107,7 @@ async fn prepare_lichii(
         )
         .await?;
     let system = paths::system_dir();
-    let home = lichii_home(who).map_err(|e| {
-        tr!(
-            "Could not set up {name}'s user: {e}",
-            name = lichii::NAME,
-            e
-        )
-    })?;
+    let home = home.ok_or_else(super::save_sync::unknown_account_text)?;
     let rom = rom.to_path_buf();
     let name = lichii::NAME;
     tokio::task::spawn_blocking(move || {
@@ -148,13 +150,8 @@ impl Controller {
         let rom = downloaded_path(detail)?;
         let outside = outside_for(detail, Some(&rom))?;
         let save_dir = self.save_dir(detail.id);
-        let (emulator, folder) = save_folder(
-            self.account().as_ref(),
-            &outside,
-            &rom,
-            &save_dir,
-            detail.id,
-        )?;
+        let (emulator, folder) =
+            save_folder(self.lichii_home(), &outside, &rom, &save_dir, detail.id)?;
         let store = self.shared.store.lock().unwrap();
         Some(outside_saves_for(
             &store, detail, &emulator, folder, save_dir,
@@ -173,7 +170,7 @@ impl Controller {
         let device = self.sync_device().filter(|_| !offline);
         let store = self.sync_store();
         let known = self.channels.get();
-        let who = self.account();
+        let home = self.lichii_home();
         let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let id = detail.id;
@@ -183,7 +180,7 @@ impl Controller {
             let ready = match &outside {
                 Outside::Lichii => prepare_lichii(
                     library_session,
-                    who.as_ref(),
+                    home,
                     &http,
                     offline,
                     &detail,

@@ -1,6 +1,5 @@
-//! The first account keeps the released version's folders. Every other account has its
-//! own stable paths, including Lichii's shared NAND. Opening a stored sign-in never
-//! depends on reading, locking or updating the ownership files.
+//! An address keeps the released save path. Only an identified second player
+//! needs a new one. An unconfirmed pairing never becomes confirmed on restart.
 #[cfg(test)]
 mod orders;
 
@@ -16,141 +15,121 @@ pub struct Account {
 }
 
 impl Account {
-    // RomM returns no installation UUID. Its user row keeps both values across
-    // renames, changes of address and replacement device tokens.
-    pub fn from_user(user: &User) -> Option<Self> {
-        let created = user.created_at.as_deref()?;
-        Some(Self {
-            id: user.id?,
-            created_us: crate::sync::parse_iso_us(created)?,
-        })
+    pub fn token_key(self, server: &str) -> String {
+        format!("{server}#user-{}-{}", self.id, self.created_us)
     }
 
-    fn key(self) -> String {
-        format!("user-{}-{}", self.id, self.created_us)
+    pub fn from_user(user: &User) -> Option<Self> {
+        Some(Self {
+            id: user.id?,
+            created_us: crate::sync::parse_iso_us(user.created_at.as_deref()?)?,
+        })
     }
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SignIn {
-    Original { folder: u32, owner: Option<Account> },
-    Personal(Account),
+pub struct SignIn {
+    pub server: u32,
+    pub player: Option<Account>,
+    pub owner: Option<Account>,
 }
 
 impl SignIn {
     pub fn stored(server: &str) -> Self {
-        Self::Original {
-            folder: paths::server_hash(server),
+        Self {
+            server: paths::server_hash(server),
+            player: None,
             owner: None,
         }
     }
 
-    pub fn account(self) -> Option<Account> {
-        match self {
-            Self::Original { owner, .. } => owner,
-            Self::Personal(who) => Some(who),
+    pub fn personal(self) -> bool {
+        self.owner.is_some() && self.owner != self.player
+    }
+
+    pub fn unconfirmed(self) -> bool {
+        self.player.is_some() && self.owner.is_none()
+    }
+
+    fn key(self) -> String {
+        let server = paths::server_name(self.server);
+        match self.player.filter(|_| self.personal()) {
+            Some(who) => format!("{server}-user-{}-{}", who.id, who.created_us),
+            None => server,
         }
     }
 
     pub fn saves(self, data: &Path) -> PathBuf {
-        data.join("saves").join(match self {
-            Self::Original { folder, .. } => format!("server-{folder:08x}"),
-            Self::Personal(who) => who.key(),
-        })
+        data.join("saves").join(self.key())
     }
 
-    pub fn lichii(self, data: &Path) -> PathBuf {
-        match self {
-            Self::Original { .. } => data.join("lichii"),
-            Self::Personal(who) => data.join(format!("lichii-{}", who.key())),
+    pub fn lichii(self, data: &Path, first: bool) -> PathBuf {
+        if first && !self.personal() {
+            data.join("lichii")
+        } else {
+            data.join(format!("lichii-{}", self.key()))
         }
     }
 
-    // A crash between saving a token and switching the library must never leave
-    // another account's token under the active key.
-    pub fn token_key(self, server: &str) -> String {
-        match self {
-            Self::Original { .. } => server.to_owned(),
-            Self::Personal(who) => format!("{server}#{}", who.key()),
-        }
+    pub fn copies(self, data: &Path) -> [PathBuf; 2] {
+        let key = paths::server_name(self.server);
+        ["json", "backup.json"].map(|ext| data.join(format!("{key}.save-owner.{ext}")))
     }
 
-    pub fn confirm(self, data: &Path, account: Option<Account>) -> io::Result<Self> {
-        let Self::Original { folder, owner } = self else {
-            return Ok(self);
-        };
-        let record = update(data, folder, owner.or(account))?;
-        Ok(Self::Original {
-            folder,
-            owner: owner
-                .or(account.filter(|a| record.owner == Some(*a) && record.folder == folder)),
-        })
+    pub fn pair(data: &Path, server: &str, player: Account) -> io::Result<Self> {
+        Self::stored(server).identify(data, player, Intent::Pair)
     }
-}
 
-pub fn pair(data: &Path, folder: u32, who: Account) -> io::Result<SignIn> {
-    let record = update(data, folder, Some(who))?;
-    Ok(if record.owner == Some(who) {
-        SignIn::Original {
-            folder: record.folder,
-            owner: Some(who),
-        }
-    } else {
-        SignIn::Personal(who)
-    })
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Record {
-    folder: u32,
-    owner: Option<Account>,
-}
-
-const COPIES: [&str; 2] = ["save-owner.json", "save-owner.backup.json"];
-
-fn read(path: &Path) -> io::Result<Option<Record>> {
-    let bytes = match std::fs::read(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        result => result?,
-    };
-    let Ok((record, checksum)) = serde_json::from_slice::<(Record, u64)>(&bytes) else {
-        return Ok(None);
-    };
-    Ok((paths::fnv1a(&serde_json::to_vec(&record)?) == checksum).then_some(record))
-}
-
-fn update(data: &Path, folder: u32, account: Option<Account>) -> io::Result<Record> {
-    let _guard = lock(data)?;
-    let paths = COPIES.map(|name| data.join(name));
-    let copies = paths.each_ref().map(|path| read(path));
-    let known = copies
-        .iter()
-        .find_map(|r| r.as_ref().ok().copied().flatten());
-    if known.is_none() {
-        for (path, result) in paths.iter().zip(&copies) {
-            if let Err(e) = result {
-                return Err(io::Error::other(format!("{}: {e}", path.display())));
-            }
-        }
-    }
-    let mut record = known.unwrap_or(Record {
-        folder,
-        owner: None,
-    });
-    record.owner = record.owner.or(account);
-    let checksum = paths::fnv1a(&serde_json::to_vec(&record)?);
-    let bytes = serde_json::to_vec(&(record, checksum))?;
-    for (path, result) in paths.iter().zip(copies) {
-        if result.ok().flatten() != Some(record) {
-            if let Err(e) = crate::saves::replace_file(path, &bytes) {
-                if known != Some(record) {
-                    return Err(io::Error::other(format!("{}: {e}", path.display())));
+    pub fn identify(mut self, data: &Path, player: Account, intent: Intent) -> io::Result<Self> {
+        let _guard = lock(data)?;
+        let paths = self.copies(data);
+        let copies = paths.each_ref().map(std::fs::read);
+        let known = copies.iter().find_map(|r| {
+            let (who, checksum) =
+                serde_json::from_slice::<(Account, u64)>(r.as_ref().ok()?).ok()?;
+            (paths::fnv1a(&serde_json::to_vec(&who).ok()?) == checksum).then_some(who)
+        });
+        if known.is_none() {
+            for (path, result) in paths.iter().zip(&copies) {
+                if let Err(e) = result {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        return Err(io::Error::other(format!("{}: {e}", path.display())));
+                    }
                 }
-                tracing::warn!("repairing {}: {e}", path.display());
             }
         }
+        let damaged = known.is_none() && copies.iter().any(Result::is_ok);
+        let may_claim = match intent {
+            Intent::Pair => {
+                !damaged && !self.saves(data).try_exists()? && !paths::has_flat_saves(data)?
+            }
+            Intent::Stored => !damaged && (self.player.is_none() || self.owner == Some(player)),
+            Intent::Local => true,
+        };
+        self.player = Some(player);
+        self.owner = known.or(may_claim.then_some(player));
+        if let Some(owner) = self.owner {
+            let hash = paths::fnv1a(&serde_json::to_vec(&owner)?);
+            let bytes = serde_json::to_vec(&(owner, hash))?;
+            for (path, copy) in paths.iter().zip(copies) {
+                if copy.as_deref().ok() != Some(&bytes) {
+                    if let Err(e) = crate::saves::replace_file(path, &bytes) {
+                        if known.is_none() {
+                            return Err(io::Error::other(format!("{}: {e}", path.display())));
+                        }
+                        tracing::warn!("repairing {}: {e}", path.display());
+                    }
+                }
+            }
+        }
+        Ok(self)
     }
-    Ok(record)
+}
+
+pub enum Intent {
+    Pair,
+    Stored,
+    Local,
 }
 
 pub(crate) fn lock(dir: &Path) -> io::Result<std::fs::File> {

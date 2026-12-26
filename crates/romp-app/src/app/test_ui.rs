@@ -54,6 +54,10 @@ fn two_games(store: &mut Store) {
 
 pub(super) fn controller() -> (Rc<Controller>, AppWindow, tempfile::TempDir) {
     display();
+    controller_on_display()
+}
+
+fn controller_on_display() -> (Rc<Controller>, AppWindow, tempfile::TempDir) {
     let ui = AppWindow::new().unwrap();
     let dir = tempfile::tempdir().unwrap();
     paths::TEST_DATA.set(Some(dir.path().join("data")));
@@ -166,9 +170,12 @@ fn light_theme_hints_have_light_ink_on_the_dark_bar() {
 
 /// The account a test plays as, through the same steps as a real sign-in.
 pub(super) fn signed_in_as_ada(c: &Controller, server: &str) {
-    let who = crate::accounts::pair(
+    if c.client.borrow().is_none() {
+        *c.client.borrow_mut() = Some(Client::new(server.parse().unwrap()));
+    }
+    let who = SignIn::pair(
         &paths::data_dir(),
-        paths::server_hash(server),
+        server,
         Account::from_user(&user(1, "ada")).unwrap(),
     )
     .unwrap();
@@ -265,7 +272,7 @@ fn upgrade_offline_play_and_reconnect() {
             .mount(&server),
     );
     c.sync_finished(c.sync_generation.get(), Ok(SyncReport::default()));
-    drive(&c, |c| c.account().unwrap().account().is_some());
+    drive(&c, |c| c.account().unwrap().player.is_some());
     c.open_game(1);
     assert!(!ui.get_save_conflict());
 }
@@ -291,8 +298,8 @@ fn upgrade_reconnect_asks_romm_for_identity() {
     );
     c.set_offline(true);
     c.sync_finished(c.sync_generation.get(), Ok(SyncReport::default()));
-    drive(&c, |c| c.account().unwrap().account().is_some());
-    assert_eq!(c.account().unwrap().account().unwrap().id, 1);
+    drive(&c, |c| c.account().unwrap().player.is_some());
+    assert_eq!(c.account().unwrap().player.unwrap().id, 1);
 }
 
 #[cfg(unix)]

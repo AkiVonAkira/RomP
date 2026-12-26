@@ -90,6 +90,7 @@ pub struct InGameSaveRecord {
 pub struct ChannelRecord {
     pub channel_id: String,
     pub held_snapshot_id: Option<i64>,
+    pub held_created_us: Option<i64>,
     pub held_save_hash: Option<String>,
     pub local_save_hash: Option<String>,
     /// core, then slot, to content hash, marked (`channels::absent`) when only RomM has it.
@@ -455,6 +456,14 @@ impl Store {
                  ALTER TABLE games ADD COLUMN server_file INTEGER NOT NULL DEFAULT 0;
                  DELETE FROM kv WHERE key = 'last_sync_at';
                  PRAGMA user_version = 21;
+                 COMMIT;",
+            )?;
+        }
+        if version < 22 {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE channel_sync ADD COLUMN held_created_us INTEGER;
+                 PRAGMA user_version = 22;
                  COMMIT;",
             )?;
         }
@@ -1289,7 +1298,7 @@ impl Store {
     ) -> Option<ChannelRecord> {
         self.conn
             .query_row(
-                "SELECT channel_id, held_snapshot_id, held_save_hash, local_save_hash, states, adopted
+                "SELECT channel_id, held_snapshot_id, held_save_hash, local_save_hash, states, adopted, held_created_us
                  FROM channel_sync WHERE rom_id = ?1 AND variant = ?2 AND emulator = ?3",
                 params![rom_id, variant, emulator],
                 |r| {
@@ -1297,6 +1306,7 @@ impl Store {
                     Ok(ChannelRecord {
                         channel_id: r.get(0)?,
                         held_snapshot_id: r.get(1)?,
+                        held_created_us: r.get(6)?,
                         held_save_hash: r.get(2)?,
                         local_save_hash: r.get(3)?,
                         states: serde_json::from_str(&states).unwrap_or_default(),
@@ -1318,11 +1328,12 @@ impl Store {
         self.conn
             .execute(
                 "INSERT INTO channel_sync (rom_id, variant, emulator, channel_id, held_snapshot_id,
-                   held_save_hash, local_save_hash, states, adopted)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                   held_save_hash, local_save_hash, states, adopted, held_created_us)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(rom_id, variant, emulator) DO UPDATE SET
                    channel_id = excluded.channel_id,
                    held_snapshot_id = excluded.held_snapshot_id,
+                   held_created_us = excluded.held_created_us,
                    held_save_hash = excluded.held_save_hash,
                    local_save_hash = excluded.local_save_hash,
                    states = excluded.states, adopted = excluded.adopted",
@@ -1335,7 +1346,8 @@ impl Store {
                     record.held_save_hash,
                     record.local_save_hash,
                     states,
-                    i64::from(record.adopted)
+                    i64::from(record.adopted),
+                    record.held_created_us
                 ],
             )
             .expect("write channel record");
@@ -1421,13 +1433,22 @@ impl Store {
         serde_json::from_str(&self.get("account")?).ok()
     }
 
+    pub fn token_key(&self, server: &str) -> String {
+        self.get("romm_token_key").unwrap_or_else(|| server.into())
+    }
+
     pub fn sign_in(&mut self, server: &str, who: SignIn) {
         let tx = self.conn.unchecked_transaction().expect("begin pairing");
-        if self.account() != Some(who) {
+        if self.account() != Some(who) || self.server().as_deref() != Some(server) {
             self.library += 1;
             self.clear_library_data();
         }
         self.remove("device_uuid");
+        if let Some(player) = who.player {
+            self.set("romm_token_key", &player.token_key(server));
+        } else {
+            self.remove("romm_token_key");
+        }
         self.write_account(server, who);
         tx.commit().expect("pair account");
     }
@@ -1443,7 +1464,7 @@ impl Store {
         self.remove(OTHER_SERVER);
         // An older version only knows the original save path.
         self.set(
-            if matches!(who, SignIn::Personal(_)) {
+            if who.personal() {
                 OTHER_SERVER
             } else {
                 "server"
@@ -1454,19 +1475,13 @@ impl Store {
             "account",
             &serde_json::to_string(&who).expect("a sign-in serializes"),
         );
-        if let SignIn::Original { folder, .. } = who {
-            self.set("original_save_folder", &folder.to_string());
+        if self.get("lichii_server").is_none() {
+            self.set("lichii_server", server);
         }
     }
 
-    pub fn original_folder(&self, server: &str) -> u32 {
-        self.get("original_save_folder")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| crate::paths::server_hash(server))
-    }
-
     pub fn forget_account(&mut self) {
-        for key in ["server", OTHER_SERVER, "account"] {
+        for key in ["server", OTHER_SERVER, "account", "romm_token_key"] {
             self.remove(key);
         }
     }
@@ -1541,12 +1556,17 @@ impl SyncStore {
         }
     }
 
+    pub fn unconfirmed(&self) -> bool {
+        self.account.is_some_and(SignIn::unconfirmed)
+    }
+
     pub fn with<T>(&self, work: impl FnOnce(&mut Store) -> T) -> Result<T, Error> {
         let mut store = self.store.lock().unwrap();
         let active = store.account();
         let same = active == self.account
-            || matches!((self.account, active),
-            (Some(SignIn::Original { folder: old, owner: None }), Some(SignIn::Original { folder, .. })) if old == folder);
+            || self.account.zip(active).is_some_and(|(previous, now)| {
+                previous.player.is_none() && previous.server == now.server && !now.personal()
+            });
         if store.library() == self.library && same {
             Ok(work(&mut store))
         } else {
@@ -1625,17 +1645,22 @@ mod tests {
 
     #[test]
     fn another_account_on_the_same_server_starts_with_nothing_synced() {
-        let ada = SignIn::Original {
-            folder: 1,
-            owner: Some(crate::accounts::Account {
-                id: 1,
-                created_us: 1,
-            }),
-        };
-        let bo = SignIn::Personal(crate::accounts::Account {
-            id: 2,
+        let player = Some(crate::accounts::Account {
+            id: 1,
             created_us: 1,
         });
+        let ada = SignIn {
+            player,
+            owner: player,
+            ..SignIn::stored("http://a/")
+        };
+        let bo = SignIn {
+            player: Some(crate::accounts::Account {
+                id: 2,
+                created_us: 1,
+            }),
+            ..ada
+        };
         let mut s = Store::open_in_memory().unwrap();
         s.sign_in("http://a/", ada);
         s.set_in_game_save_record(7, "", "hash", 1);
@@ -1988,12 +2013,14 @@ mod tests {
     #[test]
     fn switching_server_clears_the_library_only_when_it_changes() {
         let mut s = seeded();
-        let who = SignIn::Original {
-            folder: 1,
-            owner: Some(crate::accounts::Account {
-                id: 1,
-                created_us: 1,
-            }),
+        let player = Some(crate::accounts::Account {
+            id: 1,
+            created_us: 1,
+        });
+        let who = SignIn {
+            player,
+            owner: player,
+            ..SignIn::stored("http://a/")
         };
         s.set("last_sync_at", "t");
         s.sign_in("http://a/", who);
@@ -2269,7 +2296,7 @@ mod tests {
             s.conn
                 .execute_batch(
                     "ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 19;",
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 19;",
                 )
                 .unwrap();
         }
@@ -2333,7 +2360,7 @@ mod tests {
             s.set("last_sync_at", "2026-01-01T00:00:00+00:00");
             s.conn
                 .execute_batch(
-                    "ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 20;",
+                    "ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 20;",
                 )
                 .unwrap();
         }
@@ -2420,7 +2447,7 @@ mod tests {
                     "DROP INDEX games_card; ALTER TABLE games DROP COLUMN card;
                      ALTER TABLE games DROP COLUMN fs_name; ALTER TABLE games DROP COLUMN picked;
                      ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file;
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file;
                      PRAGMA user_version = 12;",
                 )
                 .unwrap();
@@ -2443,7 +2470,7 @@ mod tests {
                      ALTER TABLE games ADD COLUMN group_id INTEGER;
                      CREATE INDEX games_group ON games(group_id);
                      ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file;
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file;
                      PRAGMA user_version = 13;",
                 )
                 .unwrap();
@@ -2471,7 +2498,7 @@ mod tests {
                      ALTER TABLE games ADD COLUMN group_id INTEGER;
                      CREATE INDEX games_group ON games(group_id);
                      ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file;
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file;
                      PRAGMA user_version = 14;",
                 )
                 .unwrap();
@@ -2495,7 +2522,7 @@ mod tests {
                        md5 TEXT NOT NULL, synced_at INTEGER NOT NULL);
                      INSERT INTO in_game_save_sync VALUES (5, 'abc', 100);
                      ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file;
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file;
                      PRAGMA user_version = 15;",
                 )
                 .unwrap();
@@ -2517,7 +2544,7 @@ mod tests {
             s.conn
                 .execute_batch(
                     "ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 16;",
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 16;",
                 )
                 .unwrap();
         }
@@ -2540,6 +2567,7 @@ mod tests {
         ChannelRecord {
             channel_id: "chan-1".into(),
             held_snapshot_id: Some(42),
+            held_created_us: Some(12),
             held_save_hash: Some("sh".into()),
             local_save_hash: Some("lh".into()),
             states,
@@ -3045,7 +3073,7 @@ mod tests {
                      ALTER TABLE platforms DROP COLUMN category;
                      ALTER TABLE platforms DROP COLUMN aliases;
                      ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file;
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file;
                      ALTER TABLE games DROP COLUMN now_playing; ALTER TABLE games DROP COLUMN backlogged;
                      ALTER TABLE games DROP COLUMN progress;
                      DROP INDEX games_card; ALTER TABLE games DROP COLUMN card;

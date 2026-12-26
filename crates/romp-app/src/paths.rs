@@ -118,7 +118,11 @@ pub fn server_hash(server: &str) -> u32 {
 }
 
 pub fn server_key(server: &str) -> String {
-    format!("server-{:08x}", server_hash(server))
+    server_name(server_hash(server))
+}
+
+pub fn server_name(hash: u32) -> String {
+    format!("server-{hash:08x}")
 }
 
 pub fn server_roms_dir(server: &str) -> PathBuf {
@@ -128,6 +132,32 @@ pub fn server_roms_dir(server: &str) -> PathBuf {
 /// Where a server's saves are for the first account that used it here (see `accounts`).
 pub fn server_saves_dir(data: &std::path::Path, server: &str) -> PathBuf {
     data.join("saves").join(server_key(server))
+}
+
+pub fn has_flat_saves(data: &std::path::Path) -> std::io::Result<bool> {
+    let root = data.join("saves");
+    if root.try_exists()? {
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().parse::<i64>().is_ok()
+                && entry.file_type()?.is_dir()
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub fn game_save_dir(data: &std::path::Path, server: &str, rom_id: i64) -> PathBuf {
+    let root = server_saves_dir(data, server);
+    let dir = root.join(rom_id.to_string());
+    let legacy = data.join("saves").join(rom_id.to_string());
+    if !dir.exists() && legacy.is_dir() {
+        let _ = std::fs::create_dir_all(root);
+        let _ = std::fs::rename(legacy, &dir);
+    }
+    dir
 }
 
 #[cfg(test)]

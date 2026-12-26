@@ -125,23 +125,13 @@ pub fn decide(
         if mine == theirs {
             continue;
         }
-        // A save is never sent or taken as a removal: a missing one comes back, a new one goes up.
-        if item == Item::Save {
-            match (mine, theirs) {
-                (None, _) => {
-                    out.take.push(item);
-                    continue;
-                }
-                (_, None) => {
-                    out.push.push(item);
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        let changed_here = mine != value(held_local, &item);
-        let changed_there = theirs != value(held_remote, &item);
-        match (changed_here, changed_there) {
+        // A missing save always comes back. Only states can be deleted.
+        match (
+            mine != value(held_local, &item),
+            theirs != value(held_remote, &item),
+        ) {
+            _ if item == Item::Save && mine.is_none() => out.take.push(item),
+            _ if item == Item::Save && theirs.is_none() => out.push.push(item),
             (false, false) => {}
             (false, true) => out.take.push(item),
             (true, false) => out.push.push(item),
@@ -153,16 +143,8 @@ pub fn decide(
 
 /// Without a held record neither side can prove that its differing copy is newer.
 pub fn decide_adoption(here: &Content, current: &Content) -> Decision {
-    let mut out = Decision::default();
-    for item in all_items() {
-        match (&item, value(here, &item), value(current, &item)) {
-            (_, mine, theirs) if mine == theirs => {}
-            (_, None, Some(_)) => out.take.push(item),
-            (_, Some(_), None) => out.push.push(item),
-            _ => out.conflicts.push(item),
-        }
-    }
-    out
+    let empty = Content::default();
+    decide(&empty, &empty, here, current)
 }
 
 /// Absence here can mean a resume state was retired when its save changed.
@@ -911,6 +893,7 @@ async fn push(
 /// RomM's when RomM kept its own copy as the same save.
 fn record_pushed(record: &mut ChannelRecord, game: &GameSaves, snapshot: &Snapshot, local: &Local) {
     record.held_snapshot_id = Some(snapshot.id);
+    record.held_created_us = crate::sync::parse_iso_us(&snapshot.created_at);
     record.held_save_hash = snapshot.save.as_ref().and_then(|s| s.content_hash.clone());
     record.local_save_hash = local.content().save;
     if !snapshot.is_hardcore {
@@ -977,6 +960,7 @@ async fn bring_down(
     if took || (moved && decision.push.is_empty()) {
         client.hold_snapshot(current.id, device_id).await?;
         record.held_snapshot_id = Some(current.id);
+        record.held_created_us = crate::sync::parse_iso_us(&current.created_at);
     }
     if *record != before {
         save_record(store, game, record)?;
@@ -1065,28 +1049,22 @@ async fn old_sync(run: &Run<'_>) -> Result<Option<Outcome>, Error> {
         // These save folders originate on snapshot servers and have no legacy slots to adopt.
         return Ok(None);
     }
-    let Run {
-        client,
-        store,
-        device_id,
-        game,
-        session,
-        ..
-    } = *run;
-    match crate::saves::sync_sram(client, store, device_id, game).await? {
-        crate::saves::SramOutcome::Conflict(c) => return Ok(Some(Outcome::OldConflict(c))),
-        crate::saves::SramOutcome::Unreadable => return Ok(Some(Outcome::Unreadable)),
-        _ => {}
-    }
-    if session.core_version.is_some() {
-        if let Some(question) = crate::saves::sync_states(client, store, game, Some(device_id))
-            .await?
-            .conflict
+    use crate::saves::SramOutcome;
+    Ok(
+        match crate::saves::sync_legacy(
+            run.client,
+            run.store,
+            run.device_id,
+            run.game,
+            run.session.core_version,
+        )
+        .await?
         {
-            return Ok(Some(Outcome::OldConflict(question)));
-        }
-    }
-    Ok(None)
+            SramOutcome::Conflict(c) => Some(Outcome::OldConflict(c)),
+            SramOutcome::Unreadable => Some(Outcome::Unreadable),
+            _ => None,
+        },
+    )
 }
 
 /// The decision for a sync: the three-way comparison once the channel is adopted, before that
@@ -1096,6 +1074,7 @@ fn decision_for(
     target: &Target,
     record: &ChannelRecord,
     here: &Content,
+    unconfirmed: bool,
 ) -> Decision {
     let core = game.emulator.as_str();
     let mut decision = if record.adopted {
@@ -1127,6 +1106,21 @@ fn decision_for(
             if !decision.conflicts.contains(&item) {
                 decision.conflicts.push(item);
             }
+        }
+    }
+    let restored = target.current.as_ref().is_some_and(|now| {
+        match record
+            .held_created_us
+            .zip(crate::sync::parse_iso_us(&now.created_at))
+        {
+            Some((held, current)) if held != current => current < held,
+            _ => record.held_snapshot_id.is_some_and(|held| now.id < held),
+        }
+    });
+    if unconfirmed || restored {
+        decision.conflicts.append(&mut decision.push);
+        if here.save.is_some() || !here.states.is_empty() {
+            decision.conflicts.append(&mut decision.take);
         }
     }
     tracing::info!(
@@ -1162,7 +1156,13 @@ async fn sync_target(
 ) -> Result<Option<Outcome>, Error> {
     let game = run.game;
     let local = Local::read(game)?;
-    let decision = decision_for(game, target, &record, &local.content());
+    let decision = decision_for(
+        game,
+        target,
+        &record,
+        &local.content(),
+        run.store.unconfirmed(),
+    );
     if !decision.conflicts.is_empty() {
         return Ok(Some(conflict(
             game,
@@ -1284,7 +1284,13 @@ pub async fn resolve_channel(
     };
     let mut record = load_record(store, game, &target.id)?;
     let local = Local::read(game)?;
-    let decision = decision_for(game, &target, &record, &local.content());
+    let decision = decision_for(
+        game,
+        &target,
+        &record,
+        &local.content(),
+        store.unconfirmed(),
+    );
     if conflict.channel_id != target.id
         || conflict.snapshot_id != target.current.as_ref().map(|c| c.id)
         || conflict.here != local.content()
@@ -1323,6 +1329,16 @@ pub async fn resolve_channel(
                 // sync asks again about the newer current.
                 None => Err(Error::Conflict),
             }
+        }
+        crate::saves::Keep::Server if store.unconfirmed() => {
+            crate::saves::preserve_original(game).map_err(|e| Error::Refused(e.to_string()))?;
+            let theirs = Decision {
+                take: joined(decision.take, decision.conflicts),
+                ..Decision::default()
+            };
+            carry_out(&run, &target, theirs, &mut record, local, false)
+                .await?
+                .ok_or(Error::Conflict)
         }
         crate::saves::Keep::Server => {
             // A hardcore snapshot holds no states, so a hardcore session sends only the save.
@@ -1568,7 +1584,13 @@ pub async fn restore(
         ..target
     };
     let mut local = Local::read(game)?;
-    let decision = decision_for(game, &target, &record, &local.content());
+    let decision = decision_for(
+        game,
+        &target,
+        &record,
+        &local.content(),
+        store.unconfirmed(),
+    );
     if !decision.conflicts.is_empty() {
         let here = local.content();
         return Ok(conflict(game, &target, here, &decision.conflicts, false));
@@ -2092,6 +2114,84 @@ mod tests {
 
 #[cfg(test)]
 mod sync_tests {
+    #[tokio::test]
+    async fn an_older_snapshot_with_a_higher_id_needs_an_answer() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store();
+        put(dir.path(), SRAM_FILE, b"here");
+        held(&store, "c1", 3, Some(b"here"), &[]);
+        let mut last = record(&store).unwrap();
+        last.held_created_us = crate::sync::parse_iso_us("2026-12-08T10:00:00Z");
+        store.lock().unwrap().set_channel_record(5, "", CORE, &last);
+        listed(
+            &server,
+            json!([channel(
+                "c1",
+                "default",
+                Some(snap(7, Some(b"restored"), &[]))
+            )]),
+        )
+        .await;
+        no_push(&server).await;
+        assert!(matches!(
+            sync(&server, &store, dir.path()).await.unwrap(),
+            Outcome::Conflict(_)
+        ));
+        assert_eq!(std::fs::read(dir.path().join(SRAM_FILE)).unwrap(), b"here");
+    }
+
+    #[tokio::test]
+    async fn choosing_the_channel_does_not_send_an_unconfirmed_save_as_a_branch() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open_in_memory().unwrap();
+        let mut who = crate::accounts::SignIn::stored(&server.uri());
+        who.player = Some(crate::accounts::Account {
+            id: 1,
+            created_us: 1,
+        });
+        db.sign_in(&server.uri(), who);
+        let store = SyncStore::of(db);
+        put(dir.path(), SRAM_FILE, b"here");
+        held(&store, "c1", 3, Some(b"here"), &[]);
+        listed(
+            &server,
+            json!([channel(
+                "c1",
+                "default",
+                Some(snap(7, Some(b"theirs"), &[]))
+            )]),
+        )
+        .await;
+        no_push(&server).await;
+        serves(&server, b"theirs", 1).await;
+        holds(&server, 7, 1).await;
+        let Outcome::Conflict(question) = sync(&server, &store, dir.path()).await.unwrap() else {
+            panic!("no question")
+        };
+        let outcome = resolve_channel(
+            &client(&server),
+            &store,
+            "dev",
+            &game(dir.path()),
+            Session::default(),
+            &question,
+            crate::saves::Keep::Server,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, Outcome::Downloaded);
+        assert!(store.unconfirmed());
+        assert_eq!(
+            std::fs::read(dir.path().join(SRAM_FILE)).unwrap(),
+            b"theirs"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("backup/before-pairing/game.srm")).unwrap(),
+            b"here"
+        );
+    }
     use super::*;
     use crate::romm::client::tests::base_of;
     use crate::saves::{md5_hex, SRAM_FILE};
@@ -2334,6 +2434,7 @@ mod sync_tests {
         let record = ChannelRecord {
             channel_id: channel.into(),
             held_snapshot_id: Some(snapshot),
+            held_created_us: None,
             held_save_hash: save.map(h),
             local_save_hash: save.map(h),
             states: BTreeMap::from([(
@@ -4479,6 +4580,7 @@ mod sync_tests {
             let record = ChannelRecord {
                 channel_id: "c1".into(),
                 held_snapshot_id: Some(snapshot),
+                held_created_us: None,
                 held_save_hash: held,
                 local_save_hash: local,
                 states: BTreeMap::new(),

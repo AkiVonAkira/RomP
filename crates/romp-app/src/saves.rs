@@ -521,36 +521,29 @@ fn copy_saves(from: &Path, to: &Path) -> io::Result<()> {
         }
         romp_proto::save_file::create_dirs(to)?;
         for entry in std::fs::read_dir(from)? {
-            let (path, name) = entry.map(|e| (e.path(), e.file_name()))?;
-            if std::fs::metadata(&path)?.is_dir() {
-                copy(&path, &to.join(name), depth - 1)?;
+            let entry = entry?;
+            let name = entry.file_name();
+            if depth == 32 && (name == "backup" || name == FILE_OF) {
                 continue;
             }
-            crate::swap::copy(&path, &to.join(name))?;
+            if crate::azahar_saves::is_save_folder(&entry.path())? {
+                copy(&entry.path(), &to.join(name), depth - 1)?;
+            } else {
+                crate::swap::copy(&entry.path(), &to.join(name))?;
+            }
         }
         Ok(())
     }
-    if to.exists() {
+    let _held = hold();
+    if to.try_exists()? {
         return Ok(());
     }
-    let _held = hold();
     crate::swap::recover(from)?;
     let part = to.with_file_name(".romp-split-part");
-    if part.exists() {
+    if part.try_exists()? {
         std::fs::remove_dir_all(&part)?;
     }
-    romp_proto::save_file::create_dirs(&part)?;
-    for entry in std::fs::read_dir(from)? {
-        let (path, name) = entry.map(|e| (e.path(), e.file_name()))?;
-        if name == "backup" || name == FILE_OF {
-            continue;
-        }
-        if std::fs::metadata(&path)?.is_dir() {
-            copy(&path, &part.join(name), 32)?;
-        } else {
-            crate::swap::copy(&path, &part.join(name))?;
-        }
-    }
+    copy(from, &part, 32)?;
     crate::swap::rename(&part, to)
 }
 
@@ -562,11 +555,31 @@ fn cut_short(game: &GameSaves) -> io::Result<bool> {
     game.dir.join(PLAYING).try_exists()
 }
 
+pub fn preserve_original(game: &GameSaves) -> io::Result<()> {
+    if let Some(folder) = &game.folder {
+        folder.pack_into(&game.sram_path())?;
+    }
+    preserve_folder(&game.dir)
+}
+
+pub fn preserve_folder(dir: &Path) -> io::Result<()> {
+    if dir.try_exists()? {
+        copy_saves(dir, &dir.join("backup/before-pairing"))?;
+    }
+    Ok(())
+}
+
 /// Makes a game's saves ready for its emulator. A game must not start when this fails: its save
 /// may still be half replaced. Makes the folder the in-game save goes in too, as ARMSX2 won't
 /// make its memory card's: the game then finds no card inserted, and has nothing to save to.
 pub fn begin_play(store: &mut Store, game: &GameSaves) -> io::Result<()> {
     keep_cut_short(store, game)?;
+    if store
+        .account()
+        .is_some_and(crate::accounts::SignIn::unconfirmed)
+    {
+        preserve_original(game)?;
+    }
     let _held = hold();
     crate::swap::recover(&game.dir)?;
     if let Some(folder) = game.sram_path().parent() {
@@ -1138,11 +1151,11 @@ pub async fn other_save_bytes(
 
 /// Remembers the in-game save RomM and this computer both have, by the hash of the bytes that
 /// were sent or put in place. The file may have changed since, which is for the next sync.
-fn record_save(store: &SyncStore, game: &GameSaves, md5: &str) -> Result<(), Error> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    store.with(|store| store.set_in_game_save_record(game.rom_id, game.record_variant(), md5, now))
+fn record_save(store: &SyncStore, game: &GameSaves, md5: &str, at: &str) -> Result<(), Error> {
+    let synced_at = crate::sync::parse_iso(at).unwrap_or_default() / 1000;
+    store.with(|store| {
+        store.set_in_game_save_record(game.rom_id, game.record_variant(), md5, synced_at);
+    })
 }
 
 /// Forgets that this game's save was in step with RomM's, for one that may be half written. When
@@ -1212,7 +1225,7 @@ async fn upload_sram(
 ) -> Result<(), Error> {
     let name = game.remote_sram_name();
     let hash = content_hash(&bytes);
-    client
+    let saved = client
         .upload_save(SaveUpload {
             rom_id: game.rom_id,
             slot: game.sram_slot(),
@@ -1224,7 +1237,7 @@ async fn upload_sram(
             bytes,
         })
         .await?;
-    record_save(store, game, &hash)
+    record_save(store, game, &hash, &saved.updated_at)
 }
 
 /// Downloads a save, puts it in place of `seen`, then tells RomM this device holds it. Only RomM
@@ -1248,7 +1261,7 @@ async fn download_into(
         return Ok(outcome);
     }
     let hash = content_hash(&bytes);
-    record_save(store, game, &hash)?;
+    record_save(store, game, &hash, &save.updated_at)?;
     if let Err(e) = client
         .confirm_save_download(save.id, device_id, &hash)
         .await
@@ -1423,6 +1436,26 @@ pub fn sram_action(
     }
 }
 
+pub(crate) async fn sync_legacy(
+    client: &Client,
+    store: &SyncStore,
+    device_id: &str,
+    game: &GameSaves,
+    core_version: Option<&str>,
+) -> Result<SramOutcome, Error> {
+    let sram = sync_sram(client, store, device_id, game).await?;
+    if core_version.is_some() && !matches!(sram, SramOutcome::Unreadable | SramOutcome::Conflict(_))
+    {
+        if let Some(question) = sync_states(client, store, game, Some(device_id))
+            .await?
+            .conflict
+        {
+            return Ok(SramOutcome::Conflict(question));
+        }
+    }
+    Ok(sram)
+}
+
 /// Syncs a game's in-game save with RomP's newest on RomM, and records what the two then share.
 pub async fn sync_sram(
     client: &Client,
@@ -1436,11 +1469,28 @@ pub async fn sync_sram(
     let local = present(game, read_save(game))?;
     let local_md5 = local.as_deref().map(content_hash);
     let server = newest_sram(client, device_id, game).await?;
-    let action = sram_action(
+    let mut action = sram_action(
         local_md5.as_deref(),
         server.as_ref().map(|s| s.content_hash.as_deref()),
         last_synced.as_ref().map(|r| r.md5.as_str()),
     );
+    let restored = server
+        .as_ref()
+        .and_then(|save| crate::sync::parse_iso(&save.updated_at))
+        .zip(last_synced.as_ref())
+        .is_some_and(|(ms, last)| ms / 1000 < last.synced_at);
+    let replaces_resume = action == SramAction::Download
+        && game
+            .states_dir()
+            .join(AUTO_STATE)
+            .try_exists()
+            .map_err(|e| Error::Refused(e.to_string()))?;
+    if (local.is_some() || replaces_resume)
+        && action != SramAction::InSync
+        && (store.unconfirmed() || restored)
+    {
+        action = SramAction::Ask;
+    }
     tracing::info!(
         rom_id = game.rom_id,
         server = server.as_ref().map(|s| s.id),
@@ -1473,15 +1523,15 @@ pub async fn sync_sram(
                 let bytes = client.download_save(save.id, device_id, None, None).await?;
                 let hash = content_hash(&bytes);
                 if local_md5.as_ref() == Some(&hash) {
-                    record_save(store, game, &hash)?;
+                    record_save(store, game, &hash, &save.updated_at)?;
                     return Ok(SramOutcome::InSync);
                 }
             }
             Ok(conflict(server))
         }
-        _ => {
-            if let Some(md5) = local_md5 {
-                record_save(store, game, &md5)?;
+        (_, _, remote) => {
+            if let (Some(md5), Some(save)) = (local_md5, remote) {
+                record_save(store, game, &md5, &save.updated_at)?;
             }
             Ok(SramOutcome::InSync)
         }
@@ -1533,6 +1583,12 @@ pub async fn answer_save(
     question: &SramConflict,
     keep: Keep,
 ) -> Result<SramOutcome, Error> {
+    if store.unconfirmed() && keep == Keep::Server {
+        if question.save_id.is_none() {
+            return Ok(SramOutcome::InSync);
+        }
+        preserve_original(game).map_err(|e| Error::Refused(e.to_string()))?;
+    }
     if question.slot.is_some() {
         let report =
             sync_slots(client, store, game, Some(device_id), Some((question, keep))).await?;
@@ -1874,6 +1930,9 @@ async fn sync_slots(
         let mut server_hash = server.and_then(|s| s.content_hash.clone());
         let synced = record.as_ref().and_then(StateRecord::synced_md5);
         let deleted = local.is_none() && record.as_ref().is_some_and(StateRecord::deleted);
+        if deleted && store.unconfirmed() {
+            continue;
+        }
         let local_changed =
             local_md5.is_some() && record.as_ref().map(|r| &r.local_md5) != local_md5.as_ref();
         let mut same_here =
@@ -1890,7 +1949,9 @@ async fn sync_slots(
         // servers, where a state can change twice within a tick of the clock, and one that is
         // not the file's for a state that is a zip.
         let unsure = !same_here
-            && if server_hash.is_some() {
+            && if store.unconfirmed() && local.is_some() {
+                true
+            } else if server_hash.is_some() {
                 synced.is_some() && remote_changed && (local_changed || deleted)
             } else {
                 local_changed || synced.is_some() && deleted
@@ -1935,7 +1996,13 @@ async fn sync_slots(
             }
             continue;
         }
-        let upload = match (local_changed, remote_changed) {
+        let restored = record
+            .as_ref()
+            .and_then(|r| crate::sync::parse_iso(r.remote_updated_at.as_deref()?))
+            .zip(server.and_then(|s| crate::sync::parse_iso(&s.updated_at)))
+            .is_some_and(|(held, now)| now < held);
+        let ask = local.is_some() && (store.unconfirmed() || restored);
+        let upload = match (ask || local_changed, ask || remote_changed) {
             (true, false) => true,
             (false, true) => false,
             (true, true) => {

@@ -39,7 +39,7 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - When RomP or the computer goes down while an emulator writes a save made of folders, the last whole save goes to the backups and RomP asks before it syncs what was left.
 - A save with a file that can't be synced under its name is no longer sent without that file.
 - A power cut no longer leaves a save half replaced.
-- RomP keeps separate saves for each account. On a shared computer, saves from before the update stay together in the first account’s folder.
+- Accounts on each RomM server now have separate saves, except for PS3 and PICO-8, which still share a home. If someone else signs in before RomP first confirms your account after the update, they can see the saves already on this PC, as in previous versions.
 - Files of one game with the same name in different folders keep their own saves. Each of them gets a copy of the saves they shared.
 - Signing in finds every save kept for that server, also those of patched games, playthroughs, other files of a game and emulators outside RomP.
 - Unpacking a game no longer fills the disk. RomP stops while 256 MB is still free, says how much the game needs, and removes what it had unpacked.

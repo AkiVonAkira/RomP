@@ -20,7 +20,7 @@ mod test_ui;
 mod updates;
 mod whats_new;
 
-use crate::accounts::{Account, SignIn};
+use crate::accounts::{Account, Intent, SignIn};
 use crate::cores::Cores;
 use crate::covers::Covers;
 use crate::credentials::{FileSecrets, Keychain, SignIns, TokenStore, WithFileFallback};
@@ -639,12 +639,17 @@ impl Controller {
     }
 
     fn start(&self) {
-        let server = self.shared.store.lock().unwrap().server();
-        let stored = self.shared.store.lock().unwrap().account();
-        let token = server.as_deref().and_then(|s| {
-            let who = stored.unwrap_or_else(|| SignIn::stored(s));
-            self.shared.tokens.load(&who.token_key(s))
-        });
+        self.start_with(Client::new);
+    }
+
+    fn start_with(&self, connect: impl FnOnce(url::Url) -> Client) {
+        let (server, stored, key) = {
+            let store = self.shared.store.lock().unwrap();
+            let server = store.server();
+            let key = server.as_deref().map(|s| store.token_key(s));
+            (server, store.account(), key)
+        };
+        let token = key.and_then(|key| self.shared.tokens.load(&key));
         self.save_retry.start(TimerMode::Repeated, SAVE_RETRY, || {
             with_controller(|c| {
                 if !c.offline.get() {
@@ -670,8 +675,10 @@ impl Controller {
                     who
                 });
                 self.account.set(Some(who));
-                self.confirm_account(base.as_str(), None);
-                self.enter_library(Client::new(base).with_token(token));
+                if let Some(player) = who.player {
+                    self.confirm_account(base.as_str(), player);
+                }
+                self.enter_library(connect(base).with_token(token));
             }
             _ => {
                 if let Some(ui) = self.ui() {
@@ -763,19 +770,31 @@ impl Controller {
         };
     }
 
-    fn confirm_account(&self, server: &str, account: Option<Account>) {
-        let Some(who) = self.account() else { return };
-        match who.confirm(&paths::data_dir(), account) {
-            Ok(confirmed) if confirmed != who => {
-                let store = self.shared.store.lock().unwrap();
-                if store.account() == Some(who) {
-                    store.set_account(server, confirmed);
-                    self.account.set(Some(confirmed));
-                }
-            }
-            Err(e) => tracing::warn!("recording save ownership: {e}"),
-            _ => {}
+    fn confirm_account(&self, server: &str, player: Account) {
+        if let Err(e) = self.identify(server, player, Intent::Stored) {
+            tracing::warn!("recording save ownership: {e}");
         }
+    }
+
+    fn identify(&self, server: &str, player: Account, intent: Intent) -> std::io::Result<()> {
+        let Some(who) = self.account() else {
+            return Ok(());
+        };
+        let store = self.shared.store.lock().unwrap();
+        if store.account() != Some(who) {
+            return Err(std::io::Error::other("The sign-in changed."));
+        }
+        let confirmed = who.identify(&paths::data_dir(), player, intent)?;
+        if confirmed.personal() != who.personal() {
+            return Err(std::io::Error::other(
+                "Another player owns this folder. Pair again.",
+            ));
+        }
+        if confirmed != who {
+            store.set_account(server, confirmed);
+            self.account.set(Some(confirmed));
+        }
+        Ok(())
     }
 
     pub(crate) fn account(&self) -> Option<SignIn> {
@@ -784,12 +803,10 @@ impl Controller {
 
     pub(crate) fn save_dir(&self, rom_id: i64) -> PathBuf {
         let data = paths::data_dir();
-        self.account()
-            .map_or_else(
-                || paths::server_saves_dir(&data, &self.server()),
-                |who| who.saves(&data),
-            )
-            .join(rom_id.to_string())
+        match self.account().filter(|who| who.personal()) {
+            Some(who) => who.saves(&data).join(rom_id.to_string()),
+            None => paths::game_save_dir(&data, &self.server(), rom_id),
+        }
     }
 
     pub(crate) fn knows_saves(&self) -> bool {
@@ -809,13 +826,14 @@ impl Controller {
                 .ok_or_else(|| tr!("RomP couldn't confirm your account. Check the connection to RomM and try again."))?,
         };
         let server = client.base().to_string();
-        let folder = self.shared.store.lock().unwrap().original_folder(&server);
-        let who = crate::accounts::pair(&paths::data_dir(), folder, account)
+        let who = SignIn::pair(&paths::data_dir(), &server, account)
             .map_err(|e| tr!("RomP couldn't open the save ownership file. {e}", e))?;
-        let key = who.token_key(&server);
+        let key = account.token_key(&server);
         self.shared.tokens.save(&key, &token)?;
         self.stop_sync();
-        let old_key = self.account().map(|old| old.token_key(&self.server()));
+        let old_key = self
+            .account()
+            .map(|_| self.shared.store.lock().unwrap().token_key(&self.server()));
         {
             let mut store = self.shared.store.lock().unwrap();
             store.sign_in(&server, who);
@@ -902,6 +920,19 @@ impl Controller {
         self.close_installs();
         if let Some(ui) = self.ui() {
             ui.set_server_label(client.base().host_str().unwrap_or_default().into());
+            let note = self
+                .account()
+                .filter(|who| who.personal())
+                .and_then(|who| who.owner)
+                .map(|owner| {
+                    tr!(
+                        "You have a new save folder. Player {}’s saves are in saves/{}.",
+                        owner.id,
+                        paths::server_key(client.base().as_str())
+                    )
+                })
+                .unwrap_or_default();
+            ui.set_save_account_note(note.into());
         }
         *self.client.borrow_mut() = Some(client.clone());
         self.channels.set(None);
@@ -991,7 +1022,9 @@ impl Controller {
         match me {
             Ok(user) => {
                 if let Some(user_id) = user.id {
-                    self.confirm_account(&self.server(), Account::from_user(&user));
+                    if let Some(player) = Account::from_user(&user) {
+                        self.confirm_account(&self.server(), player);
+                    }
                     self.shared
                         .store
                         .lock()
@@ -1132,15 +1165,14 @@ impl Controller {
         self.set_offline(false);
         self.channels.set(None);
         self.forget_history();
-        let server = self
-            .client
-            .borrow_mut()
-            .take()
-            .map(|c| c.base().to_string());
-        if let Some(server) = server {
-            if let Some(who) = self.account() {
-                self.shared.tokens.delete(&who.token_key(&server));
-            }
+        if let Some(client) = self.client.borrow_mut().take() {
+            let key = self
+                .shared
+                .store
+                .lock()
+                .unwrap()
+                .token_key(client.base().as_str());
+            self.shared.tokens.delete(&key);
         }
         {
             let mut store = self.shared.store.lock().unwrap();
@@ -1486,7 +1518,7 @@ impl Controller {
         ui.set_syncing(false);
         match result {
             Ok(_) => {
-                if self.offline.get() || self.account().is_some_and(|who| who.account().is_none()) {
+                if self.offline.get() || self.account().is_some_and(|who| who.player.is_none()) {
                     if let Some(client) = self.client.borrow().clone() {
                         self.ask_identity(client);
                     }
