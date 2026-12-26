@@ -756,7 +756,7 @@ fn extract_into(
     if complete_marker(&dir.join(marker)) {
         return Ok(());
     }
-    let mut files = romp_unpack::extract(
+    let files = romp_unpack::extract(
         std::io::Cursor::new(bytes),
         "zip",
         stage.path(),
@@ -768,15 +768,12 @@ fn extract_into(
     if !complete_marker(&ready) || !files.iter().any(|(_, path)| *path == ready) {
         return Err(format!("{} is missing from the download", marker.display()));
     }
-    // Other emulators share this directory. Publish the extracted files
-    // individually, with the file used to detect installation always last.
-    files.sort_by_key(|(_, path)| *path == ready);
-    for (_, path) in files {
-        let target = dir.join(path.strip_prefix(stage.path()).unwrap());
-        std::fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::rename(path, target).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    // Other emulators share this folder, so its files go in one by one, the one that tells they
+    // are all there last.
+    let files = files.into_iter().map(|(_, path)| path).collect();
+    stage
+        .merge_into(dir, files, &ready)
+        .map_err(|e| e.to_string())
 }
 
 async fn published_checksum(http: &reqwest::Client, url: &str) -> Result<String, String> {
@@ -1347,6 +1344,36 @@ mod tests {
         }
         zip.finish().unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn a_repeated_install_leaves_files_that_are_the_same_alone_and_names_what_is_in_its_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let system = tmp.path().join("system");
+        let marker = std::path::Path::new("PPSSPP/ppge_atlas.zim");
+        let bytes = zip_of(&[
+            ("PPSSPP/ppge_atlas.zim", b"asset"),
+            ("PPSSPP/font", b"font"),
+            ("PPSSPP/lang", b"lang"),
+        ]);
+        std::fs::create_dir_all(system.join("PPSSPP/lang")).unwrap();
+        let font = system.join("PPSSPP/font");
+        std::fs::write(&font, b"font").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000);
+        let open = std::fs::File::options().write(true).open(&font).unwrap();
+        open.set_modified(old).unwrap();
+        extract_into(&bytes, &system, marker).unwrap();
+        assert_eq!(font.metadata().unwrap().modified().unwrap(), old);
+        assert_eq!(std::fs::read(system.join("PPSSPP/lang")).unwrap(), b"lang");
+
+        std::fs::remove_file(system.join(marker)).unwrap();
+        std::fs::remove_file(&font).unwrap();
+        std::fs::create_dir_all(&font).unwrap();
+        std::fs::write(font.join("mine"), b"mine").unwrap();
+        let error = extract_into(&bytes, &system, marker).unwrap_err();
+        assert!(error.contains(&*font.to_string_lossy()), "{error}");
+        assert_eq!(std::fs::read(font.join("mine")).unwrap(), b"mine");
+        assert!(!system.join(marker).exists());
     }
 
     #[test]

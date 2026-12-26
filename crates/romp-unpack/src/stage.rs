@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
 /// The lock file stays put across renames. Closing it (including on process death)
@@ -61,6 +61,29 @@ impl Stage {
         self.replace(|from, to| fs::rename(from, to))
     }
 
+    /// Moves files out of the stage into a folder other programs keep files in too, `last` after
+    /// all others. A file already there with the same content is left alone, as a program that
+    /// has it open can keep it from being replaced on Windows.
+    pub fn merge_into(&self, dir: &Path, mut files: Vec<PathBuf>, last: &Path) -> io::Result<()> {
+        files.sort_by_key(|path| *path == last);
+        for path in files {
+            let rel = path.strip_prefix(&self.next).map_err(io::Error::other)?;
+            let target = dir.join(rel);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if same(&path, &target)? {
+                continue;
+            }
+            if target.is_dir() {
+                // Only an empty folder goes: whatever is in one may be the player's.
+                fs::remove_dir(&target).map_err(|e| at(&target, &e))?;
+            }
+            fs::rename(&path, &target).map_err(|e| at(&target, &e))?;
+        }
+        sync_dir(dir)
+    }
+
     fn replace(&self, publish: impl FnOnce(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
         sync_dir(&self.next)?;
         let replace = self.target.try_exists()?;
@@ -85,6 +108,34 @@ impl Stage {
             let _ = fs::remove_dir_all(&self.previous);
         }
         Ok(())
+    }
+}
+
+fn at(path: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!("could not replace {}: {e}", path.display()),
+    )
+}
+
+fn same(a: &Path, b: &Path) -> io::Result<bool> {
+    match fs::metadata(b) {
+        Ok(there) if there.is_file() && there.len() == fs::metadata(a)?.len() => {}
+        _ => return Ok(false),
+    }
+    let mut files = [File::open(a)?, File::open(b)?].map(io::BufReader::new);
+    loop {
+        let [a, b] = &mut files;
+        let (left, right) = (a.fill_buf()?, b.fill_buf()?);
+        let n = left.len().min(right.len());
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(left.len() == right.len());
+        }
+        a.consume(n);
+        b.consume(n);
     }
 }
 

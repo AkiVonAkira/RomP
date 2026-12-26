@@ -170,27 +170,19 @@ impl Home {
         if std::fs::read_to_string(registered.join(FIRMWARE_MARK)).ok() == Some(mark.clone()) {
             return Ok(());
         }
-        let unpacking = registered.with_extension("unpacking");
-        let _ = std::fs::remove_dir_all(&unpacking);
-        std::fs::create_dir_all(&unpacking)?;
-        let unpacked = unpack_ncas(zip, &unpacking).and_then(|count| {
-            if count == 0 {
-                Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the firmware zip has no .nca files",
-                ))
-            } else {
-                std::fs::write(unpacking.join(FIRMWARE_MARK), &mark)
-            }
-        });
-        if let Err(e) = unpacked {
-            let _ = std::fs::remove_dir_all(&unpacking);
-            return Err(e);
+        let stage = romp_unpack::Stage::new(&registered)?;
+        let unpacked = unpack(zip, stage.path(), |name| {
+            let file = Path::new(name).file_name()?;
+            has_extension(Path::new(file), "nca").then(|| file.into())
+        })?;
+        if unpacked.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the firmware zip has no .nca files",
+            ));
         }
-        if registered.exists() {
-            std::fs::remove_dir_all(&registered)?;
-        }
-        std::fs::rename(&unpacking, &registered)
+        romp_unpack::write(&stage.path().join(FIRMWARE_MARK), mark.as_bytes())?;
+        stage.publish()
     }
 
     pub fn missing(&self) -> Vec<String> {
@@ -286,13 +278,12 @@ impl Home {
             let (Some(stem), Some(name)) = (zip.file_stem(), zip.file_name()) else {
                 continue;
             };
-            let mark = dest.join(format!(".romp-{}", name.to_string_lossy()));
+            let mark = format!(".romp-{}", name.to_string_lossy());
             let size = zip.metadata()?.len().to_string();
-            if std::fs::read_to_string(&mark).ok().as_deref() == Some(size.as_str()) {
+            if std::fs::read_to_string(dest.join(&mark)).ok().as_deref() == Some(size.as_str()) {
                 continue;
             }
-            let bytes = std::fs::read(&zip)?;
-            let mut archive = zip::ZipArchive::new(io::Cursor::new(bytes))
+            let archive = zip::ZipArchive::new(io::BufReader::new(std::fs::File::open(&zip)?))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             // Lichii wants each mod in a folder of its own: a zip of bare exefs or romfs
             // folders gets one named after the zip.
@@ -305,12 +296,13 @@ impl Home {
                         matches!(top.as_str(), "exefs" | "romfs" | "cheats")
                     })
             });
-            let into = if bare { dest.join(stem) } else { dest.clone() };
-            std::fs::create_dir_all(&into)?;
-            archive
-                .extract(&into)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            std::fs::write(&mark, size)?;
+            let into = if bare { Path::new(stem) } else { Path::new("") };
+            let stage = romp_unpack::Stage::new(&dest)?;
+            let mut files = unpack(&zip, stage.path(), |name| Some(into.join(name)))?;
+            let mark = stage.path().join(mark);
+            romp_unpack::write(&mark, size.as_bytes())?;
+            files.push(mark.clone());
+            stage.merge_into(&dest, files, &mark)?;
         }
         Ok(())
     }
@@ -395,27 +387,16 @@ pub fn missing_bios(bios: &Path) -> Vec<String> {
     missing
 }
 
-/// Unpacks the .nca files of a firmware zip into `dir`, flat, whatever folders they were in.
-fn unpack_ncas(zip: &Path, dir: &Path) -> io::Result<usize> {
-    let bad = |e: zip::result::ZipError| io::Error::new(io::ErrorKind::InvalidData, e);
-    let mut archive =
-        zip::ZipArchive::new(io::BufReader::new(std::fs::File::open(zip)?)).map_err(bad)?;
-    let mut count = 0;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(bad)?;
-        let Some(name) = entry
-            .enclosed_name()
-            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        else {
-            continue;
-        };
-        if entry.is_dir() || !name.to_ascii_lowercase().ends_with(".nca") {
-            continue;
-        }
-        io::copy(&mut entry, &mut std::fs::File::create(dir.join(name))?)?;
-        count += 1;
-    }
-    Ok(count)
+/// Unpacks the files of a zip that `place` gives a place in `dir`, and returns where they are.
+fn unpack(
+    zip: &Path,
+    dir: &Path,
+    place: impl Fn(&str) -> Option<PathBuf>,
+) -> io::Result<Vec<PathBuf>> {
+    let file = io::BufReader::new(std::fs::File::open(zip)?);
+    romp_unpack::extract(file, "zip", dir, |name| Ok(place(name)), |_, _| Ok(()))
+        .map(|files| files.into_iter().map(|(_, path)| path).collect())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:#}")))
 }
 
 /// The 16-digit title ID a Switch dump's name carries in brackets, such as `[0100ABCD12345000]`.
@@ -685,6 +666,36 @@ mod tests {
         assert!(
             registered.join("installed-by-lichii.nca").is_file(),
             "the same zip isn't unpacked again"
+        );
+    }
+
+    #[test]
+    fn firmware_and_mods_with_a_name_windows_cannot_write_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("home"));
+        std::fs::create_dir_all(home.registered()).unwrap();
+        std::fs::write(home.registered().join("a.nca"), b"old").unwrap();
+        let zip = dir.path().join("Firmware 21.zip");
+        std::fs::write(&zip, zip_of(&[("a.nca", b"new"), ("fw/con.nca", b"c")])).unwrap();
+        let error = home.install_firmware(&zip).unwrap_err().to_string();
+        assert!(error.contains("fw/con.nca"), "{error}");
+        assert_eq!(
+            std::fs::read(home.registered().join("a.nca")).unwrap(),
+            b"old"
+        );
+
+        let mods = dir.path().join("mod");
+        std::fs::create_dir_all(&mods).unwrap();
+        let bad = zip_of(&[("Mod/exefs/main.ips", b"new"), ("Mod/nul", b"n")]);
+        std::fs::write(mods.join("Mod.zip"), bad).unwrap();
+        let load = home.mods_dir("0100ABCD12345000");
+        std::fs::create_dir_all(load.join("Mod/exefs")).unwrap();
+        std::fs::write(load.join("Mod/exefs/main.ips"), b"old").unwrap();
+        let error = home.install_mods("0100ABCD12345000", &mods).unwrap_err();
+        assert!(error.to_string().contains("Mod/nul"), "{error}");
+        assert_eq!(
+            std::fs::read(load.join("Mod/exefs/main.ips")).unwrap(),
+            b"old"
         );
     }
 
