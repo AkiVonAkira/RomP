@@ -99,6 +99,7 @@ impl Default for Library {
 
 impl Library {
     fn enter_server(&mut self, covers: &Covers, server: &str) {
+        self.loading.clear();
         covers.grid(server, HashSet::new());
     }
 

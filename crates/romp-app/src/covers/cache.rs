@@ -3,9 +3,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const DISK_LIMIT: u64 = 1024 * 1024 * 1024;
+const TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Default)]
 struct Visible {
@@ -141,23 +142,36 @@ impl Cache {
         *disk = Disk::default();
         for file in names {
             let path = self.dir.join(&file);
+            let Ok(meta) = path.symlink_metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if file.ends_with(".tmp") {
+                if meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= TEMP_MAX_AGE)
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+                continue;
+            }
             let Some((server, name)) = parts(&path) else {
                 if legacy(&file) {
                     let _ = std::fs::remove_file(path);
                 }
                 continue;
             };
-            let Ok(meta) = path.symlink_metadata() else {
-                continue;
-            };
-            if !meta.is_file() || name.ends_with(".tmp") {
-                continue;
-            }
             if let Some(thumb) = Thumb::parse(name) {
                 let gone =
                     library.is_some_and(|(s, games)| server == s && !games.contains(&thumb.id));
-                let current = self.thumbs.lock().unwrap().get(&(server, thumb.id)) == Some(&thumb);
-                if (gone || !current)
+                let known_here =
+                    || self.thumbs.lock().unwrap().get(&(server, thumb.id)) == Some(&thumb);
+                if gone
+                    && known_here()
                     && !self.protected(server, name)
                     && self.remove(&mut disk, &path)
                 {
@@ -223,7 +237,9 @@ impl Cache {
     }
 
     pub(super) fn touch(&self, path: &Path) {
-        let mut disk = self.disk.lock().unwrap();
+        let Ok(mut disk) = self.disk.try_lock() else {
+            return;
+        };
         if let Some(&(size, _)) = disk.files.get(path) {
             let used = SystemTime::now();
             disk.record(path.to_owned(), size, used);
