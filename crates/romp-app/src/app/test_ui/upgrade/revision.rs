@@ -529,3 +529,178 @@ fn revision_port_from_main_asks_even_for_a_confirmed_folder() {
         SramOutcome::Conflict(_)
     ));
 }
+
+#[test]
+fn neon_1_claim_covers_unopened_numeric_folders() {
+    let (c, _ui, _dir) = controller();
+    for id in ["1", "2"] {
+        write_at(
+            &paths::data_dir().join("saves").join(id).join("game.srm"),
+            b"Ann",
+            SystemTime::now(),
+        );
+    }
+    pair(&c, Some(user(2, "Bo")));
+    assert!(c.save_dir(1).join("game.srm").exists());
+    claim_first(&c).unwrap();
+    let game = GameSaves {
+        rom_id: 2,
+        ..first_game(c.save_dir(2))
+    };
+    assert!(copies(&game.dir).contains(&b"Ann".to_vec()));
+    assert!(matches!(
+        without_upload(&c, &game),
+        SramOutcome::Conflict(_)
+    ));
+}
+
+pub(super) fn redownload(
+    c: &Controller,
+    root: &Path,
+) -> Result<PathBuf, crate::download::DownloadError> {
+    let archive = root.with_extension("zip");
+    let bytes = crate::azahar_saves::zip_files(&[
+        (
+            "romp-port.toml".into(),
+            std::fs::read(root.join("romp-port.toml")).unwrap(),
+        ),
+        ("game.exe".into(), b"new".to_vec()),
+    ])
+    .unwrap()
+    .unwrap();
+    std::fs::write(&archive, bytes).unwrap();
+    let detail = c.shared.store.lock().unwrap().game(1).unwrap();
+    crate::app::game::unpack_folder(&archive, &|| false, &c.sync_store(), &detail)
+}
+
+fn crashed(c: &Rc<Controller>) -> (GameSaves, PathBuf) {
+    pair(c, Some(user(1, "Ann")));
+    let (ann, root) = port(c);
+    saves::begin_play(&mut c.shared.store.lock().unwrap(), &ann).unwrap();
+    write_at(&root.join("Save/progress"), b"Ann", SystemTime::now());
+    c.sign_out();
+    pair(c, Some(user(2, "Bo")));
+    port(c);
+    c.shared.store.lock().unwrap().set_local_path(1, None);
+    (ann, root)
+}
+
+#[test]
+fn neon_2_publish_packs_the_last_players_save_without_a_local_path() {
+    let (c, _ui, _dir) = controller();
+    let (ann, root) = crashed(&c);
+    assert_eq!(redownload(&c, &root).unwrap(), root);
+    assert_eq!(
+        ann.folder
+            .as_ref()
+            .unwrap()
+            .read_zip(&std::fs::read(ann.sram_path()).unwrap())
+            .unwrap(),
+        [("Save/progress".to_string(), b"Ann".to_vec())]
+    );
+}
+
+#[test]
+fn neon_2_publish_stops_on_a_pack_failure() {
+    let (c, _ui, _dir) = controller();
+    let (ann, root) = crashed(&c);
+    std::fs::create_dir(ann.sram_path()).unwrap();
+    assert!(redownload(&c, &root).is_err());
+    assert_eq!(std::fs::read(root.join("Save/progress")).unwrap(), b"Ann");
+}
+
+#[test]
+fn neon_3_unmarked_port_belongs_to_the_original_folder() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (ann, root) = port(&c);
+    write_at(&root.join("Save/progress"), b"Ann", SystemTime::now());
+    c.sign_out();
+    pair(&c, Some(user(2, "Bo")));
+    let (bo, _) = port(&c);
+    saves::settle_last_play(&c.sync_store(), &bo).unwrap();
+    assert!(ann.sram_path().is_file());
+    assert!(!bo.sram_path().exists() && !root.join("Save/progress").exists());
+}
+
+#[test]
+fn neon_4_another_window_cannot_switch_or_delete_a_live_port() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (ann, root) = port(&c);
+    let _playing = saves::begin_play(&mut c.shared.store.lock().unwrap(), &ann).unwrap();
+    write_at(&root.join("Save/progress"), b"Ann", SystemTime::now());
+    assert!(saves::settle_last_play(&c.sync_store(), &ann).is_err());
+    assert!(ann.dir.join(".romp-playing").exists());
+    c.sign_out();
+    pair(&c, Some(user(2, "Bo")));
+    let (bo, _) = port(&c);
+    assert!(saves::settle_last_play(&c.sync_store(), &bo).is_err());
+    c.delete_game();
+    assert!(root.join("Save/progress").exists());
+}
+
+#[test]
+fn neon_4_no_sign_out_during_port_play() {
+    let (c, ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (game, _) = port(&c);
+    let _playing = saves::begin_play(&mut c.shared.store.lock().unwrap(), &game).unwrap();
+    *c.outside_saves.borrow_mut() = Some(game.clone());
+    *c.playing.borrow_mut() = c.current_game();
+    c.sign_out();
+    assert!(c.account().is_some() && ui.get_save_account_note().contains("signing out"));
+}
+
+#[test]
+#[cfg(unix)]
+fn neon_5_a_link_in_a_port_save_parent_stops_packing_and_installing() {
+    let (c, _ui, dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (_, root) = port(&c);
+    std::fs::write(
+        root.join("romp-port.toml"),
+        b"exe='game.exe'\nsaves=['data/Save']",
+    )
+    .unwrap();
+    let game = c.outside_saves(&c.current_game().unwrap()).unwrap();
+    let other = dir.path().join("outside");
+    write_at(&other.join("Save"), b"outside", SystemTime::now());
+    std::os::unix::fs::symlink(&other, root.join("data")).unwrap();
+    let folder = game.folder.unwrap();
+    assert!(folder.save_files().is_err());
+    assert!(folder
+        .targets(vec![("data/Save".to_string(), vec![1])])
+        .is_err());
+}
+
+#[test]
+fn neon_6_a_port_cannot_list_the_same_save_twice_or_inside_another() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (_, root) = port(&c);
+    for list in [
+        "'Save','save'",
+        "'Save','Save/progress'",
+        "'data/Slot','DATA'",
+    ] {
+        std::fs::write(
+            root.join("romp-port.toml"),
+            format!("exe='game.exe'\nsaves=[{list}]"),
+        )
+        .unwrap();
+        let choice = crate::runners::port(&root).unwrap().unwrap();
+        assert!(
+            crate::runners::plan(
+                &choice,
+                &crate::runners::Vars {
+                    rom: &root,
+                    save_dir: &c.save_dir(1),
+                    rom_id: 1
+                }
+            )
+            .is_err(),
+            "{list}"
+        );
+    }
+}

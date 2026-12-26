@@ -254,19 +254,24 @@ impl Controller {
         self.preparing.set(false);
         self.show_update();
         let id = detail.id;
+        let mut port = None;
         if let Some(game) = &start.saves {
             let ready = {
                 let mut store = self.shared.store.lock().unwrap();
                 crate::saves::begin_play(&mut store, game)
             };
-            if let Err(e) = ready {
-                tracing::warn!("making {}'s save folder: {e}", detail.title);
-                let name = start.name;
-                return self.game_status(id, tr!("Could not start {name}: {e}", name, e));
-            }
+            port = match ready {
+                Ok(lock) => lock,
+                Err(e) => {
+                    tracing::warn!("making {}'s save folder: {e}", detail.title);
+                    let name = start.name;
+                    return self.game_status(id, tr!("Could not start {name}: {e}", name, e));
+                }
+            };
         }
         let name = start.name.clone();
         let on_exit = move |code: Option<i32>, log: Vec<String>| {
+            drop(port);
             let _ = slint::invoke_from_event_loop(move || {
                 with_controller(|c| c.external_closed(&name, code, log));
             });

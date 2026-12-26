@@ -194,7 +194,39 @@ impl Folder {
         })
     }
 
+    pub(crate) fn check_paths(&self) -> io::Result<()> {
+        let Some(root) = &self.port else {
+            return Ok(());
+        };
+        let check = |part: &Path| -> io::Result<()> {
+            if let Some(meta) = meta_of(part)? {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    // Directory junctions also redirect writes outside the game.
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err(linked(part.to_owned()));
+                    }
+                }
+                if meta.is_symlink() {
+                    return Err(linked(part.to_owned()));
+                }
+            }
+            Ok(())
+        };
+        check(root)?;
+        for (_, path) in &self.entries {
+            let mut part = root.clone();
+            for component in path.strip_prefix(root).map_err(io::Error::other)? {
+                part.push(component);
+                check(&part)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn save_files(&self) -> io::Result<Files> {
+        self.check_paths()?;
         let mut found = Vec::new();
         for (prefix, path) in &self.entries {
             let Some(meta) = meta_of(path)? else {
@@ -254,6 +286,7 @@ impl Folder {
     /// Port downloads change players. Entries missing from the new save must not
     /// leave the last player’s files behind.
     pub fn targets(&self, files: Files) -> io::Result<Vec<Target>> {
+        self.check_paths()?;
         crate::swap::no_clash(&files, ANY_CASE)?;
         let mut targets: Vec<Target> = Vec::new();
         for (name, body) in files {

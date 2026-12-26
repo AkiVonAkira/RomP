@@ -202,7 +202,7 @@ pub fn unpack_game(
     cancelled: impl Fn() -> bool,
 ) -> Result<PathBuf, crate::download::DownloadError> {
     let nothing = || tr::tr!("The archive has no PS3 game folder or ISO in it");
-    crate::external::unpack_game(archive, find_boot, nothing, cancelled)
+    crate::external::unpack_game(archive, find_boot, nothing, |_| Ok(()), cancelled)
 }
 
 pub struct LaunchConfig {
