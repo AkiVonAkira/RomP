@@ -33,7 +33,7 @@ Get the [latest release](https://github.com/RompEmu/RomP/releases/latest), or th
 
 ## Getting started
 
-1. Open RomP and enter your RomM server's address.
+1. Open RomP and enter your RomM server's address. If the server has no https, type `http://` in front of it.
 2. Approve RomP in RomM by scanning the code or opening the link.
 3. Open a game from your library. RomP downloads it, installs the emulator it needs, and fetches BIOS files from your server's firmware.
 

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod accounts;
 mod achievements;
 mod app;
 mod avatar;
@@ -30,6 +31,7 @@ mod keyboard;
 mod layout;
 mod library;
 mod licenses;
+mod lichii;
 mod logs;
 mod looks;
 mod mapping;
@@ -50,6 +52,7 @@ mod romm;
 mod rotation;
 mod rpcs3;
 mod rumble;
+mod runners;
 mod saves;
 mod scale;
 mod screenshot;
@@ -61,6 +64,7 @@ mod smoke;
 mod state_names;
 mod storage;
 mod store;
+mod swap;
 mod sync;
 mod title_saves;
 mod updates;

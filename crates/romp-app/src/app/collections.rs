@@ -44,7 +44,8 @@ pub(super) enum DialogAction {
         channel_id: String,
         snapshot_id: i64,
     },
-    PlayUnsynced(Box<super::save_sync::Launch>),
+    /// With why RomM's save didn't come.
+    PlayUnsynced(Box<super::save_sync::Launch>, String),
 }
 
 /// RomM 5.4 answers a name that's taken with 409 and one over 400 characters with 422.
@@ -528,8 +529,8 @@ impl Controller {
         }
     }
 
-    fn report(&self, text: String) {
-        match self.current_game_id() {
+    fn report(&self, game: Option<i64>, text: String) {
+        match game {
             Some(id) => self.game_status(id, text),
             None => {
                 if let Some(ui) = self.ui() {
@@ -588,9 +589,10 @@ impl Controller {
             .unwrap()
             .set_member(&item.key, rom_id, member);
         self.collections_changed(&item.key);
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let result = client.set_collection_member(id, rom_id, member).await;
-            on_ui(move |c| {
+            library_session.on_ui(move |c| {
                 if let Err(e) = result {
                     c.shared
                         .store
@@ -598,7 +600,10 @@ impl Controller {
                         .unwrap()
                         .set_member(&item.key, rom_id, !member);
                     c.collections_changed(&item.key);
-                    c.report(tr!("Couldn't update \"{0}\": {1}.", item.name, e));
+                    c.report(
+                        Some(rom_id),
+                        tr!("Couldn't update \"{0}\": {1}.", item.name, e),
+                    );
                 }
             });
         });
@@ -608,9 +613,10 @@ impl Controller {
         let Some(client) = self.client.borrow().clone() else {
             return;
         };
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let result = client.create_collection(&name, favorite).await;
-            on_ui(move |c| c.collection_created(result, favorite, add_game));
+            library_session.on_ui(move |c| c.collection_created(result, favorite, add_game));
         });
     }
 
@@ -624,7 +630,7 @@ impl Controller {
             Ok(created) => created,
             Err(e) => {
                 let e = collection_error(&e);
-                return self.report(tr!("Couldn't create the collection: {e}.", e));
+                return self.report(add_game, tr!("Couldn't create the collection: {e}.", e));
             }
         };
         let kind = if favorite {
@@ -663,9 +669,12 @@ impl Controller {
                 .unwrap_or_default()
         };
         let (title, message, asks_name, value, confirm, destructive) = match &action {
-            DialogAction::PlayUnsynced(_) => (
+            DialogAction::PlayUnsynced(_, why) => (
                 tr!("Couldn't get your save from RomM"),
-                tr!("Play with the save on this computer? It may be older than the one on RomM."),
+                tr!(
+                    "The reason: {why}. Play with the save on this computer? It may be older than the one on RomM.",
+                    why
+                ),
                 false,
                 String::new(),
                 tr!("Play"),
@@ -738,10 +747,10 @@ impl Controller {
 
     pub(super) fn close_dialog(&self) {
         let action = self.dialog.borrow_mut().take();
-        if let Some(DialogAction::PlayUnsynced(launch)) = action {
+        if let Some(DialogAction::PlayUnsynced(launch, why)) = action {
             self.preparing.set(false);
             self.show_update();
-            self.game_status(launch.detail.id, String::new());
+            self.game_status(launch.detail.id, tr!("Couldn't sync saves: {e}.", e = why));
         }
         if let Some(ui) = self.ui() {
             ui.set_dialog_open(false);
@@ -766,15 +775,7 @@ impl Controller {
                 channel_id,
                 snapshot_id,
             } => self.restore_snapshot(rom_id, channel_id, snapshot_id),
-            DialogAction::PlayUnsynced(launch) => {
-                let super::save_sync::Launch {
-                    detail,
-                    rom,
-                    core,
-                    core_path,
-                } = *launch;
-                self.start_game(detail, rom, core, core_path);
-            }
+            DialogAction::PlayUnsynced(launch, _) => self.begin(*launch, None),
             _ => {}
         }
     }
@@ -791,9 +792,10 @@ impl Controller {
             .unwrap()
             .rename_collection(&key, &name);
         self.collections_changed(&key);
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let result = client.rename_collection(id, &name).await;
-            on_ui(move |c| {
+            library_session.on_ui(move |c| {
                 if let Err(e) = result {
                     c.shared
                         .store
@@ -801,11 +803,14 @@ impl Controller {
                         .unwrap()
                         .rename_collection(&key, &item.name);
                     c.collections_changed(&key);
-                    c.report(tr!(
-                        "Couldn't rename \"{0}\": {1}.",
-                        item.name,
-                        collection_error(&e)
-                    ));
+                    c.report(
+                        None,
+                        tr!(
+                            "Couldn't rename \"{0}\": {1}.",
+                            item.name,
+                            collection_error(&e)
+                        ),
+                    );
                 }
             });
         });
@@ -817,14 +822,15 @@ impl Controller {
             return;
         };
         let Some(id) = numeric_id(&item) else { return };
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let result = client.delete_collection(id).await;
-            on_ui(move |c| match result {
+            library_session.on_ui(move |c| match result {
                 Ok(()) => {
                     c.shared.store.lock().unwrap().delete_collection(&key);
                     c.collections_changed(&key);
                 }
-                Err(e) => c.report(tr!("Couldn't delete \"{0}\": {1}.", item.name, e)),
+                Err(e) => c.report(None, tr!("Couldn't delete \"{0}\": {1}.", item.name, e)),
             });
         });
     }
@@ -833,6 +839,16 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_errors_follow_the_requesting_game() {
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        c.open_game(2);
+        c.collection_created(Err(Error::Conflict), false, Some(1));
+        assert_eq!(ui.get_game_status(), "");
+        c.open_game(1);
+        assert!(ui.get_game_status().contains("already exists"));
+    }
 
     #[test]
     fn headings_name_the_selection_and_count_its_games() {

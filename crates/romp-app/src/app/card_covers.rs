@@ -1,4 +1,4 @@
-use super::{on_ui, with_controller, Controller};
+use super::{with_controller, Controller};
 use crate::covers::{self, Art, Room, Source};
 use crate::details::{shelf_height, CARD_COVER, PAGE_COVER, WIDEST_CARD_COVER};
 use crate::grid::row_range;
@@ -172,6 +172,7 @@ impl Controller {
         let (Some(client), (Some(room), Some(kept))) = (client, rooms) else {
             return;
         };
+        let session = self.library_session.get();
         for source in sources {
             let id = source.id();
             {
@@ -185,10 +186,7 @@ impl Controller {
             self.shared.rt.spawn(async move {
                 let still = || covers.wanted(client.base().as_str(), id);
                 let result = covers.card(&client, &source, room, kept, still).await;
-                on_ui(move |c| {
-                    if c.server() != client.base().as_str() {
-                        return;
-                    }
+                session.on_ui(move |c| {
                     c.library.borrow_mut().loading.remove(&id);
                     match result {
                         Ok(Some(art)) => c.show_cover(id, room, &art),
@@ -287,10 +285,11 @@ impl Controller {
     pub(super) fn prune_covers(&self) {
         let server = self.server();
         let covers: Arc<_> = self.shared.covers.clone();
-        let store = self.shared.store.clone();
+        let store = self.sync_store();
         self.shared.rt.spawn_blocking(move || {
-            let games = store.lock().unwrap().game_ids();
-            covers.prune(&server, &games);
+            if let Ok(games) = store.with(|store| store.game_ids()) {
+                covers.prune(&server, &games);
+            }
         });
     }
 }

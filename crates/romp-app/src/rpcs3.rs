@@ -169,11 +169,6 @@ pub fn boot_path(rom: &Path) -> Result<&Path, String> {
     ))
 }
 
-pub fn is_archive(rom: &Path) -> bool {
-    rom.extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("7z") || e.eq_ignore_ascii_case("zip"))
-}
-
 /// The game folder's EBOOT.BIN, or else a disc image, nearest the top of `dir`.
 pub fn find_boot(dir: &Path) -> Option<PathBuf> {
     let mut files = Vec::new();
@@ -202,44 +197,12 @@ pub fn find_boot(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Unpacks a downloaded archive into a folder beside it and removes the archive, returning what to boot.
-pub fn unpack_game(archive: &Path) -> Result<PathBuf, String> {
-    let (Some(parent), Some(stem), Some(name)) =
-        (archive.parent(), archive.file_stem(), archive.file_name())
-    else {
-        return Err(tr::tr!("The download has no name"));
-    };
-    let dir = parent.join(stem);
-    let mut unpacking = stem.to_os_string();
-    unpacking.push(".unpacking");
-    let unpacking = parent.join(unpacking);
-    let _ = std::fs::remove_dir_all(&unpacking);
-    std::fs::create_dir_all(&unpacking).map_err(|e| e.to_string())?;
-    let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
-    let unpacked = crate::external::extract(
-        std::io::BufReader::new(file),
-        &name.to_string_lossy(),
-        &unpacking,
-    )
-    .map_err(|e| tr::tr!("Could not unpack the game: {e}", e))
-    .and_then(|()| {
-        find_boot(&unpacking)
-            .ok_or_else(|| tr::tr!("The archive has no PS3 game folder or ISO in it"))
-    });
-    let boot = match unpacked {
-        Ok(boot) => boot,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&unpacking);
-            return Err(e);
-        }
-    };
-    let rel = boot
-        .strip_prefix(&unpacking)
-        .map_err(|e| e.to_string())?
-        .to_path_buf();
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::rename(&unpacking, &dir).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(archive);
-    Ok(dir.join(rel))
+pub fn unpack_game(
+    archive: &Path,
+    cancelled: impl Fn() -> bool,
+) -> Result<PathBuf, crate::download::DownloadError> {
+    let nothing = || tr::tr!("The archive has no PS3 game folder or ISO in it");
+    crate::external::unpack_game(archive, find_boot, nothing, cancelled)
 }
 
 pub struct LaunchConfig {
@@ -520,6 +483,30 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_mid_disc_keeps_the_download_and_the_previous_game() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("Game.zip");
+        let game = tmp.path().join("Game");
+        std::fs::create_dir(&game).unwrap();
+        std::fs::write(game.join("old.iso"), b"old").unwrap();
+        std::fs::write(game.join("save"), b"progress").unwrap();
+        std::fs::write(&archive, zip_of(&[("new.iso", &vec![1; 2 << 20])])).unwrap();
+        let polls = std::cell::Cell::new(0);
+        let result = unpack_game(&archive, || polls.replace(polls.get() + 1) > 0);
+        assert!(matches!(
+            result,
+            Err(crate::download::DownloadError::Cancelled)
+        ));
+        assert_eq!(std::fs::read(game.join("save")).unwrap(), b"progress");
+        assert_eq!(std::fs::read(game.join("old.iso")).unwrap(), b"old");
+        assert!(!game.join("new.iso").exists());
+        assert_eq!(
+            unpack_game(&archive, || false).unwrap(),
+            game.join("new.iso")
+        );
+    }
+
+    #[test]
     fn archived_games_are_unpacked_beside_the_download() {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("Bejeweled 3 (USA).zip");
@@ -531,13 +518,16 @@ mod tests {
             ]),
         )
         .unwrap();
-        assert!(is_archive(&archive));
-        let boot = unpack_game(&archive).unwrap();
+        assert!(crate::external::is_archive(&archive));
+        let boot = unpack_game(&archive, || false).unwrap();
         let game = dir.path().join("Bejeweled 3 (USA)");
         assert_eq!(boot, game.join("Bejeweled 3 (USA).iso"));
         assert_eq!(std::fs::read(&boot).unwrap(), b"disc");
         assert!(game.join("Bejeweled 3 (USA).dkey").is_file());
         assert!(!archive.exists(), "the archive is removed");
+        assert_eq!(unpack_game(&archive, || false).unwrap(), boot);
+        std::fs::remove_file(game.join(".romp-unpacked")).unwrap();
+        assert!(unpack_game(&archive, || false).is_err());
         assert_eq!(boot_path(&boot), Ok(boot.as_path()));
     }
 
@@ -554,7 +544,7 @@ mod tests {
             ]),
         )
         .unwrap();
-        let boot = unpack_game(&archive).unwrap();
+        let boot = unpack_game(&archive, || false).unwrap();
         assert_eq!(boot, dir.path().join("Game/Game/PS3_GAME/USRDIR/EBOOT.BIN"));
     }
 
@@ -563,7 +553,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = dir.path().join("Manual.zip");
         std::fs::write(&archive, zip_of(&[("manual.pdf", b"pdf")])).unwrap();
-        let err = unpack_game(&archive).unwrap_err();
+        let err = unpack_game(&archive, || false).unwrap_err().to_string();
         assert!(err.contains("no PS3 game"), "{err}");
         assert!(archive.exists());
         assert!(!dir.path().join("Manual").exists());
@@ -587,7 +577,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(made.success());
-        let boot = unpack_game(&archive).unwrap();
+        let boot = unpack_game(&archive, || false).unwrap();
         assert_eq!(std::fs::read(boot).unwrap(), b"disc");
     }
 

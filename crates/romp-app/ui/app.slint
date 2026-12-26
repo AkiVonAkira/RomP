@@ -39,12 +39,12 @@ component PadBadge inherits Rectangle {
         text: root.key.shape == "" ? root.key.text : "";
         font-size: Theme.font-caption;
         font-weight: 600;
-        color: Theme.text-secondary;
+        color: Theme.on-scrim;
     }
     if root.key.shape != "": Image {
         width: 12px;
         height: 12px;
-        colorize: Theme.text-secondary;
+        colorize: Theme.on-scrim;
         source: root.key.shape == "cross" ? @image-url("icons/pad-cross.svg")
             : root.key.shape == "circle" ? @image-url("icons/pad-circle.svg")
             : root.key.shape == "square" ? @image-url("icons/pad-square.svg")
@@ -1813,6 +1813,25 @@ component Breadcrumb inherits Rectangle {
     }
 }
 
+component SaveNotice inherits Rectangle {
+    in property <string> heading;
+    in property <string> description;
+    border-radius: 8px;
+    background: Theme.warning-surface;
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        Text { horizontal-alignment: Locale.start; text: root.heading; font-weight: 700; wrap: word-wrap; }
+        Text { horizontal-alignment: Locale.start; text: root.description; color: Theme.text-secondary; wrap: word-wrap; }
+        Row {
+            alignment: start;
+            spacing: 10px;
+            flex-wrap: wrap;
+            @children
+        }
+    }
+}
+
 component GamePage inherits FocusScope {
     in property <string> back-label;
     in property <string> title;
@@ -1865,6 +1884,7 @@ component GamePage inherits FocusScope {
     in property <string> status;
     in property <bool> conflict;
     in property <string> conflict-text;
+    in property <bool> local-only;
     callback keep-local();
     callback keep-server();
     callback back();
@@ -1991,6 +2011,7 @@ component GamePage inherits FocusScope {
                             padding-top: 8px;
                             alignment: start;
                             spacing: 10px;
+                            flex-wrap: wrap;
                             if !root.downloaded && !root.busy && root.playable: Button {
                                 text: @tr("Download");
                                 primary: true;
@@ -2111,21 +2132,11 @@ component GamePage inherits FocusScope {
                             }
                         }
                         if root.status != "": WrappedText { text: root.status; text-color: Theme.text-secondary; }
-                        if root.conflict: Rectangle {
-                            border-radius: 8px;
-                            background: Theme.warning-surface;
-                            VerticalLayout {
-                                padding: 14px;
-                                spacing: 10px;
-                                Text { horizontal-alignment: Locale.start; text: @tr("Your save changed on this computer and on the server."); font-weight: 700; wrap: word-wrap; }
-                                Text { horizontal-alignment: Locale.start; text: root.conflict-text; color: Theme.text-secondary; wrap: word-wrap; }
-                                Row {
-                                    alignment: start;
-                                    spacing: 10px;
-                                    Button { text: @tr("Use this computer's save"); clicked => { root.keep-local(); } }
-                                    Button { text: @tr("Use the server's save"); clicked => { root.keep-server(); } }
-                                }
-                            }
+                        if root.conflict: SaveNotice {
+                            heading: root.local-only ? @tr("Is this your save?") : @tr("Your save changed on this computer and on the server.");
+                            description: root.conflict-text;
+                            Button { text: @tr("Use this computer's save"); clicked => { root.keep-local(); } }
+                            Button { text: root.local-only ? @tr("Play without syncing") : @tr("Use the server's save"); clicked => { root.keep-server(); } }
                         }
                         VerticalLayout {
                             padding-top: 16px;
@@ -2539,6 +2550,7 @@ component SettingsPage inherits FocusScope {
     in property <bool> remap-open;
     in-out property <int> section;
     in property <string> user;
+    in property <string> save-account-note;
     in property <string> server;
     in property <bool> offline;
     in property <bool> ra-signed-in;
@@ -2778,7 +2790,7 @@ component SettingsPage inherits FocusScope {
                         spacing: 16px;
                         SectionHeading { subtitle: @tr("Your RomM server and this device's access to it."); }
                         Panel {
-                            SettingRow { label: @tr("Signed in as"); detail: root.user != "" ? root.user : @tr("Unknown"); }
+                            SettingRow { label: @tr("Signed in as"); detail: (root.user != "" ? root.user : @tr("Unknown")) + (root.save-account-note != "" ? "\n" + root.save-account-note : ""); }
                             SettingRow {
                                 divider: true;
                                 label: @tr("Server");
@@ -3808,6 +3820,7 @@ export component AppWindow inherits Window {
     callback retry-pairing();
 
     in property <string> user-label;
+    in property <string> save-account-note;
     in property <image> user-avatar;
     in property <bool> has-user-avatar;
     in property <string> user-initial;
@@ -3993,6 +4006,7 @@ export component AppWindow inherits Window {
     callback delete-game();
     in property <bool> save-conflict;
     in property <string> conflict-text;
+    in property <bool> local-only;
     callback keep-local-save();
     callback keep-server-save();
     in property <bool> needs-pairing;
@@ -4289,6 +4303,7 @@ export component AppWindow inherits Window {
             delete => { root.delete-game(); }
             conflict: root.save-conflict;
             conflict-text: root.conflict-text;
+            local-only: root.local-only;
             keep-local => { root.keep-local-save(); }
             keep-server => { root.keep-server-save(); }
             show-collections: root.show-collections;
@@ -4317,6 +4332,7 @@ export component AppWindow inherits Window {
             remap-open: root.remap-open;
             section <=> root.settings-section;
             user: root.user-label;
+            save-account-note: root.save-account-note;
             server: root.settings-server;
             offline: root.offline;
             ra-signed-in: root.ra-signed-in;
@@ -4427,7 +4443,7 @@ export component AppWindow inherits Window {
                     alignment: center;
                     PadBadge { key: key; }
                 }
-                Text { horizontal-alignment: Locale.start; text: hint.action; color: Theme.text-secondary; font-size: Theme.font-small; vertical-alignment: center; }
+                Text { horizontal-alignment: Locale.start; text: hint.action; color: Theme.on-scrim; font-size: Theme.font-small; vertical-alignment: center; }
             }
         }
     }

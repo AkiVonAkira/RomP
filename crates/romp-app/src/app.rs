@@ -7,6 +7,7 @@ mod history;
 mod installs;
 mod navigation;
 mod notifications;
+mod outside;
 mod patches;
 mod play_status;
 mod playthroughs;
@@ -15,16 +16,19 @@ mod screenshots;
 mod settings;
 mod slots;
 mod surprise;
+#[cfg(test)]
+mod test_ui;
 mod updates;
 mod whats_new;
 
+use crate::accounts::{Account, Intent, SignIn};
 use crate::cores::Cores;
 use crate::covers::Covers;
 use crate::credentials::{FileSecrets, Keychain, SignIns, TokenStore, WithFileFallback};
 use crate::details::CARD_COVER;
 use crate::grid::{row_count, row_range, CoverSlots, RecentRows, RECENT_ROWS};
 use crate::restore::{LastView, Observed, Placement, Sidebar, SIDEBAR_KEY, VIEW_KEY, WINDOW_KEY};
-use crate::romm::client::{check_version, server_candidates, Client, Error, Hello};
+use crate::romm::client::{check_version, server_address, Address, Client, Error, Hello};
 use crate::romm::pairing::{PollStep, Poller};
 use crate::romm::types::{DeviceAuth, PollOutcome, User};
 use crate::store::{GameFilter, GameItem, SortOrder, Store};
@@ -36,7 +40,7 @@ use slint::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -125,7 +129,24 @@ struct Pairing {
     countdown: Option<Timer>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct LibrarySession(u64);
+
+impl LibrarySession {
+    fn on_ui(self, f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
+        on_ui(move |c| {
+            if c.library_session.get() == self {
+                f(c);
+            }
+        });
+    }
+}
+
 struct Controller {
+    library_session: Cell<LibrarySession>,
+    account: Cell<Option<SignIn>>,
+    /// The sync begun for the game whose emulator is still finishing after its window closed.
+    closing: Cell<Option<u64>>,
     shared: Shared,
     ui: Weak<AppWindow>,
     pairing: RefCell<Pairing>,
@@ -140,16 +161,18 @@ struct Controller {
     install_awaiting_sync: RefCell<Option<String>>,
     install_card_rom: Cell<Option<i64>>,
     install_card_timer: RefCell<Option<Timer>>,
+    game_statuses: RefCell<HashMap<i64, String>>,
     preparing: Cell<bool>,
     download_fraction: Cell<f32>,
     pending_launch: RefCell<Option<save_sync::PendingLaunch>>,
+    /// The saves of the game running outside RomP, synced when it closes.
+    outside_saves: RefCell<Option<crate::saves::GameSaves>>,
     /// The game and another emulator's save its page offers to use.
     other_save: RefCell<Option<(i64, crate::saves::OtherSave)>>,
     /// The game whose history its page shows, with the rows.
     history: RefCell<Option<(i64, Vec<crate::channels::HistoryRow>, String)>>,
     history_generation: Cell<u64>,
     playing: RefCell<Option<crate::store::GameDetail>>,
-    syncing_game: Cell<Option<i64>>,
     syncs: RefCell<save_sync::Syncs>,
     /// Quit was asked for while saves were syncing: RomP quits once they're done.
     quitting: Cell<bool>,
@@ -157,6 +180,10 @@ struct Controller {
     /// The game to play again once it has closed, and the emulator when OpenGL
     /// is only being tried.
     game_retry: Cell<Option<(i64, Option<&'static str>)>>,
+    /// Shown over the game once it draws.
+    start_notice: RefCell<Option<String>>,
+    /// Said on the game's page once it has closed, with what its sync came to.
+    play_note: RefCell<Option<String>>,
     /// The save slot the running game was started from, for starting it the same way again.
     played_slot: Cell<Option<u8>>,
     /// The emulator whose next launch tries OpenGL without the choice being saved.
@@ -233,6 +260,12 @@ fn with_controller(f: impl FnOnce(&Rc<Controller>)) {
     }
 }
 
+#[cfg(test)]
+fn on_ui(f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
+    test_ui::on_ui(f);
+}
+
+#[cfg(not(test))]
 fn on_ui(f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || with_controller(f));
 }
@@ -270,9 +303,6 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
     let covers = shared.covers.clone();
     shared.rt.spawn_blocking(move || covers.maintain());
     let ui = AppWindow::new()?;
-    let players = crate::players::Assignments::from_json(
-        shared.store.lock().unwrap().get("players").as_deref(),
-    );
     let prefs =
         crate::prefs::Preferences::from_json(shared.store.lock().unwrap().get("prefs").as_deref());
     crate::i18n::apply(crate::i18n::pick(prefs.language));
@@ -280,14 +310,29 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
     ui.global::<crate::Palette>()
         .set_color_scheme(prefs.color_scheme());
     let placement = Placement::from_json(shared.store.lock().unwrap().get(WINDOW_KEY).as_deref());
-    let last_view = LastView::from_json(shared.store.lock().unwrap().get(VIEW_KEY).as_deref());
     let sidebar = Sidebar::from_json(shared.store.lock().unwrap().get(SIDEBAR_KEY).as_deref());
     ui.set_sidebar_width(sidebar.width);
     ui.set_sidebar_collapsed(sidebar.collapsed);
+    let controller = new_controller(&ui, shared, prefs);
+    run_window(ui, controller, placement)
+}
+
+fn new_controller(
+    ui: &AppWindow,
+    shared: Shared,
+    prefs: crate::prefs::Preferences,
+) -> Rc<Controller> {
+    let players = crate::players::Assignments::from_json(
+        shared.store.lock().unwrap().get("players").as_deref(),
+    );
+    let last_view = LastView::from_json(shared.store.lock().unwrap().get(VIEW_KEY).as_deref());
     let mappings = crate::mapping::Mappings::from_json(
         shared.store.lock().unwrap().get("mappings").as_deref(),
     );
-    let controller = Rc::new(Controller {
+    Rc::new(Controller {
+        library_session: Cell::default(),
+        account: Cell::default(),
+        closing: Cell::default(),
         shared,
         ui: ui.as_weak(),
         pairing: RefCell::default(),
@@ -302,18 +347,21 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
         install_awaiting_sync: RefCell::new(None),
         install_card_rom: Cell::new(None),
         install_card_timer: RefCell::new(None),
+        game_statuses: RefCell::new(HashMap::new()),
         preparing: Cell::new(false),
         download_fraction: Cell::new(0.0),
         pending_launch: RefCell::new(None),
+        outside_saves: RefCell::new(None),
         other_save: RefCell::new(None),
         history: RefCell::new(None),
         history_generation: Cell::new(0),
         playing: RefCell::new(None),
-        syncing_game: Cell::new(None),
         syncs: RefCell::default(),
         quitting: Cell::new(false),
         save_retry: Timer::default(),
         game_retry: Cell::new(None),
+        start_notice: RefCell::default(),
+        play_note: RefCell::default(),
         played_slot: Cell::new(None),
         opengl_trial: Cell::new(None),
         opengl_trying: Cell::new(None),
@@ -372,7 +420,14 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
         update_working: Cell::new(false),
         update_failed: RefCell::new(None),
         restart_into: RefCell::new(None),
-    });
+    })
+}
+
+fn run_window(
+    ui: AppWindow,
+    controller: Rc<Controller>,
+    placement: Option<Placement>,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
     ui.set_rows(ModelRc::from(controller.library.borrow().rows.clone()));
     CONTROLLER.with(|c| *c.borrow_mut() = Some(controller.clone()));
     controller.wire(&ui);
@@ -389,7 +444,7 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
     )));
     controller.start_navigation();
     controller.start();
-    crate::scale::set_factor(prefs.scale_factor());
+    crate::scale::set_factor(controller.prefs.get().scale_factor());
     if let Some(p) = placement {
         p.apply(ui.window());
     }
@@ -431,6 +486,7 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
     slint::run_event_loop()?;
     controller.save_session();
     ui.hide()?;
+    controller.stop_running();
     CONTROLLER.with(|c| c.borrow_mut().take());
     Ok(controller.restart_into.take())
 }
@@ -608,11 +664,22 @@ impl Controller {
         });
         ui.on_install_card_open(|| with_controller(|c| c.install_card_open()));
         ui.on_install_card_play(|| with_controller(|c| c.install_card_play()));
-        ui.on_install_card_cancel(|| with_controller(|c| c.cancel_download()));
+        ui.on_install_card_cancel(|| with_controller(|c| c.cancel_install_card()));
         ui.on_install_card_dismiss(|| with_controller(|c| c.hide_install_card()));
     }
 
     fn start(&self) {
+        self.start_with(Client::new);
+    }
+
+    fn start_with(&self, connect: impl FnOnce(url::Url) -> Client) {
+        let (server, stored, key) = {
+            let store = self.shared.store.lock().unwrap();
+            let server = store.server();
+            let key = server.as_deref().map(|s| store.token_key(s));
+            (server, store.account(), key)
+        };
+        let token = key.and_then(|key| self.shared.tokens.load(&key));
         self.save_retry.start(TimerMode::Repeated, SAVE_RETRY, || {
             with_controller(|c| {
                 if !c.offline.get() {
@@ -628,11 +695,19 @@ impl Controller {
         }
         self.check_for_updates();
         self.start_notifications();
-        let server = self.shared.store.lock().unwrap().get("server");
-        let token = server.as_deref().and_then(|s| self.shared.tokens.load(s));
         match (server.as_deref().map(url::Url::parse), token) {
             (Some(Ok(base)), Some(token)) => {
-                self.enter_library(Client::new(base).with_token(token));
+                let who = stored.unwrap_or_else(|| {
+                    let store = self.shared.store.lock().unwrap();
+                    let who = SignIn::stored(base.as_str());
+                    store.set_account(base.as_str(), who);
+                    who
+                });
+                self.account.set(Some(who));
+                if let Some(player) = who.player {
+                    self.confirm_account(base.as_str(), player);
+                }
+                self.enter_library(connect(base).with_token(token));
             }
             _ => {
                 if let Some(ui) = self.ui() {
@@ -667,15 +742,15 @@ impl Controller {
 
     fn connect(&self) {
         let Some(ui) = self.ui() else { return };
-        let candidates = match server_candidates(&ui.get_server_url()) {
-            Ok(c) => c,
+        let address = match server_address(&ui.get_server_url()) {
+            Ok(address) => address,
             Err(e) => return ui.set_connect_error(e.into()),
         };
         ui.set_connect_error("".into());
         ui.set_busy(true);
         let store = self.shared.store.clone();
         self.shared.rt.spawn(async move {
-            let result = begin_pairing(candidates, &store).await;
+            let result = begin_pairing(address, &store).await;
             on_ui(move |c| c.pairing_started(result));
         });
     }
@@ -724,7 +799,89 @@ impl Controller {
         };
     }
 
-    fn pairing_finished(&self, outcome: PollOutcome) {
+    fn confirm_account(&self, server: &str, player: Account) {
+        if let Err(e) = self.identify(server, player, Intent::Stored) {
+            tracing::warn!("recording save ownership: {e}");
+        }
+    }
+
+    fn identify(&self, server: &str, player: Account, intent: Intent) -> std::io::Result<()> {
+        let Some(who) = self.account() else {
+            return Ok(());
+        };
+        let mut store = self.shared.store.lock().unwrap();
+        if store.account() != Some(who) {
+            return Err(std::io::Error::other("The sign-in changed."));
+        }
+        let confirmed = who.identify(&paths::data_dir(), player, intent)?;
+        if confirmed.personal() != who.personal() {
+            return Err(std::io::Error::other(
+                "Another player owns this folder. Pair again.",
+            ));
+        }
+        if confirmed != who {
+            store.set_account(server, confirmed);
+            self.account.set(Some(confirmed));
+            if who.unconfirmed() && !confirmed.unconfirmed() {
+                crate::saves::queue_saves(&mut store, &confirmed.saves(&paths::data_dir()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn account(&self) -> Option<SignIn> {
+        self.account.get()
+    }
+
+    pub(crate) fn save_dir(&self, rom_id: i64) -> PathBuf {
+        let data = paths::data_dir();
+        match self.account().filter(|who| who.personal()) {
+            Some(who) => who.saves(&data).join(rom_id.to_string()),
+            None => paths::game_save_dir(&data, &self.server(), rom_id),
+        }
+    }
+
+    pub(crate) fn knows_saves(&self) -> bool {
+        self.account().is_some()
+    }
+
+    fn finish_sign_in(
+        &self,
+        client: Client,
+        token: String,
+        scopes: Vec<String>,
+        user: Result<User, Error>,
+    ) -> Result<(), String> {
+        let account = match user {
+            Err(Error::Status(403)) => return Err(tr!("Allow the me.read permission on RomM and pair again.")),
+            result => result.ok().as_ref().and_then(Account::from_user)
+                .ok_or_else(|| tr!("RomP couldn't confirm your account. Check the connection to RomM and try again."))?,
+        };
+        let server = client.base().to_string();
+        let who = SignIn::pair(&paths::data_dir(), &server, account)
+            .map_err(|e| tr!("RomP couldn't open the save ownership file. {e}", e))?;
+        let key = account.token_key(&server);
+        self.shared.tokens.save(&key, &token)?;
+        self.stop_sync();
+        let old_key = self
+            .account()
+            .map(|_| self.shared.store.lock().unwrap().token_key(&self.server()));
+        {
+            let mut store = self.shared.store.lock().unwrap();
+            store.sign_in(&server, who);
+            self.dosbox_firmware_checked.set(false);
+            store.set("scopes", &scopes.join(" "));
+            crate::saves::queue_saves(&mut store, &who.saves(&paths::data_dir()));
+        }
+        if let Some(old) = old_key.filter(|old| *old != key) {
+            self.shared.tokens.delete(&old);
+        }
+        self.account.set(Some(who));
+        self.enter_library(client.with_token(token));
+        Ok(())
+    }
+
+    fn pairing_finished(&self, outcome: PollOutcome, user: Result<User, Error>) {
         let Some(ui) = self.ui() else { return };
         let client = {
             let mut pairing = self.pairing.borrow_mut();
@@ -734,30 +891,10 @@ impl Controller {
         };
         let message = match (outcome, client) {
             (PollOutcome::Approved { token, scopes }, Some(client)) => {
-                let server = client.base().to_string();
-                if let Err(e) = self.shared.tokens.save(&server, &token) {
-                    ui.set_pair_failed(true);
-                    ui.set_pair_status(e.into());
-                    return;
+                match self.finish_sign_in(client, token, scopes, user) {
+                    Ok(()) => return,
+                    Err(message) => message,
                 }
-                self.stop_sync();
-                {
-                    let mut store = self.shared.store.lock().unwrap();
-                    store.switch_server(&server);
-                    self.dosbox_firmware_checked.set(false);
-                    store.set("scopes", &scopes.join(" "));
-                    store.remove("device_uuid");
-                    let saves = paths::data_dir()
-                        .join("saves")
-                        .join(paths::server_key(&server));
-                    for id in crate::saves::games_with_saves(&saves) {
-                        if store.game(id).is_some() {
-                            store.add_pending(id);
-                        }
-                    }
-                }
-                self.enter_library(client.with_token(token));
-                return;
             }
             (PollOutcome::Denied, _) => tr!("The request was declined."),
             _ => tr!("The code expired."),
@@ -791,11 +928,46 @@ impl Controller {
         }
     }
 
+    fn forget_game_page(&self) {
+        self.library_session
+            .set(LibrarySession(self.library_session.get().0 + 1));
+        self.cancel_download();
+        self.downloading.borrow_mut().take();
+        self.installs.borrow_mut().abandon();
+        self.hide_install_card();
+        self.preparing.set(false);
+        self.clear_conflict();
+        self.game.borrow_mut().take();
+        self.shared.covers.showing_page(HashSet::new());
+        self.badges.borrow_mut().clear();
+        self.icon_requests.borrow_mut().clear();
+        self.playing.borrow_mut().take();
+        self.close_dialog();
+        self.game_retry.take();
+        self.start_notice.take();
+        self.play_note.take();
+        self.game_statuses.borrow_mut().clear();
+    }
+
     fn enter_library(&self, client: Client) {
+        self.forget_game_page();
         // A socket opened with the previous token would be refused once that token is revoked.
         self.close_installs();
         if let Some(ui) = self.ui() {
             ui.set_server_label(client.base().host_str().unwrap_or_default().into());
+            let note = self
+                .account()
+                .filter(|who| who.personal())
+                .and_then(|who| who.owner)
+                .map(|owner| {
+                    tr!(
+                        "You have a new save folder. Player {}’s saves are in saves/{}.",
+                        owner.id,
+                        paths::server_key(client.base().as_str())
+                    )
+                })
+                .unwrap_or_default();
+            ui.set_save_account_note(note.into());
         }
         self.library
             .borrow_mut()
@@ -844,9 +1016,14 @@ impl Controller {
         }
         self.show_whats_new_if_due();
         self.sync();
+        self.ask_identity(client);
+    }
+
+    fn ask_identity(&self, client: Client) {
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let me = client.me().await;
-            on_ui(move |c| c.signed_in(me));
+            library_session.on_ui(move |c| c.signed_in(me));
         });
     }
 
@@ -883,6 +1060,9 @@ impl Controller {
         match me {
             Ok(user) => {
                 if let Some(user_id) = user.id {
+                    if let Some(player) = Account::from_user(&user) {
+                        self.confirm_account(&self.server(), player);
+                    }
                     self.shared
                         .store
                         .lock()
@@ -1018,34 +1198,33 @@ impl Controller {
 
     fn sign_out(&self) {
         self.close_installs();
-        self.clear_conflict();
+        self.forget_game_page();
         self.stop_sync();
         self.set_offline(false);
         self.channels.set(None);
         self.forget_history();
-        let server = self
-            .client
-            .borrow_mut()
-            .take()
-            .map(|c| c.base().to_string());
-        if let Some(server) = server {
-            self.shared.tokens.delete(&server);
+        if let Some(client) = self.client.borrow_mut().take() {
+            let key = self
+                .shared
+                .store
+                .lock()
+                .unwrap()
+                .token_key(client.base().as_str());
+            self.shared.tokens.delete(&key);
         }
         {
             let mut store = self.shared.store.lock().unwrap();
             store.clear_library();
-            store.remove("server");
+            store.forget_account();
         }
-        self.game.take();
-        self.shared.covers.showing_page(HashSet::new());
-        self.badges.borrow_mut().clear();
-        self.icon_requests.borrow_mut().clear();
+        self.account.take();
         self.library.borrow_mut().loading.clear();
         self.library.borrow_mut().games.clear();
         self.rebuild_rows();
         self.reload_sidebar();
         if let Some(ui) = self.ui() {
             ui.set_user_label("".into());
+            ui.set_save_account_note("".into());
             ui.set_user_initial("".into());
             ui.set_has_user_avatar(false);
             ui.set_connect_error("".into());
@@ -1163,13 +1342,14 @@ impl Controller {
             return;
         }
         let covers = self.shared.covers.clone();
+        let session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let mut fetched = false;
             for slug in slugs {
                 fetched |= covers.ensure_icon(&client, &slug).await.is_ok();
             }
             if fetched {
-                on_ui(|c| {
+                session.on_ui(|c| {
                     c.reload_sidebar();
                     c.refresh_badges();
                 });
@@ -1312,6 +1492,11 @@ impl Controller {
         ui.set_syncing(false);
         match result {
             Ok(_) => {
+                if self.offline.get() || self.account().is_some_and(|who| who.player.is_none()) {
+                    if let Some(client) = self.client.borrow().clone() {
+                        self.ask_identity(client);
+                    }
+                }
                 self.set_offline(false);
                 ui.set_sync_status("".into());
                 self.prune_covers();
@@ -1341,43 +1526,40 @@ impl Controller {
 }
 
 async fn begin_pairing(
-    candidates: Vec<url::Url>,
+    address: Address,
     store: &Mutex<Store>,
 ) -> Result<(Client, DeviceAuth), String> {
     let (device_id, name) = {
         let store = store.lock().unwrap();
         (identity::device_id(&store), identity::device_name())
     };
-    let mut last_error =
-        tr!("Could not reach the server. Check the address and that RomM is running.");
-    let mut untrusted = false;
-    for base in candidates {
-        let client = Client::new(base);
-        match client.hello().await {
-            Ok(hb) => {
-                check_version(&hb.system.version)?;
-                return match client.device_init(&device_id, &name).await {
-                    Ok(auth) => Ok((client, auth)),
-                    Err(Error::Status(404)) => Err(tr!(
-                        "This server does not support device sign-in. Update RomM to 5.0 or newer."
-                    )),
-                    Err(e) => Err(tr!("Could not start sign-in: {e}.", e)),
-                };
+    let client = Client::new(address.base);
+    let hb = client.hello().await.map_err(|e| {
+        let error = match e {
+            Hello::Untrusted => {
+                return tr!(
+                    "This computer doesn't trust the server's certificate. If the server signed it itself, add it to this computer's trusted certificates."
+                )
             }
-            Err(Hello::Untrusted) => untrusted = true,
-            Err(Hello::Other(Error::Unreachable)) => {}
-            Err(Hello::Other(e)) => {
-                last_error = tr!("That doesn't look like a RomM server ({e}).", e);
+            Hello::Other(Error::Unreachable) => {
+                tr!("Could not reach the server. Check the address and that RomM is running.")
             }
+            Hello::Other(e) => tr!("That doesn't look like a RomM server ({e}).", e),
+        };
+        if address.https_assumed {
+            let hint = tr!("RomP tried https. If your server has no https, type http:// in front of the address.");
+            return format!("{error} {hint}");
         }
+        error
+    })?;
+    check_version(&hb.system.version)?;
+    match client.device_init(&device_id, &name).await {
+        Ok(auth) => Ok((client, auth)),
+        Err(Error::Status(404)) => Err(tr!(
+            "This server does not support device sign-in. Update RomM to 5.0 or newer."
+        )),
+        Err(e) => Err(tr!("Could not start sign-in: {e}.", e)),
     }
-    // The address is right and a server is there, which no other failure says as much about.
-    if untrusted {
-        return Err(tr!(
-            "This computer doesn't trust the server's certificate. If the server signed it itself, add it to this computer's trusted certificates."
-        ));
-    }
-    Err(last_error)
 }
 
 async fn poll_until_done(client: Client, auth: DeviceAuth) {
@@ -1396,7 +1578,14 @@ async fn poll_until_done(client: Client, auth: DeviceAuth) {
                     PollOutcome::Pending | PollOutcome::SlowDown => PollOutcome::Expired,
                     o => o,
                 };
-                on_ui(move |c| c.pairing_finished(outcome));
+                let user = match &outcome {
+                    PollOutcome::Approved { token, .. } => {
+                        let me = client.with_token(token.clone());
+                        me.me().await
+                    }
+                    _ => Err(Error::Cancelled),
+                };
+                on_ui(move |c| c.pairing_finished(outcome, user));
                 return;
             }
         }
@@ -1406,6 +1595,7 @@ async fn poll_until_done(client: Client, auth: DeviceAuth) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
     async fn review_pairing_again_allows_the_same_game_to_load() {
@@ -1421,5 +1611,43 @@ mod tests {
             library.loading.insert(7),
             "the first server still owns the request"
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_without_https_is_reached_only_with_http_in_front() {
+        let server = MockServer::start().await;
+        for (path, answer) in [
+            (
+                "/api/heartbeat",
+                serde_json::json!({"SYSTEM": {"VERSION": "5.3.1"}}),
+            ),
+            (
+                "/api/auth/device/init",
+                serde_json::json!({
+                    "device_code": "d", "user_code": "ABCD", "expires_in": 60, "interval": 5,
+                    "verification_path": "/pair", "verification_path_complete": "/pair?c=ABCD"
+                }),
+            ),
+        ] {
+            Mock::given(matchers::path(path))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&server)
+                .await;
+        }
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let sign_in = |typed: String| begin_pairing(server_address(&typed).unwrap(), &store);
+        let host = server.address().to_string();
+        let error = sign_in(host.clone()).await.err().unwrap();
+        assert!(error.contains("type http:// in front"), "{error}");
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "asked in clear text"
+        );
+        let (client, _) = sign_in(format!("http://{host}")).await.unwrap();
+        assert_eq!(client.base().scheme(), "http");
+
+        // With http typed there is nothing more to say than that it isn't there.
+        let error = sign_in("http://127.0.0.1:9".into()).await.err().unwrap();
+        assert!(!error.contains("https"), "{error}");
     }
 }

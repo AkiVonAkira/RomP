@@ -6,7 +6,7 @@ use crate::players::{Assignments, KEYBOARD};
 use crate::ports;
 use crate::prefs::Preferences;
 use crate::restore::{Observed, Placement};
-use crate::session::{Session, SessionConfig, SessionEvent};
+use crate::session::{Ending, Session, SessionConfig, SessionEvent, Stopping};
 use crate::GameWindow;
 use crate::{LookRow, PortRow};
 use anyhow::Context;
@@ -17,6 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use std::time::Duration;
 use tr::tr;
 
@@ -87,6 +88,8 @@ pub struct GameOptions {
     pub popups_changed: PopupsChanged,
     pub placements: Vec<Option<Placement>>,
     pub save_placement: SavePlacement,
+    /// Told what to say when the game had to start without the save that is here.
+    pub save_not_read: Box<dyn Fn(String)>,
     pub screenshot_taken: ScreenshotTaken,
     pub achievements: Option<crate::achievements::popups::Launch>,
     pub look: Option<LookOptions>,
@@ -95,6 +98,7 @@ pub struct GameOptions {
 
 pub struct CoreGame {
     game: Rc<Game>,
+    closing: Rc<Cell<bool>>,
     _timer: Timer,
 }
 
@@ -104,11 +108,17 @@ pub enum RunningGame {
 }
 
 impl RunningGame {
-    pub fn wait_exit(&self, timeout: Duration) -> bool {
+    /// Asks an emulator RomP runs to stop. A program it only started goes on by itself.
+    pub fn stop(&self) -> Option<Stopping> {
         match self {
-            Self::Core(core) => core.game.session.borrow().wait_exit(timeout),
-            Self::External(running) => running.wait_exit(timeout),
+            Self::Core(core) => Some(core.game.session.borrow_mut().stop()),
+            Self::External(_) => None,
         }
+    }
+
+    /// Whether its window is closed while its emulator still finishes.
+    pub fn closing(&self) -> bool {
+        matches!(self, Self::Core(core) if core.closing.get())
     }
 
     pub fn apply_prefs(&self, prefs: &Preferences) {
@@ -168,6 +178,7 @@ pub fn run(
         .join(paths::local_save_dir_name(&rom));
     let game = launch(
         GameOptions {
+            save_not_read: Box::new(|_| {}),
             screenshot_taken: Box::new(|_| {}),
             achievements: None,
             look: std::env::var("ROMP_PLATFORM")
@@ -212,11 +223,14 @@ pub fn run(
             placements: Vec::new(),
             save_placement: Box::new(|_, _| {}),
         },
-        |_, _| {},
+        || {},
+        |_, _, _| {},
         || {},
     )?;
     slint::run_event_loop()?;
-    game.wait_exit(Duration::from_secs(4));
+    if let Some(stopping) = game.stop() {
+        stopping.wait();
+    }
     let Some((outcome, dir)) = outcome else {
         return Ok(());
     };
@@ -1400,9 +1414,12 @@ impl Game {
     }
 }
 
+/// Opens a game's window. `on_closing` runs as it closes; `on_closed` once the emulator is gone,
+/// on a thread of its own.
 pub fn launch(
     opts: GameOptions,
-    on_closed: impl Fn(Option<CoreIdentity>, bool) + 'static,
+    on_closing: impl Fn() + 'static,
+    on_closed: impl Fn(Option<CoreIdentity>, bool, Ending) + Send + Sync + 'static,
     open_controllers: impl Fn() + 'static,
 ) -> anyhow::Result<RunningGame> {
     let hardcore = opts.achievements.as_ref().is_some_and(|a| a.hardcore);
@@ -1468,6 +1485,8 @@ pub fn launch(
 
     let finished = Rc::new(Cell::new(false));
     let closing = finished.clone();
+    let is_closing = finished.clone();
+    let on_closed = Arc::new(on_closed);
     let started: Rc<RefCell<Option<CoreIdentity>>> = Rc::default();
     let game = Rc::new_cyclic(|weak: &Weak<Game>| {
         let finish: Rc<dyn Fn()> = Rc::new({
@@ -1477,19 +1496,21 @@ pub fn launch(
                 if finished.replace(true) {
                     return;
                 }
-                let game = weak.upgrade();
+                let Some(game) = weak.upgrade() else {
+                    return;
+                };
                 // Whether the session ended in hardcore mode, which RomM records with the save.
-                let hardcore = game.as_ref().is_some_and(|g| g.hardcore.get());
-                if let Some(game) = game {
-                    game.write_auto_thumbnail();
-                    game.save_placements();
-                    game.capture_mouse(false);
-                    game.session.borrow_mut().request_stop();
-                    for window in &game.windows {
-                        let _ = window.hide();
-                    }
+                let hardcore = game.hardcore.get();
+                game.write_auto_thumbnail();
+                game.save_placements();
+                game.capture_mouse(false);
+                let stopping = game.session.borrow_mut().stop();
+                on_closing();
+                for window in &game.windows {
+                    let _ = window.hide();
                 }
-                on_closed(started.borrow().clone(), hardcore);
+                let (on_closed, started) = (on_closed.clone(), started.borrow().clone());
+                std::thread::spawn(move || on_closed(started, hardcore, stopping.wait()));
             }
         });
         Game {
@@ -1587,6 +1608,7 @@ pub fn launch(
         let states_dir = opts.states_dir.clone();
         let vulkan = opts.vulkan;
         let graphics_failed = opts.graphics_failed;
+        let save_not_read = opts.save_not_read;
         let mut missing_key = opts.missing_key;
         let first_frame = opts.first_frame;
         let mut frame_shown = false;
@@ -1596,7 +1618,7 @@ pub fn launch(
         move || {
             let Some(game) = weak.upgrade() else { return };
             let ui = game.primary();
-            if ended && game.smoke.is_none() {
+            if closing.get() || (ended && game.smoke.is_none()) {
                 return;
             }
             let (inputs, states): (Vec<_>, Vec<_>) = {
@@ -1782,6 +1804,12 @@ pub fn launch(
                     game.set_discs(Discs { count, current });
                     continue;
                 }
+                if matches!(event, SessionEvent::Runner(RunnerMsg::SaveNotRead)) {
+                    let text = tr!("The save on this computer isn't one this emulator can read, so the game started without it. It is copied to this game's backups before the game saves over it.");
+                    flash_for(ui, text.clone(), NOTICE_FOR);
+                    save_not_read(text);
+                    continue;
+                }
                 if let SessionEvent::Runner(RunnerMsg::Rotation(turns)) = event {
                     tracing::debug!(turns, "rotation");
                     game.rotation.set(turns);
@@ -1892,6 +1920,7 @@ pub fn launch(
     }
     Ok(RunningGame::Core(CoreGame {
         game,
+        closing: is_closing,
         _timer: timer,
     }))
 }

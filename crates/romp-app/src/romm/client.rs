@@ -22,6 +22,21 @@ pub enum Error {
     Conflict,
     #[error("cancelled")]
     Cancelled,
+    /// A save or state that was not put in place or sent, and why. What is here is as it was.
+    #[error("{0}")]
+    Refused(String),
+    /// Saves that aren't synced, as they are behind a link.
+    #[error("{} is a link, which RomP doesn't follow", .0.display())]
+    Linked(std::path::PathBuf),
+}
+
+/// A save or state as RomM sent it.
+pub struct SaveFile {
+    pub bytes: Vec<u8>,
+    /// The path RomM names a converted file by.
+    pub path: Option<String>,
+    /// Why this can't be what RomM holds, if it can't.
+    pub doubt: Option<&'static str>,
 }
 
 /// Why sign-in's first request to a server failed.
@@ -50,6 +65,20 @@ fn untrusted(error: &(dyn std::error::Error + 'static)) -> bool {
     wrapped.is_some_and(|inner| untrusted(inner)) || error.source().is_some_and(untrusted)
 }
 
+fn is_web_page(content_type: &str, bytes: &[u8]) -> bool {
+    let kind = content_type.to_ascii_lowercase();
+    let start = bytes.trim_ascii_start();
+    let starts_with = |tag: &[u8]| {
+        start
+            .get(..tag.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(tag))
+    };
+    kind.starts_with("text/html")
+        || kind.starts_with("application/xhtml")
+        || starts_with(b"<!doctype html")
+        || starts_with(b"<html")
+}
+
 /// What a status the server answered with means for the request, if it failed.
 pub(crate) fn refusal(status: u16) -> Option<Error> {
     match status {
@@ -60,30 +89,39 @@ pub(crate) fn refusal(status: u16) -> Option<Error> {
     }
 }
 
-pub fn server_candidates(input: &str) -> Result<Vec<Url>, String> {
+/// A server's address as someone typed it.
+#[derive(Debug)]
+pub struct Address {
+    pub base: Url,
+    /// Whether it had no `http://` or `https://` in front. It is then tried with https only:
+    /// falling back to http would let anyone who blocks https on the way read the sign-in.
+    pub https_assumed: bool,
+}
+
+pub fn server_address(input: &str) -> Result<Address, String> {
     let input = input.trim().trim_end_matches('/');
     if input.is_empty() {
         return Err(tr::tr!("Enter your RomM server address."));
     }
-    let raw: Vec<String> = if input.contains("://") {
-        vec![input.to_string()]
+    let https_assumed = !input.contains("://");
+    let full = if https_assumed {
+        format!("https://{input}")
     } else {
-        vec![format!("https://{input}"), format!("http://{input}")]
+        input.to_string()
     };
-    raw.iter()
-        .map(|s| {
-            let invalid = || format!("\"{input}\" is not a valid address.");
-            let mut url = Url::parse(s).map_err(|_| invalid())?;
-            if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-                return Err(invalid());
-            }
-            if !url.path().ends_with('/') {
-                let path = format!("{}/", url.path());
-                url.set_path(&path);
-            }
-            Ok(url)
-        })
-        .collect()
+    let invalid = || format!("\"{input}\" is not a valid address.");
+    let mut base = Url::parse(&full).map_err(|_| invalid())?;
+    if !matches!(base.scheme(), "http" | "https") || base.host().is_none() {
+        return Err(invalid());
+    }
+    if !base.path().ends_with('/') {
+        let path = format!("{}/", base.path());
+        base.set_path(&path);
+    }
+    Ok(Address {
+        base,
+        https_assumed,
+    })
 }
 
 pub fn check_version(version: &str) -> Result<(), String> {
@@ -852,12 +890,12 @@ impl Client {
         .map(|_| ())
     }
 
-    pub async fn download_save(
+    fn save_request(
         &self,
         save_id: i64,
         device_id: &str,
         session_id: Option<i64>,
-    ) -> Result<Vec<u8>, Error> {
+    ) -> reqwest::RequestBuilder {
         let mut query = vec![
             ("device_id", device_id.to_string()),
             ("optimistic", "true".to_string()),
@@ -865,16 +903,76 @@ impl Client {
         if let Some(session) = session_id {
             query.push(("session_id", session.to_string()));
         }
-        let resp = self
-            .send(
-                self.request(
-                    reqwest::Method::GET,
-                    &format!("/api/saves/{save_id}/content"),
-                )
-                .query(&query),
-            )
-            .await?;
-        Ok(resp.bytes().await.map_err(|_| Error::Unreachable)?.to_vec())
+        let path = format!("/api/saves/{save_id}/content");
+        self.request(reqwest::Method::GET, &path).query(&query)
+    }
+
+    pub async fn download_save(
+        &self,
+        save_id: i64,
+        device_id: &str,
+        session_id: Option<i64>,
+        hash: Option<&str>,
+    ) -> Result<Vec<u8>, Error> {
+        let req = self.save_request(save_id, device_id, session_id);
+        self.save_bytes(req, hash).await.map(|(bytes, _)| bytes)
+    }
+
+    /// A save as RomM sends it, whole or not, to keep a copy before it is replaced there.
+    pub async fn save_as_sent(
+        &self,
+        save_id: i64,
+        device_id: &str,
+        hash: Option<&str>,
+    ) -> Result<SaveFile, Error> {
+        self.save_file(self.save_request(save_id, device_id, None), hash)
+            .await
+    }
+
+    pub async fn state_as_sent(&self, id: i64, hash: Option<&str>) -> Result<SaveFile, Error> {
+        let path = format!("/api/states/{id}/content");
+        self.save_file(self.request(reqwest::Method::GET, &path), hash)
+            .await
+    }
+
+    /// The one way a save or state is downloaded, with the path RomM names a converted file by.
+    /// Refused when RomM can't have sent it: its bytes don't have the `hash` RomM gave, or they
+    /// are a web page, which a sign-in page before RomM answers with status 200.
+    pub(crate) async fn save_bytes(
+        &self,
+        req: reqwest::RequestBuilder,
+        hash: Option<&str>,
+    ) -> Result<(Vec<u8>, Option<String>), Error> {
+        let file = self.save_file(req, hash).await?;
+        match file.doubt {
+            Some(why) => Err(Error::Refused(why.into())),
+            None => Ok((file.bytes, file.path)),
+        }
+    }
+
+    pub(crate) async fn save_file(
+        &self,
+        req: reqwest::RequestBuilder,
+        hash: Option<&str>,
+    ) -> Result<SaveFile, Error> {
+        let resp = self.send(req).await?;
+        let header = |name: &str| {
+            let value = resp.headers().get(name)?.to_str().ok()?;
+            Some(value.to_string())
+        };
+        let kind = header("Content-Type").unwrap_or_default();
+        let path = header("X-Save-Path");
+        let bytes = resp.bytes().await.map_err(|_| Error::Unreachable)?.to_vec();
+        let doubt = if is_web_page(&kind, &bytes) {
+            Some("the server sent a web page instead of the save")
+        } else if hash.is_some_and(|hash| !crate::saves::has_hash(&bytes, hash)) {
+            Some("the save arrived damaged from the server")
+        } else if bytes.is_empty() && hash.is_none_or(str::is_empty) {
+            Some("the server sent an empty save")
+        } else {
+            None
+        };
+        Ok(SaveFile { bytes, path, doubt })
     }
 
     /// A save as the files `core` reads, which RomM 5.5 converts it to, with the path RomM
@@ -885,26 +983,8 @@ impl Client {
         device_id: &str,
         core: &str,
     ) -> Result<(Vec<u8>, Option<String>), Error> {
-        let resp = self
-            .send(
-                self.request(
-                    reqwest::Method::GET,
-                    &format!("/api/saves/{save_id}/content"),
-                )
-                .query(&[
-                    ("device_id", device_id),
-                    ("optimistic", "true"),
-                    ("core", core),
-                ]),
-            )
-            .await?;
-        let save_path = resp
-            .headers()
-            .get("X-Save-Path")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let bytes = resp.bytes().await.map_err(|_| Error::Unreachable)?.to_vec();
-        Ok((bytes, save_path))
+        self.download_save_converted(save_id, device_id, core, &[])
+            .await
     }
 
     pub async fn states(&self, rom_id: i64) -> Result<Vec<RemoteState>, Error> {
@@ -984,7 +1064,7 @@ impl Client {
     }
 
     pub async fn download_screenshot(&self, id: i64) -> Result<Vec<u8>, Error> {
-        self.fetch_bytes(&format!("/api/screenshots/{id}/content"))
+        self.download_path(&format!("/api/screenshots/{id}/content"), None)
             .await
     }
 
@@ -997,8 +1077,9 @@ impl Client {
         .map(|_| ())
     }
 
-    pub async fn download_state(&self, id: i64) -> Result<Vec<u8>, Error> {
-        self.fetch_bytes(&format!("/api/states/{id}/content")).await
+    pub async fn download_state(&self, id: i64, hash: Option<&str>) -> Result<Vec<u8>, Error> {
+        self.download_path(&format!("/api/states/{id}/content"), hash)
+            .await
     }
 
     /// The server's answer whatever its status, for the caller to read how long a busy server
@@ -1010,10 +1091,7 @@ impl Client {
         offset: u64,
         version: Option<&str>,
     ) -> Result<reqwest::Response, Error> {
-        let mut req = self.transfer.get(url);
-        if let Some(token) = &self.token {
-            req = req.bearer_auth(token);
-        }
+        let mut req = self.signed(&url, self.transfer.get(url.clone()));
         if offset > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
             if let Some(version) = version {
@@ -1027,10 +1105,18 @@ impl Client {
     }
 
     pub(crate) fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let req = self.http.request(method, self.url(path));
+        let url = self.url(path);
+        self.signed(&url, self.http.request(method, url.clone()))
+    }
+
+    /// Only RomM itself gets the sign-in: a path it hands out can be a whole address, and lead to
+    /// another host, or to something else on RomM's.
+    fn signed(&self, url: &Url, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let own = self.url("./");
+        let inside = url.origin() == own.origin() && url.path().starts_with(own.path());
         match &self.token {
-            Some(token) => req.bearer_auth(token),
-            None => req,
+            Some(token) if inside => req.bearer_auth(token),
+            _ => req,
         }
     }
 
@@ -1074,19 +1160,24 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn server_candidates_add_schemes_and_trailing_slash() {
-        let c = server_candidates(" romm.tvpc.home ").unwrap();
-        let c: Vec<_> = c.iter().map(Url::as_str).collect();
-        assert_eq!(c, ["https://romm.tvpc.home/", "http://romm.tvpc.home/"]);
-        let c = server_candidates("http://host:8080/romm").unwrap();
-        assert_eq!(c[0].as_str(), "http://host:8080/romm/");
-        assert_eq!(c.len(), 1);
+    fn an_address_without_a_scheme_means_https_only() {
+        for (typed, base, https_assumed) in [
+            (" romm.tvpc.home ", "https://romm.tvpc.home/", true),
+            ("192.168.1.5:8080", "https://192.168.1.5:8080/", true),
+            ("http://host:8080/romm", "http://host:8080/romm/", false),
+            ("HTTP://host", "http://host/", false),
+            ("https://host/", "https://host/", false),
+        ] {
+            let address = server_address(typed).unwrap();
+            assert_eq!(address.base.as_str(), base);
+            assert_eq!(address.https_assumed, https_assumed, "{typed}");
+        }
     }
 
     #[test]
-    fn server_candidates_reject_garbage() {
-        assert!(server_candidates("").is_err());
-        assert!(server_candidates("ftp://host").is_err());
+    fn what_is_no_address_is_refused() {
+        assert!(server_address("").is_err());
+        assert!(server_address("ftp://host").is_err());
     }
 
     #[test]
@@ -1111,6 +1202,73 @@ pub(crate) mod tests {
                 .as_str(),
             "https://host/romm/assets/romm/resources/roms/1/2/cover/small.png?ts=2026-09-25%2009:38:20"
         );
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_goes_to_the_server_alone() {
+        let (server, other) = (MockServer::start().await, MockServer::start().await);
+        for mock in [&server, &other] {
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("bytes"))
+                .mount(mock)
+                .await;
+        }
+        let client = Client::new(base_of(&server, "/")).with_token("secret".into());
+        let host = other.address();
+        for path in [
+            "/api/raw/save".to_string(),
+            format!("http://{host}/save"),
+            format!("\\\\{host}/save"),
+        ] {
+            client.download_path(&path, None).await.unwrap();
+            client.download(client.url(&path), 0, None).await.unwrap();
+        }
+        let signed = |requests: Vec<wiremock::Request>| {
+            let signed = |r: &wiremock::Request| r.headers.contains_key("authorization");
+            (
+                requests.len(),
+                requests.iter().filter(|r| signed(r)).count(),
+            )
+        };
+        assert_eq!(signed(server.received_requests().await.unwrap()), (2, 2));
+        assert_eq!(signed(other.received_requests().await.unwrap()), (4, 0));
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_stays_under_the_path_romm_is_at() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("bytes"))
+            .mount(&server)
+            .await;
+        let client = Client::new(base_of(&server, "/romm/")).with_token("secret".into());
+        let host = server.address();
+        for path in ["/api/raw/save", "/../blog/save", "../rommel/save"] {
+            client.download_path(path, None).await.unwrap();
+        }
+        let whole = format!("http://{host}/blog/save");
+        client.download_path(&whole, None).await.unwrap();
+        let requests = server.received_requests().await.unwrap();
+        for request in &requests {
+            let signed = request.headers.contains_key("authorization");
+            let path = request.url.path();
+            assert_eq!(signed, path == "/romm/api/raw/save", "{path}");
+        }
+        assert_eq!(requests.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn an_empty_save_without_a_hash_is_no_save() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let client = Client::new(base_of(&server, "/"));
+        for hash in [None, Some("")] {
+            let got = client.download_path("/api/raw/save", hash).await;
+            assert!(matches!(got, Err(Error::Refused(_))), "{got:?}");
+        }
     }
 
     #[tokio::test]
@@ -2110,7 +2268,7 @@ pub(crate) mod tests {
             .await;
         let client = authed(&server);
         assert_eq!(
-            client.download_save(1, "dev", Some(9)).await.unwrap(),
+            client.download_save(1, "dev", Some(9), None).await.unwrap(),
             b"SRAM"
         );
         assert_eq!(
@@ -2164,7 +2322,7 @@ pub(crate) mod tests {
                 .id,
             3
         );
-        assert_eq!(client.download_state(3).await.unwrap(), b"STATE");
+        assert_eq!(client.download_state(3, None).await.unwrap(), b"STATE");
     }
 
     fn zelda_state(name: &str) -> serde_json::Value {

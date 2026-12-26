@@ -37,6 +37,10 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 pub fn parse_iso(text: &str) -> Option<i64> {
+    parse_iso_us(text).map(|us| us.div_euclid(1000))
+}
+
+pub fn parse_iso_us(text: &str) -> Option<i64> {
     let text = text.trim();
     let num = |range: std::ops::Range<usize>| -> Option<i64> { text.get(range)?.parse().ok() };
     if text.len() < 19 || !matches!(text.as_bytes()[10], b'T' | b' ') {
@@ -45,13 +49,13 @@ pub fn parse_iso(text: &str) -> Option<i64> {
     let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
     let mut rest = &text[19..];
-    let mut millis = 0;
+    let mut micros = 0;
     if let Some(fraction) = rest.strip_prefix('.') {
         let digits = fraction
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(fraction.len());
-        let padded = format!("{:0<3}", &fraction[..digits.min(3)]);
-        millis = padded.parse::<i64>().ok()?;
+        let padded = format!("{:0<6}", &fraction[..digits.min(6)]);
+        micros = padded.parse::<i64>().ok()?;
         rest = &fraction[digits..];
     }
     let offset_minutes = match rest {
@@ -77,7 +81,7 @@ pub fn parse_iso(text: &str) -> Option<i64> {
     }
     let days = days_from_civil(y, mo as u32, d as u32);
     let seconds = days * 86_400 + h * 3600 + mi * 60 + s - offset_minutes * 60;
-    Some(seconds * 1000 + millis)
+    Some(seconds * 1_000_000 + micros)
 }
 
 /// Seconds east of UTC on this computer's clock at `at_secs`, or 0 when the system can't say.
@@ -715,9 +719,9 @@ mod tests {
             return;
         };
         let cfg: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let base = crate::romm::client::server_candidates(cfg["server"].as_str().unwrap())
+        let base = crate::romm::client::server_address(cfg["server"].as_str().unwrap())
             .unwrap()
-            .remove(0);
+            .base;
         let client = Client::new(base).with_token(cfg["token"].as_str().unwrap().into());
         let store = store();
         let first = sync_library(&client, &store, PAGE_SIZE, &go())

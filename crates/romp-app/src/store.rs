@@ -2,11 +2,14 @@ mod collections;
 
 pub use collections::{CollectionItem, CollectionKind, CollectionRecord};
 
+use crate::accounts::SignIn;
+use crate::romm::client::Error;
 use crate::romm::types::{Platform, PlayStatus, Progress, Rom, RomMetadata, ServerFile};
 use crate::versions;
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformItem {
@@ -88,9 +91,10 @@ pub struct InGameSaveRecord {
 pub struct ChannelRecord {
     pub channel_id: String,
     pub held_snapshot_id: Option<i64>,
+    pub held_created_us: Option<i64>,
     pub held_save_hash: Option<String>,
     pub local_save_hash: Option<String>,
-    /// core, then slot, to content hash.
+    /// core, then slot, to content hash, marked (`channels::absent`) when only RomM has it.
     pub states: BTreeMap<String, BTreeMap<String, String>>,
     pub adopted: bool,
 }
@@ -141,6 +145,7 @@ pub struct GameFilter {
 
 pub struct Store {
     conn: Connection,
+    library: u64,
 }
 
 /// Whether any version of `g`'s game is downloaded, for counts under "downloaded only".
@@ -201,6 +206,8 @@ fn json_column<T: serde::de::DeserializeOwned + Default>(text: Option<String>) -
 fn non_empty(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
 }
+
+const OTHER_SERVER: &str = "other_account_server";
 
 fn library_folder_key(server: &str) -> String {
     format!("library_folder:{}", crate::paths::server_key(server))
@@ -453,7 +460,15 @@ impl Store {
                  COMMIT;",
             )?;
         }
-        Ok(Self { conn })
+        if version < 22 {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE channel_sync ADD COLUMN held_created_us INTEGER;
+                 PRAGMA user_version = 22;
+                 COMMIT;",
+            )?;
+        }
+        Ok(Self { conn, library: 0 })
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -463,13 +478,17 @@ impl Store {
     }
 
     pub fn set(&self, key: &str, value: &str) {
+        self.try_set(key, value).expect("write kv");
+    }
+
+    pub fn try_set(&self, key: &str, value: &str) -> rusqlite::Result<()> {
         self.conn
             .execute(
                 "INSERT INTO kv (key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 [key, value],
             )
-            .expect("write kv");
+            .map(|_| ())
     }
 
     pub fn remove(&self, key: &str) {
@@ -1189,12 +1208,21 @@ impl Store {
             .expect("set local path");
     }
 
+    // A variant or slot name can't contain NUL. Unprefixed rows are either
+    // from the released app or temporary records from an unconfirmed pairing.
+    fn sync_key(&self, key: &str) -> String {
+        match self.account().and_then(SignIn::sync_scope) {
+            Some(scope) => format!("{scope}\0{key}"),
+            None => key.to_owned(),
+        }
+    }
+
     pub fn state_record(&self, rom_id: i64, file: &str) -> Option<StateRecord> {
         self.conn
             .query_row(
                 "SELECT local_md5, remote_id, remote_updated_at FROM state_sync
                  WHERE rom_id = ?1 AND file = ?2",
-                params![rom_id, file],
+                params![rom_id, self.sync_key(file)],
                 |r| {
                     Ok(StateRecord {
                         local_md5: r.get(0)?,
@@ -1215,7 +1243,7 @@ impl Store {
                    remote_id = excluded.remote_id, remote_updated_at = excluded.remote_updated_at",
                 params![
                     rom_id,
-                    file,
+                    self.sync_key(file),
                     record.local_md5,
                     record.remote_id,
                     record.remote_updated_at
@@ -1228,7 +1256,7 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM state_sync WHERE rom_id = ?1 AND file = ?2",
-                params![rom_id, file],
+                params![rom_id, self.sync_key(file)],
             )
             .expect("delete state record");
     }
@@ -1239,7 +1267,7 @@ impl Store {
         self.conn
             .query_row(
                 "SELECT md5, synced_at FROM in_game_save_sync WHERE rom_id = ?1 AND variant = ?2",
-                params![rom_id, variant],
+                params![rom_id, self.sync_key(variant)],
                 |r| {
                     Ok(InGameSaveRecord {
                         md5: r.get(0)?,
@@ -1263,9 +1291,18 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(rom_id, variant) DO UPDATE SET md5 = excluded.md5,
                    synced_at = excluded.synced_at",
-                params![rom_id, variant, md5, synced_at],
+                params![rom_id, self.sync_key(variant), md5, synced_at],
             )
             .expect("write in-game save record");
+    }
+
+    pub fn delete_in_game_save_record(&mut self, rom_id: i64, variant: &str) {
+        self.conn
+            .execute(
+                "DELETE FROM in_game_save_sync WHERE rom_id = ?1 AND variant = ?2",
+                params![rom_id, self.sync_key(variant)],
+            )
+            .expect("delete in-game save record");
     }
 
     pub fn channel_record(
@@ -1276,14 +1313,15 @@ impl Store {
     ) -> Option<ChannelRecord> {
         self.conn
             .query_row(
-                "SELECT channel_id, held_snapshot_id, held_save_hash, local_save_hash, states, adopted
+                "SELECT channel_id, held_snapshot_id, held_save_hash, local_save_hash, states, adopted, held_created_us
                  FROM channel_sync WHERE rom_id = ?1 AND variant = ?2 AND emulator = ?3",
-                params![rom_id, variant, emulator],
+                params![rom_id, self.sync_key(variant), emulator],
                 |r| {
                     let states: String = r.get(4)?;
                     Ok(ChannelRecord {
                         channel_id: r.get(0)?,
                         held_snapshot_id: r.get(1)?,
+                        held_created_us: r.get(6)?,
                         held_save_hash: r.get(2)?,
                         local_save_hash: r.get(3)?,
                         states: serde_json::from_str(&states).unwrap_or_default(),
@@ -1305,24 +1343,26 @@ impl Store {
         self.conn
             .execute(
                 "INSERT INTO channel_sync (rom_id, variant, emulator, channel_id, held_snapshot_id,
-                   held_save_hash, local_save_hash, states, adopted)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                   held_save_hash, local_save_hash, states, adopted, held_created_us)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                  ON CONFLICT(rom_id, variant, emulator) DO UPDATE SET
                    channel_id = excluded.channel_id,
                    held_snapshot_id = excluded.held_snapshot_id,
+                   held_created_us = excluded.held_created_us,
                    held_save_hash = excluded.held_save_hash,
                    local_save_hash = excluded.local_save_hash,
                    states = excluded.states, adopted = excluded.adopted",
                 params![
                     rom_id,
-                    variant,
+                    self.sync_key(variant),
                     emulator,
                     record.channel_id,
                     record.held_snapshot_id,
                     record.held_save_hash,
                     record.local_save_hash,
                     states,
-                    i64::from(record.adopted)
+                    i64::from(record.adopted),
+                    record.held_created_us
                 ],
             )
             .expect("write channel record");
@@ -1332,7 +1372,7 @@ impl Store {
         self.conn
             .execute(
                 "DELETE FROM channel_sync WHERE rom_id = ?1 AND variant = ?2 AND emulator = ?3",
-                params![rom_id, variant, emulator],
+                params![rom_id, self.sync_key(variant), emulator],
             )
             .expect("delete channel record");
     }
@@ -1399,10 +1439,89 @@ impl Store {
         tx.commit().expect("commit");
     }
 
-    pub fn switch_server(&mut self, server: &str) {
-        if self.get("server").as_deref() != Some(server) {
-            self.clear_library();
-            self.set("server", server);
+    /// The server signed in to.
+    pub fn server(&self) -> Option<String> {
+        self.get("server").or_else(|| self.get(OTHER_SERVER))
+    }
+
+    pub fn account(&self) -> Option<SignIn> {
+        serde_json::from_str(&self.get("account")?).ok()
+    }
+
+    pub fn token_key(&self, server: &str) -> String {
+        self.get("romm_token_key").unwrap_or_else(|| server.into())
+    }
+
+    pub fn sign_in(&mut self, server: &str, who: SignIn) {
+        let tx = self.conn.unchecked_transaction().expect("begin pairing");
+        if self.account() != Some(who) || self.server().as_deref() != Some(server) {
+            self.library += 1;
+            self.clear_library_data();
+        }
+        self.conn
+            .execute("DELETE FROM kv WHERE key GLOB 'protected:*'", [])
+            .expect("begin save backups");
+        self.remove("device_uuid");
+        if let Some(player) = who.player {
+            self.set("romm_token_key", &player.token_key(server));
+        } else {
+            self.remove("romm_token_key");
+        }
+        self.write_account(server, who);
+        tx.commit().expect("pair account");
+    }
+
+    pub fn set_account(&self, server: &str, who: SignIn) {
+        let tx = self.conn.unchecked_transaction().expect("begin sign-in");
+        let same_folder = self.account().is_some_and(|old| {
+            old.owner.is_none()
+                && old.server == who.server
+                && !who.personal()
+                && (old.player.is_none() || old.player == who.player)
+        });
+        if let Some(scope) = who.sync_scope().filter(|_| same_folder) {
+            let prefix = format!("{scope}\0");
+            for (table, key) in [
+                ("in_game_save_sync", "variant"),
+                ("channel_sync", "variant"),
+                ("state_sync", "file"),
+            ] {
+                let sql = format!(
+                    "UPDATE OR REPLACE {table} SET {key} = ?1 || {key}
+                                  WHERE instr({key}, char(0)) = 0"
+                );
+                tx.execute(&sql, [&prefix])
+                    .expect("attach existing sync records");
+            }
+        }
+        self.write_account(server, who);
+        tx.commit().expect("save sign-in");
+    }
+
+    fn write_account(&self, server: &str, who: SignIn) {
+        self.remove("server");
+        self.remove(OTHER_SERVER);
+        // An older version only knows the original save path.
+        self.set(
+            if who.personal() {
+                OTHER_SERVER
+            } else {
+                "server"
+            },
+            server,
+        );
+        self.set(
+            "account",
+            &serde_json::to_string(&who).expect("a sign-in serializes"),
+        );
+        if self.get("lichii_server").is_none() {
+            self.set("lichii_server", server);
+        }
+    }
+
+    pub fn forget_account(&mut self) {
+        for key in ["server", OTHER_SERVER, "account", "romm_token_key"] {
+            self.remove(key);
         }
     }
 
@@ -1420,10 +1539,29 @@ impl Store {
             .unwrap_or(0) as usize
     }
 
+    /// Which sign-in the library is from: it changes whenever the library is cleared, so work
+    /// begun before then can tell its game ids are another server's.
+    pub fn library(&self) -> u64 {
+        self.library
+    }
+
     pub fn clear_library(&mut self) {
+        self.library += 1;
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .expect("begin clearing library");
+        self.clear_library_data();
+        tx.commit().expect("clear library");
+    }
+
+    fn clear_library_data(&self) {
         self.conn
             .execute_batch(
-                "DELETE FROM games; DELETE FROM platforms; DELETE FROM state_sync; DELETE FROM channel_sync; DELETE FROM pending_saves;
+                "DELETE FROM in_game_save_sync WHERE instr(variant, char(0)) = 0;
+                 DELETE FROM state_sync WHERE instr(file, char(0)) = 0;
+                 DELETE FROM channel_sync WHERE instr(variant, char(0)) = 0;
+                 DELETE FROM games; DELETE FROM platforms; DELETE FROM pending_saves;
                  DELETE FROM play_sessions; DELETE FROM recommendations;
                  DELETE FROM pending_screenshots;
                  DELETE FROM collections; DELETE FROM collection_roms; DELETE FROM siblings;
@@ -1432,6 +1570,76 @@ impl Store {
                  DELETE FROM kv WHERE key LIKE 'channel\\_file:%' ESCAPE '\\';",
             )
             .expect("clear library");
+    }
+}
+
+/// The store as one sync uses it, for the sign-in it began under. Once the player has signed out
+/// it reads and writes nothing and the sync ends as cancelled, as the ids in it are then another
+/// server's games. A sync is given only this, never the store.
+#[derive(Clone)]
+pub struct SyncStore {
+    store: Arc<Mutex<Store>>,
+    library: u64,
+    account: Option<SignIn>,
+    note: Arc<Mutex<Option<String>>>,
+}
+
+impl SyncStore {
+    pub fn new(store: &Arc<Mutex<Store>>, account: Option<SignIn>) -> Self {
+        Self {
+            account,
+            library: store.lock().unwrap().library(),
+            store: store.clone(),
+            note: Arc::default(),
+        }
+    }
+
+    pub fn unconfirmed(&self) -> bool {
+        self.account.is_some_and(SignIn::unconfirmed)
+    }
+
+    pub fn with<T>(&self, work: impl FnOnce(&mut Store) -> T) -> Result<T, Error> {
+        let mut store = self.store.lock().unwrap();
+        let active = store.account();
+        let same = active == self.account
+            || self.account.zip(active).is_some_and(|(previous, now)| {
+                previous.player.is_none() && previous.server == now.server && !now.personal()
+            });
+        if store.library() == self.library && same {
+            Ok(work(&mut store))
+        } else {
+            Err(Error::Cancelled)
+        }
+    }
+
+    /// Keeps something the player must be told, whatever the sync comes to.
+    pub fn tell(&self, note: String) {
+        let mut told = self.note.lock().unwrap();
+        *told = Some(match told.take() {
+            Some(before) if before != note => format!("{before} {note}"),
+            _ => note,
+        });
+    }
+
+    pub fn told(&self) -> Option<String> {
+        self.note.lock().unwrap().take()
+    }
+}
+
+#[cfg(test)]
+impl SyncStore {
+    pub fn of(store: Store) -> Self {
+        let account = store.account();
+        Self::new(&Arc::new(Mutex::new(store)), account)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for SyncStore {
+    type Target = Mutex<Store>;
+
+    fn deref(&self) -> &Mutex<Store> {
+        &self.store
     }
 }
 
@@ -1471,6 +1679,45 @@ mod tests {
 
     fn ids(s: &Store, f: GameFilter) -> Vec<i64> {
         s.games(&f).into_iter().map(|g| g.id).collect()
+    }
+
+    #[test]
+    fn another_account_on_the_same_server_starts_with_nothing_synced() {
+        let player = Some(crate::accounts::Account {
+            id: 1,
+            created_us: 1,
+        });
+        let ada = SignIn {
+            player,
+            owner: player,
+            ..SignIn::stored("http://a/")
+        };
+        let bo = SignIn {
+            player: Some(crate::accounts::Account {
+                id: 2,
+                created_us: 1,
+            }),
+            ..ada
+        };
+        let mut s = Store::open_in_memory().unwrap();
+        s.sign_in("http://a/", ada);
+        s.set_in_game_save_record(7, "", "hash", 1);
+        s.add_pending(7);
+        s.sign_in("http://a/", ada);
+        assert!(s.in_game_save_record(7, "").is_some(), "paired again");
+        assert_eq!(s.account(), Some(ada));
+
+        s.sign_in("http://a/", bo);
+        assert_eq!(s.in_game_save_record(7, ""), None);
+        assert_eq!(s.pending(), Vec::<i64>::new());
+        assert_eq!(s.server().as_deref(), Some("http://a/"));
+        assert_eq!(s.get("server"), None, "an older version asks to sign in");
+
+        s.set_in_game_save_record(7, "", "hash", 1);
+        s.sign_in("http://a/", SignIn::stored("http://a/"));
+        assert_eq!(s.in_game_save_record(7, ""), None, "it may be anyone");
+        s.forget_account();
+        assert_eq!(s.server(), None);
     }
 
     #[test]
@@ -1783,7 +2030,11 @@ mod tests {
     fn clear_library_drops_games_and_platforms_but_keeps_kv() {
         let mut s = seeded();
         s.set("device_id", "x");
+        s.set_in_game_save_record(7, "", "aaa", 100);
+        let library = s.library();
         s.clear_library();
+        assert_eq!(s.in_game_save_record(7, ""), None);
+        assert_ne!(s.library(), library);
         assert!(s.games(&GameFilter::default()).is_empty());
         assert!(s.platforms(false).is_empty());
         assert_eq!(s.get("device_id").as_deref(), Some("x"));
@@ -1800,14 +2051,23 @@ mod tests {
     #[test]
     fn switching_server_clears_the_library_only_when_it_changes() {
         let mut s = seeded();
+        let player = Some(crate::accounts::Account {
+            id: 1,
+            created_us: 1,
+        });
+        let who = SignIn {
+            player,
+            owner: player,
+            ..SignIn::stored("http://a/")
+        };
         s.set("last_sync_at", "t");
-        s.switch_server("http://a/");
+        s.sign_in("http://a/", who);
         assert_eq!(s.game_count(), 0);
         assert_eq!(s.get("server").as_deref(), Some("http://a/"));
         assert_eq!(s.get("last_sync_at"), None);
         s.upsert_games(&[rom(1, 1, "A", "x")]);
         s.set("last_sync_at", "t");
-        s.switch_server("http://a/");
+        s.sign_in("http://a/", who);
         assert_eq!(s.game_count(), 1);
         assert_eq!(s.get("last_sync_at").as_deref(), Some("t"));
     }
@@ -2074,7 +2334,7 @@ mod tests {
             s.conn
                 .execute_batch(
                     "ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 19;",
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 19;",
                 )
                 .unwrap();
         }
@@ -2138,7 +2398,7 @@ mod tests {
             s.set("last_sync_at", "2026-01-01T00:00:00+00:00");
             s.conn
                 .execute_batch(
-                    "ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 20;",
+                    "ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 20;",
                 )
                 .unwrap();
         }
@@ -2225,7 +2485,7 @@ mod tests {
                     "DROP INDEX games_card; ALTER TABLE games DROP COLUMN card;
                      ALTER TABLE games DROP COLUMN fs_name; ALTER TABLE games DROP COLUMN picked;
                      ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file;
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file;
                      PRAGMA user_version = 12;",
                 )
                 .unwrap();
@@ -2248,7 +2508,7 @@ mod tests {
                      ALTER TABLE games ADD COLUMN group_id INTEGER;
                      CREATE INDEX games_group ON games(group_id);
                      ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file;
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file;
                      PRAGMA user_version = 13;",
                 )
                 .unwrap();
@@ -2276,7 +2536,7 @@ mod tests {
                      ALTER TABLE games ADD COLUMN group_id INTEGER;
                      CREATE INDEX games_group ON games(group_id);
                      ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file;
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file;
                      PRAGMA user_version = 14;",
                 )
                 .unwrap();
@@ -2300,7 +2560,7 @@ mod tests {
                        md5 TEXT NOT NULL, synced_at INTEGER NOT NULL);
                      INSERT INTO in_game_save_sync VALUES (5, 'abc', 100);
                      ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file;
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file;
                      PRAGMA user_version = 15;",
                 )
                 .unwrap();
@@ -2322,7 +2582,7 @@ mod tests {
             s.conn
                 .execute_batch(
                     "ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 16;",
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file; PRAGMA user_version = 16;",
                 )
                 .unwrap();
         }
@@ -2345,6 +2605,7 @@ mod tests {
         ChannelRecord {
             channel_id: "chan-1".into(),
             held_snapshot_id: Some(42),
+            held_created_us: Some(12),
             held_save_hash: Some("sh".into()),
             local_save_hash: Some("lh".into()),
             states,
@@ -2850,7 +3111,7 @@ mod tests {
                      ALTER TABLE platforms DROP COLUMN category;
                      ALTER TABLE platforms DROP COLUMN aliases;
                      ALTER TABLE platforms DROP COLUMN release_year;
-                     ALTER TABLE games DROP COLUMN server_file;
+                     ALTER TABLE channel_sync DROP COLUMN held_created_us; ALTER TABLE games DROP COLUMN server_file;
                      ALTER TABLE games DROP COLUMN now_playing; ALTER TABLE games DROP COLUMN backlogged;
                      ALTER TABLE games DROP COLUMN progress;
                      DROP INDEX games_card; ALTER TABLE games DROP COLUMN card;

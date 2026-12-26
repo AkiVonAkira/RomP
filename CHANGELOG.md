@@ -4,6 +4,22 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.25.1-private.2]
+
+### Changed
+
+- When another player already owns the saves for this server, you get a new folder. In **Settings**, the **Account** tab tells you where to find the other player's saves. PS3 and PICO-8 still share saves.
+- If someone else signs in before RomP first confirms your account after the update, they can see the saves already on this PC. RomP asks which save to use before syncing a game whose saves differ. **Use this computer's save** makes the folder yours. If RomM has no save yet, you can choose **Play without syncing**.
+- Each time you pair, RomP backs up any changed save before you play or replace it in a folder with no confirmed owner. This copy stays outside the ten usual backups. Choosing this computer's save also backs up the server's copy first.
+- RomP tries HTTPS when you enter a server address. If your server only supports HTTP, type http:// at the start of the address. Existing sign-ins keep working.
+
+### Fixed
+
+- When you sign back in, progress made offline uploads without a question if RomM still has the last save you synced. If RomM was restored from a backup and its copy is older, RomP asks which save to keep.
+- RomP waits for the emulator to finish saving. After a crash, it keeps the last complete save and checks before syncing anything the emulator may have left unfinished.
+- Files of the same game with matching names in different folders, or names that differ only by capital letters, now keep separate saves.
+- RomP checks the space available before unpacking games, firmware and mods. If a file can't be unpacked, RomP tells you which one stopped it.
+
 ## [0.25.1-private.1]
 
 ### Added

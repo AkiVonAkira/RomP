@@ -339,7 +339,7 @@ pub const HDD_IMAGE: &str =
     "https://github.com/xemu-project/xemu-hdd-image/releases/download/1.0/xbox_hdd.qcow2.zip";
 pub const HDD_IMAGE_SHA256: &str =
     "d9f5a4c1224ff24cf9066067bda70cc8b9c874ea22b9c542eb2edbfc4621bb39";
-const HDD_FILE: &str = "xbox_hdd.qcow2";
+pub(crate) const HDD_FILE: &str = "xbox_hdd.qcow2";
 
 fn exe_in(dir: &Path, asset: &str) -> PathBuf {
     if cfg!(target_os = "macos") {

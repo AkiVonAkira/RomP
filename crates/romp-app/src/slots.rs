@@ -192,6 +192,7 @@ mod tests {
                 id: 6,
                 emulator: "GBA".into(),
                 at: 1_000_000 - 3 * 86_400,
+                hash: None,
             }),
             now,
         );

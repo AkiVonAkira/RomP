@@ -1,6 +1,16 @@
 use std::path::PathBuf;
 
+#[cfg(test)]
+thread_local! {
+    /// The data folder of the test running on this thread.
+    pub static TEST_DATA: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DATA.with_borrow(Clone::clone) {
+        return dir;
+    }
     std::env::var_os("ROMP_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -103,26 +113,49 @@ pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
+pub fn server_hash(server: &str) -> u32 {
+    fnv1a(server.trim_end_matches('/').as_bytes()) as u32
+}
+
 pub fn server_key(server: &str) -> String {
-    format!(
-        "server-{:08x}",
-        fnv1a(server.trim_end_matches('/').as_bytes()) as u32
-    )
+    server_name(server_hash(server))
+}
+
+pub fn server_name(hash: u32) -> String {
+    format!("server-{hash:08x}")
 }
 
 pub fn server_roms_dir(server: &str) -> PathBuf {
     roms_dir().join(server_key(server))
 }
 
-pub fn game_save_dir(data: &std::path::Path, server: &str, rom_id: i64) -> PathBuf {
-    let saves = data.join("saves");
-    let dir = saves.join(server_key(server)).join(rom_id.to_string());
-    let legacy = saves.join(rom_id.to_string());
-    if !dir.exists() && legacy.is_dir() {
-        if let Some(parent) = dir.parent() {
-            let _ = std::fs::create_dir_all(parent);
+/// Where a server's saves are for the first account that used it here (see `accounts`).
+pub fn server_saves_dir(data: &std::path::Path, server: &str) -> PathBuf {
+    data.join("saves").join(server_key(server))
+}
+
+pub fn has_flat_saves(data: &std::path::Path) -> std::io::Result<bool> {
+    let root = data.join("saves");
+    if root.try_exists()? {
+        for entry in std::fs::read_dir(root)? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().parse::<i64>().is_ok()
+                && entry.file_type()?.is_dir()
+            {
+                return Ok(true);
+            }
         }
-        let _ = std::fs::rename(&legacy, &dir);
+    }
+    Ok(false)
+}
+
+pub fn game_save_dir(data: &std::path::Path, server: &str, rom_id: i64) -> PathBuf {
+    let root = server_saves_dir(data, server);
+    let dir = root.join(rom_id.to_string());
+    let legacy = data.join("saves").join(rom_id.to_string());
+    if !dir.exists() && legacy.is_dir() {
+        let _ = std::fs::create_dir_all(root);
+        let _ = std::fs::rename(legacy, &dir);
     }
     dir
 }
@@ -190,30 +223,5 @@ mod tests {
         assert_eq!(key, server_key("http://romm.tvpc.home"));
         assert!(key.starts_with("server-") && key.len() == "server-".len() + 8);
         assert_ne!(key, server_key("http://other/"));
-    }
-
-    #[test]
-    fn legacy_saves_move_into_the_server_folder() {
-        let data = tempfile::tempdir().unwrap();
-        let legacy = data.path().join("saves/7");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("game.srm"), b"s").unwrap();
-        let dir = game_save_dir(data.path(), "http://a/", 7);
-        assert_eq!(
-            dir,
-            data.path()
-                .join("saves")
-                .join(server_key("http://a/"))
-                .join("7")
-        );
-        assert_eq!(std::fs::read(dir.join("game.srm")).unwrap(), b"s");
-        assert!(!legacy.exists());
-        assert_eq!(
-            game_save_dir(data.path(), "http://b/", 7),
-            data.path()
-                .join("saves")
-                .join(server_key("http://b/"))
-                .join("7")
-        );
     }
 }

@@ -60,8 +60,7 @@ impl Controller {
 
     /// Screenshots taken on this computer, newest first, to show before RomM's.
     pub(super) fn local_shots(&self, rom_id: i64) -> Vec<Shot> {
-        let dir = crate::paths::game_save_dir(&crate::paths::data_dir(), &self.server(), rom_id)
-            .join(crate::screenshot::FOLDER);
+        let dir = self.save_dir(rom_id).join(crate::screenshot::FOLDER);
         crate::screenshot::local(&dir)
             .iter()
             .filter_map(|p| slint::Image::load_from_path(p).ok())

@@ -180,6 +180,10 @@ msgstr ""
 msgid "Download paused. Choose Download to continue."
 msgstr ""
 
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/history.rs crates/romp-app/src/app/playthroughs.rs crates/romp-app/src/app/slots.rs
+msgid "Still syncing your saves. Try again in a moment."
+msgstr ""
+
 #: crates/romp-app/src/app/game.rs
 msgid "A game is already running."
 msgstr ""
@@ -188,15 +192,15 @@ msgstr ""
 msgid "RomP is updating. Play once it has restarted."
 msgstr ""
 
-#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/history.rs crates/romp-app/src/app/playthroughs.rs
-msgid "Still syncing your saves. Try again in a moment."
+#: crates/romp-app/src/app/game.rs
+msgid "RomP starts this game once its folder has a {manifest}, or {config} names a program for its platform."
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
 msgid "RomP can't play PS Vita .pkg games. It plays them as a .zip or .vpk."
 msgstr ""
 
-#: crates/romp-app/src/app/game.rs
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/outside.rs
 msgid "Getting ready…"
 msgstr ""
 
@@ -208,7 +212,7 @@ msgstr ""
 msgid "Installing {name}'s system files…"
 msgstr ""
 
-#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/save_sync.rs
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/outside.rs crates/romp-app/src/app/save_sync.rs
 msgid "Syncing your save…"
 msgstr ""
 
@@ -216,11 +220,11 @@ msgstr ""
 msgid "Could not set up the Xbox hard disk: {e}"
 msgstr ""
 
-#: crates/romp-app/src/app/game.rs
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/outside.rs
 msgid "Could not write {name}'s settings: {e}"
 msgstr ""
 
-#: crates/romp-app/src/app/game.rs crates/romp-app/src/rpcs3.rs
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/outside.rs crates/romp-app/src/rpcs3.rs
 msgid "Could not start {name}: {e}"
 msgstr ""
 
@@ -240,8 +244,16 @@ msgstr ""
 msgid "Couldn't make this your main version: {e}."
 msgstr ""
 
+#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/save_sync.rs crates/romp-app/src/app/collections.rs
+msgid "Couldn't sync saves: {e}."
+msgstr ""
+
 #: crates/romp-app/src/app/game.rs
 msgid "Could not start the game: {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/game.rs
+msgid "Started from your in-game save, as it is newer than where you left off. The older state is in this game's backups."
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
@@ -266,10 +278,6 @@ msgstr ""
 
 #: crates/romp-app/src/app/game.rs
 msgid "{name}'s Vulkan graphics stopped working, so it now uses OpenGL. You can change it back under Graphics in the Consoles part of Settings."
-msgstr ""
-
-#: crates/romp-app/src/app/game.rs crates/romp-app/src/app/history.rs crates/romp-app/src/app/playthroughs.rs crates/romp-app/src/app/settings.rs crates/romp-app/src/app/slots.rs
-msgid "Close the running game first."
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
@@ -306,6 +314,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/history.rs
 msgid "Couldn't go back to that save: {e}."
+msgstr ""
+
+#: crates/romp-app/src/app/history.rs crates/romp-app/src/app/save_sync.rs crates/romp-app/src/app/settings.rs
+msgid "Close the running game first."
 msgstr ""
 
 #: crates/romp-app/src/app/history.rs
@@ -402,6 +414,22 @@ msgstr ""
 msgid "Notification"
 msgstr ""
 
+#: crates/romp-app/src/app/outside.rs
+msgid "Could not set up {name}'s user: {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/outside.rs
+msgid "Setting up {name}…"
+msgstr ""
+
+#: crates/romp-app/src/app/outside.rs
+msgid "Could not set up {name}'s keys and firmware: {e}"
+msgstr ""
+
+#: crates/romp-app/src/app/outside.rs
+msgid "{name} needs files your server doesn't have: {}. Add them to the Switch platform's firmware in RomM."
+msgstr ""
+
 #: crates/romp-app/src/app/patches.rs
 msgid "Connect to RomM to download this patch."
 msgstr ""
@@ -475,6 +503,14 @@ msgid "Couldn't create the playthrough: {e}."
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
+msgid "This game's saves aren't synced: {} is a link, and RomP doesn't follow links to saves. Put the folder itself there to sync them."
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "Connect to RomM once first, so your saves don't mix with another account's."
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
 msgid "This save can't be read by this emulator"
 msgstr ""
 
@@ -507,10 +543,6 @@ msgid "Saves will sync when the server is reachable."
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
-msgid "Couldn't sync saves: {e}."
-msgstr ""
-
-#: crates/romp-app/src/app/save_sync.rs
 msgid "Pair again to turn on save sync"
 msgstr ""
 
@@ -528,6 +560,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
 msgid "Pair again to keep RetroAchievements progress current in RomM"
+msgstr ""
+
+#: crates/romp-app/src/app/save_sync.rs
+msgid "The emulator stopped before it finished saving, so this save wasn't synced. If RomM's is different, you'll be asked which to keep next time you play."
 msgstr ""
 
 #: crates/romp-app/src/app/save_sync.rs
@@ -713,6 +749,10 @@ msgid "In-game save"
 msgstr ""
 
 #: crates/romp-app/src/app.rs
+msgid "RomP doesn't know which account made the older saves of this game, so it doesn't use or sync them. They are kept in {}."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
 msgid "The request was declined."
 msgstr ""
 
@@ -733,7 +773,19 @@ msgid "Sync failed: {e}"
 msgstr ""
 
 #: crates/romp-app/src/app.rs
+msgid "This computer doesn't trust the server's certificate. If the server signed it itself, add it to this computer's trusted certificates."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
 msgid "Could not reach the server. Check the address and that RomM is running."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
+msgid "That doesn't look like a RomM server ({e})."
+msgstr ""
+
+#: crates/romp-app/src/app.rs
+msgid "RomP tried https. If your server has no https, type http:// in front of the address."
 msgstr ""
 
 #: crates/romp-app/src/app.rs
@@ -742,14 +794,6 @@ msgstr ""
 
 #: crates/romp-app/src/app.rs
 msgid "Could not start sign-in: {e}."
-msgstr ""
-
-#: crates/romp-app/src/app.rs
-msgid "That doesn't look like a RomM server ({e})."
-msgstr ""
-
-#: crates/romp-app/src/app.rs
-msgid "This computer doesn't trust the server's certificate. If the server signed it itself, add it to this computer's trusted certificates."
 msgstr ""
 
 #: crates/romp-app/src/app/achievements.rs
@@ -847,7 +891,7 @@ msgid "Couldn't get your save from RomM"
 msgstr ""
 
 #: crates/romp-app/src/app/collections.rs
-msgid "Play with the save on this computer? It may be older than the one on RomM."
+msgid "The reason: {why}. Play with the save on this computer? It may be older than the one on RomM."
 msgstr ""
 
 #: crates/romp-app/src/app/collections.rs
@@ -916,6 +960,10 @@ msgstr ""
 
 #: crates/romp-app/src/app/installs.rs
 msgid "A game"
+msgstr ""
+
+#: crates/romp-app/src/app/installs.rs
+msgid "Cancelled on this device"
 msgstr ""
 
 #: crates/romp-app/src/app/installs.rs
@@ -1970,6 +2018,14 @@ msgstr ""
 msgid "The {name} download did not contain the emulator"
 msgstr ""
 
+#: crates/romp-app/src/external.rs
+msgid "The download has no name"
+msgstr ""
+
+#: crates/romp-app/src/external.rs
+msgid "Could not unpack the game: {e}"
+msgstr ""
+
 #: crates/romp-app/src/looks.rs
 msgid "Sharp pixels"
 msgstr ""
@@ -2251,6 +2307,10 @@ msgid "{} connected. Choose its player in Settings."
 msgstr ""
 
 #: crates/romp-app/src/play.rs
+msgid "The save on this computer isn't one this emulator can read, so the game started without it. It is copied to this game's backups before the game saves over it."
+msgstr ""
+
+#: crates/romp-app/src/play.rs
 msgid "The game couldn't continue from where you left off, so that automatic save was set aside. Start the game again to play from the beginning or from a save slot."
 msgstr ""
 
@@ -2349,15 +2409,31 @@ msgid "RomP plays PS3 games stored as a game folder, an ISO, or a zip or 7z of o
 msgstr ""
 
 #: crates/romp-app/src/rpcs3.rs
-msgid "The download has no name"
-msgstr ""
-
-#: crates/romp-app/src/rpcs3.rs
-msgid "Could not unpack the game: {e}"
-msgstr ""
-
-#: crates/romp-app/src/rpcs3.rs
 msgid "The archive has no PS3 game folder or ISO in it"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "runners.toml names no program for {platform} on this computer"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "The program runners.toml names, {path}, is not there"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "runners.toml has a save path RomP can't use: {expanded}"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "{name} names a path outside its folder: {what}"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "{name} names no program for this computer"
+msgstr ""
+
+#: crates/romp-app/src/runners.rs
+msgid "The program {name} names, {path}, is not there"
 msgstr ""
 
 #: crates/romp-app/src/saves.rs

@@ -62,6 +62,7 @@ pub enum PollOutcome {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct User {
+    pub created_at: Option<String>,
     #[serde(default)]
     pub id: Option<i64>,
     pub username: String,

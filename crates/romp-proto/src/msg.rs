@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
 
+/// The runner's exit codes when it gives up waiting for the emulator: while the emulator was
+/// unloading, with the save RAM and state written, or before they were.
+pub const EXIT_UNLOADING: i32 = 71;
+pub const EXIT_SAVING: i32 = 72;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PadState {
     pub buttons: u16,
@@ -182,4 +187,7 @@ pub enum RunnerMsg {
     Unpacking {
         percent: u8,
     },
+    /// The save file is another size than this emulator's saves, so the game started without it.
+    /// It is copied to the backups before the game first saves over it.
+    SaveNotRead,
 }

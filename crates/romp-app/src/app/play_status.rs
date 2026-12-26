@@ -1,5 +1,5 @@
 use super::collections::{BACKLOG_KEY, NOW_PLAYING_KEY};
-use super::{on_ui, Controller};
+use super::Controller;
 use crate::romm::types::{PlayStatus, Progress};
 use crate::StatusOption;
 use slint::{ModelRc, VecModel};
@@ -95,9 +95,10 @@ impl Controller {
             return;
         }
         self.status_changed(rom_id, after);
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let result = client.set_play_status(rom_id, after).await;
-            on_ui(move |c| {
+            library_session.on_ui(move |c| {
                 if let Err(e) = result {
                     c.status_changed(rom_id, before);
                     c.game_status(rom_id, tr!("Couldn't update the game's status: {e}.", e));

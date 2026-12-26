@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use romp_proto::frame::FrameReader;
-use romp_proto::msg::{AppMsg, RunnerMsg};
+use romp_proto::msg::{AppMsg, RunnerMsg, EXIT_SAVING};
 use romp_proto::socket::{UnixListener, UnixStream};
 use romp_proto::wire;
 use std::collections::VecDeque;
@@ -49,11 +49,106 @@ pub enum SessionEvent {
     },
 }
 
+/// How an emulator ended, which says how far the saves it left can be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// It said it was done, so all it writes is on disk.
+    Done,
+    /// It crashed or didn't finish unloading. What the runner writes for it is whole, as that is
+    /// put in place by a rename; what it writes itself may not be.
+    CutShort,
+    /// It hung and had to be stopped before it had saved.
+    Hung,
+}
+
+impl Ending {
+    fn of(code: Option<i32>, said_done: bool, killed: bool) -> Ending {
+        match code {
+            _ if said_done => Ending::Done,
+            _ if killed => Ending::Hung,
+            Some(EXIT_SAVING) => Ending::Hung,
+            _ => Ending::CutShort,
+        }
+    }
+
+    /// A program RomP only starts, by its exit code: it writes its saves itself, whatever code
+    /// it ends with, unless it crashed. Windows gives a crash a negative one.
+    pub fn of_program(code: Option<i32>) -> Ending {
+        match code {
+            Some(0..) => Ending::Done,
+            _ => Ending::CutShort,
+        }
+    }
+
+    pub fn trusts(self, game: &crate::saves::GameSaves) -> bool {
+        match self {
+            Ending::Done => true,
+            Ending::CutShort => game.folder.is_none() && game.save_file == crate::saves::SRAM_FILE,
+            Ending::Hung => false,
+        }
+    }
+}
+
+/// What is known of how an emulator ends, for all who wait for it and the thread that reads what
+/// it says: whoever learns something first, all of them end up with the same answer.
+#[derive(Default)]
+struct End {
+    said_done: bool,
+    /// RomP stopped it, as it did not stop by itself.
+    killed: bool,
+    /// The exit code, once the process is gone and its last words are read.
+    code: Option<Option<i32>>,
+}
+
+impl End {
+    fn ending(&self, code: Option<i32>) -> Ending {
+        Ending::of(code, self.said_done, self.killed)
+    }
+}
+
+/// An emulator that was asked to stop.
+pub struct Stopping {
+    child: Arc<Mutex<Child>>,
+    end: Arc<Mutex<End>>,
+    grace: Duration,
+}
+
+impl Stopping {
+    /// Waits until the emulator is gone, killing it after the grace period.
+    pub fn wait(self) -> Ending {
+        // The runner's last words are read once it is gone, unless a program it left behind keeps
+        // the socket open.
+        const LAST_WORDS: Duration = Duration::from_secs(2);
+        let deadline = Instant::now() + self.grace;
+        let mut gone: Option<Instant> = None;
+        loop {
+            {
+                let mut child = self.child.lock().unwrap();
+                let mut end = self.end.lock().unwrap();
+                if let Some(code) = end.code {
+                    return end.ending(code);
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    if gone.get_or_insert_with(Instant::now).elapsed() >= LAST_WORDS {
+                        return end.ending(status.code());
+                    }
+                } else if !end.killed && Instant::now() >= deadline {
+                    tracing::warn!("the emulator did not stop in time and is stopped now");
+                    end.killed = true;
+                    let _ = child.kill();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 pub struct Session {
     stream: UnixStream,
     pub frames: FrameReader,
     events: Receiver<SessionEvent>,
     child: Arc<Mutex<Child>>,
+    end: Arc<Mutex<End>>,
 }
 
 pub fn runner_args(cfg: &SessionConfig, socket: &Path, frames: &str) -> Vec<OsString> {
@@ -167,6 +262,8 @@ impl Session {
         let mut reader = stream.try_clone()?;
         let wait_child = child.clone();
         let title = cfg.title.clone();
+        let end = Arc::new(Mutex::new(End::default()));
+        let known = end.clone();
         std::thread::spawn(move || {
             while let Ok(mut msg) = wire::read_msg::<_, RunnerMsg>(&mut reader) {
                 if cemu {
@@ -174,9 +271,10 @@ impl Session {
                         crate::cemu::redact(error);
                     }
                 }
-                if tx.send(SessionEvent::Runner(msg)).is_err() {
-                    break;
+                if matches!(msg, RunnerMsg::Exited { .. }) {
+                    known.lock().unwrap().said_done = true;
                 }
+                let _ = tx.send(SessionEvent::Runner(msg));
             }
             let code = loop {
                 match wait_child.lock().unwrap().try_wait() {
@@ -186,6 +284,7 @@ impl Session {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             };
+            known.lock().unwrap().code = Some(code);
             let _ = log_thread.join();
             tracing::info!("{}", crate::logs::game_ended(&title, code));
             let log_tail = tail.lock().unwrap().iter().cloned().collect();
@@ -196,6 +295,7 @@ impl Session {
             frames,
             events,
             child,
+            end,
         })
     }
 
@@ -209,27 +309,13 @@ impl Session {
         self.events.try_iter().collect()
     }
 
-    pub fn request_stop(&mut self) {
+    pub fn stop(&mut self) -> Stopping {
         self.send(&AppMsg::Shutdown);
-        let child = self.child.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(STOP_GRACE);
-            let mut child = child.lock().unwrap();
-            if matches!(child.try_wait(), Ok(None)) {
-                let _ = child.kill();
-            }
-        });
-    }
-
-    pub fn wait_exit(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if !matches!(self.child.lock().unwrap().try_wait(), Ok(None)) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        Stopping {
+            child: self.child.clone(),
+            end: self.end.clone(),
+            grace: STOP_GRACE,
         }
-        false
     }
 }
 
@@ -487,5 +573,139 @@ mod tests {
             .err()
             .unwrap();
         assert!(format!("{err:#}").contains("/nonexistent/romp-runner"));
+    }
+
+    #[test]
+    fn only_a_save_known_to_be_whole_is_trusted() {
+        use Ending::*;
+        let cases = [
+            (Some(0), true, false, Done),
+            (Some(1), true, false, Done),
+            (Some(0), true, true, Done),
+            (
+                Some(romp_proto::msg::EXIT_UNLOADING),
+                false,
+                false,
+                CutShort,
+            ),
+            (Some(EXIT_SAVING), false, false, Hung),
+            (None, false, true, Hung),
+            (Some(1), false, true, Hung),
+            (None, false, false, CutShort),
+            (Some(0), false, false, CutShort),
+        ];
+        for (code, said_done, killed, ending) in cases {
+            assert_eq!(
+                Ending::of(code, said_done, killed),
+                ending,
+                "{code:?} {said_done} {killed}"
+            );
+        }
+        assert_eq!(Ending::of_program(Some(0)), Done);
+        assert_eq!(Ending::of_program(Some(1)), Done);
+        assert_eq!(Ending::of_program(None), CutShort);
+        assert_eq!(Ending::of_program(Some(-1_073_741_819)), CutShort);
+    }
+
+    /// Not a test by itself: the emulator the tests below start, which is this program again.
+    #[cfg(unix)]
+    #[test]
+    fn stand_in_runner() {
+        let (Ok(socket), Ok(mode)) = (
+            std::env::var("ROMP_TEST_SOCKET"),
+            std::env::var("ROMP_TEST_MODE"),
+        ) else {
+            return;
+        };
+        let save = std::env::var("ROMP_TEST_SAVE").unwrap();
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        while !matches!(wire::read_msg(&mut stream).unwrap(), AppMsg::Shutdown) {}
+        std::fs::write(&save, b"half").unwrap();
+        match mode.as_str() {
+            "hangs" => std::thread::sleep(Duration::from_secs(60)),
+            "crashes" => std::process::abort(),
+            "gives up" => std::process::exit(EXIT_SAVING),
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        wire::write_msg(&mut stream, &RunnerMsg::Exited { error: None }).unwrap();
+        if mode == "leaves a program behind" {
+            let held = std::os::fd::OwnedFd::from(stream.try_clone().unwrap());
+            let left = Command::new("sh")
+                .args(["-c", "sleep 6 &"])
+                .stdout(held)
+                .status();
+            assert!(left.unwrap().success());
+        }
+        // What an emulator writes as it unloads comes after its last message.
+        std::thread::sleep(Duration::from_millis(400));
+        std::fs::write(&save, b"whole").unwrap();
+        std::process::exit(0);
+    }
+
+    /// A script that starts `stand_in_runner`, and the save it writes.
+    #[cfg(unix)]
+    fn stand_in(dir: &Path, mode: &str) -> (PathBuf, PathBuf) {
+        let (script, save) = (dir.join("runner"), dir.join("save"));
+        let text = format!(
+            "#!/bin/sh\nwhile [ \"$1\" != --socket ]; do shift; done\n\
+             ROMP_TEST_SOCKET=\"$2\" ROMP_TEST_MODE='{mode}' ROMP_TEST_SAVE='{}' \
+             exec '{}' --exact session::tests::stand_in_runner\n",
+            save.display(),
+            std::env::current_exe().unwrap().display()
+        );
+        // Written by another program: a test that starts one while this process has the script open
+        // to write would hold it open too, and it could not be run.
+        let written = Command::new("sh")
+            .args(["-c", "printf %s \"$1\" >\"$2\" && chmod +x \"$2\"", "sh"])
+            .args([text.as_ref(), script.as_os_str()])
+            .status();
+        assert!(written.unwrap().success());
+        (script, save)
+    }
+
+    /// As when RomP quits while a closed game is still finishing.
+    #[cfg(unix)]
+    #[test]
+    fn two_who_wait_for_a_hung_emulator_both_learn_it_was_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (script, _) = stand_in(dir.path(), "hangs");
+        let mut session = Session::start(&config(script)).unwrap();
+        let first = session.stop();
+        let first = std::thread::spawn(move || first.wait());
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(session.stop().wait(), Ending::Hung);
+        assert_eq!(first.join().unwrap(), Ending::Hung);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_waits_until_the_emulator_is_gone_and_its_save_written() {
+        for (mode, ending, saved) in [
+            ("finishes", Ending::Done, "whole"),
+            ("hangs", Ending::Hung, "half"),
+            ("crashes", Ending::CutShort, "half"),
+            ("gives up", Ending::Hung, "half"),
+            ("leaves a program behind", Ending::Done, "whole"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (script, save) = stand_in(dir.path(), mode);
+            let mut session = Session::start(&config(script)).unwrap();
+            let asked = Instant::now();
+            let stopping = session.stop();
+            assert!(
+                asked.elapsed() < Duration::from_millis(300),
+                "the window waits"
+            );
+            let child = stopping.child.clone();
+            assert_eq!(stopping.wait(), ending, "{mode}");
+            assert!(
+                matches!(child.lock().unwrap().try_wait(), Ok(Some(_))),
+                "{mode}"
+            );
+            assert_eq!(std::fs::read_to_string(&save).unwrap(), saved, "{mode}");
+            let killed = asked.elapsed() >= STOP_GRACE;
+            assert_eq!(killed, mode == "hangs", "{mode}: {:?}", asked.elapsed());
+        }
     }
 }

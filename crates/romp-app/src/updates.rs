@@ -421,7 +421,7 @@ mod tests {
             latest: Some(release("99.0.0")),
             ..State::default()
         };
-        let private = "0.25.1-private.1";
+        let private = "0.25.1-private.2";
         assert!(state.available(private).is_none());
         assert!(state.offer(private).is_none());
     }
