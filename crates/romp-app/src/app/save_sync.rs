@@ -735,11 +735,14 @@ impl Controller {
         same
     }
 
-    pub(super) fn can_modify_saves(&self, id: i64) -> bool {
-        if self
-            .account()
+    fn needs_answer(&self, id: i64) -> bool {
+        self.account()
             .is_some_and(crate::accounts::SignIn::unconfirmed)
-        {
+            || saves::awaiting_answer(&self.save_dir(id))
+    }
+
+    pub(super) fn can_modify_saves(&self, id: i64) -> bool {
+        if self.needs_answer(id) {
             self.game_status(
                 id,
                 tr!("Play this game and choose the save on this PC before changing it."),
@@ -765,6 +768,20 @@ impl Controller {
     pub(super) fn trusted(&self, game: &GameSaves, ending: Ending) -> bool {
         if ending.trusts(game) {
             saves::end_play(game);
+            if let Err(e) = saves::prepare_port(
+                &self.shared.store.lock().unwrap(),
+                game,
+                saves::PortAction::Pack,
+            ) {
+                self.game_status(
+                    game.rom_id,
+                    tr!(
+                        "Could not pack the save. The files are still in the download. {e}",
+                        e
+                    ),
+                );
+                return false;
+            }
             return true;
         }
         tracing::warn!(
@@ -822,7 +839,7 @@ impl Controller {
         }
         self.game_status(id, String::new());
         if let Some(ui) = self.ui() {
-            let unconfirmed = self.sync_store().unconfirmed();
+            let unconfirmed = self.needs_answer(id);
             let local_only = unconfirmed
                 && match &pending.conflict {
                     Conflict::Sram(q) => q.save_id.is_none(),
@@ -831,6 +848,12 @@ impl Controller {
             ui.set_local_only(local_only);
             let text = if !unconfirmed {
                 prompt_text(&pending.conflict)
+            } else if !self.sync_store().unconfirmed() {
+                if local_only {
+                    tr!("This save was already on this PC. Choose it to sync this game to RomM.")
+                } else {
+                    prompt_text(&pending.conflict)
+                }
             } else if local_only {
                 tr!("This save was already on this PC. Choose it to make this folder yours and sync it to RomM.")
             } else {
@@ -908,14 +931,14 @@ impl Controller {
             library_session.on_ui(move |c| {
                 let result = result.and_then(|outcome| {
                     if keep == Keep::Local
-                        && store.unconfirmed()
+                        && c.needs_answer(id)
                         && matches!(
                             outcome,
                             Synced::Sram(SramOutcome::Uploaded | SramOutcome::InSync)
                         )
                     {
                         if let Some(player) = c.account().and_then(|who| who.player) {
-                            c.identify(&c.server(), player, super::Intent::Local)
+                            c.identify(&c.server(), player, Some(id))
                                 .map_err(|e| Error::Refused(e.to_string()))?;
                             c.sync_pending_except(Some(id));
                         }
@@ -1212,8 +1235,13 @@ mod tests {
             });
             if keep == Keep::Local {
                 let other = c.save_dir(2);
-                std::fs::create_dir_all(&other).unwrap();
+                let detail = c.shared.store.lock().unwrap().game(2).unwrap();
+                let game = c
+                    .game_saves_for(&detail, crate::cores::core_for_platform("snes").unwrap())
+                    .unwrap();
+                saves::begin_play(&mut c.shared.store.lock().unwrap(), &game).unwrap();
                 std::fs::write(other.join("game.srm"), b"waiting").unwrap();
+                saves::end_play(&game);
                 c.shared.store.lock().unwrap().add_pending(2);
                 c.sync_pending();
                 drive(&c, |c| c.syncs.borrow().is_empty());

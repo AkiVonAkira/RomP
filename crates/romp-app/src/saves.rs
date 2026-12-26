@@ -1,6 +1,8 @@
+mod port;
 use crate::romm::client::{Client, Error, SaveFile, SaveUpload};
 use crate::store::{InGameSaveRecord, StateRecord, Store, SyncStore};
 use crate::swap::{New, Target};
+pub use port::{prepare_port, PortAction};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -518,7 +520,12 @@ fn save_files(root: &Path) -> io::Result<Vec<PathBuf>> {
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == "backup" || name == FILE_OF || name == ".romp-lock" {
+        if name == CONFIRM
+            || name == PLAYING
+            || name == "backup"
+            || name == FILE_OF
+            || name == ".romp-lock"
+        {
             continue;
         }
         let path = entry.path();
@@ -597,19 +604,67 @@ pub fn before_change(store: &Store, dir: &Path, game: Option<&GameSaves>) -> io:
     {
         return Ok(());
     }
-    let key = format!("protected:{dir:?}");
+    let key = format!("protected:copy:{dir:?}");
     if store.get(&key).is_some() {
         return Ok(());
     }
     let _held = hold();
-    let backups = dir.join("backup");
-    let _guard = crate::accounts::lock(&backups)?;
     crate::swap::recover(dir)?;
     if let Some(game) = game {
-        if let Some(folder) = &game.folder {
+        if let Some(folder) = game.folder.as_ref().filter(|f| f.port.is_none()) {
             folder.pack_into(&game.sram_path())?;
         }
     }
+    let generation = permanent_copy(dir)?;
+    store
+        .try_set(&key, &generation.to_string())
+        .map_err(io::Error::other)
+}
+
+const CONFIRM: &str = ".romp-confirm";
+
+pub fn confirm_game(dir: &Path) -> io::Result<()> {
+    crate::swap::remove(&dir.join(CONFIRM))
+}
+
+pub fn awaiting_answer(dir: &Path) -> bool {
+    dir.join(CONFIRM).try_exists().unwrap_or(true)
+}
+
+pub fn before_claim(store: &Store, root: &Path, answered: i64) -> io::Result<()> {
+    let _held = hold();
+    if !root.try_exists()? {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let Some(id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let dir = entry.path();
+        if !crate::azahar_saves::is_save_folder(&dir)? {
+            continue;
+        }
+        crate::swap::recover(&dir)?;
+        let generation = permanent_copy(&dir)?;
+        let played = store
+            .get(&format!("protected:copy:{dir:?}"))
+            .and_then(|start| start.parse::<usize>().ok())
+            .is_some_and(|start| start < generation);
+        if id != answered && !played && generation != 0 {
+            replace_file(&dir.join(CONFIRM), b"")?;
+        }
+    }
+    Ok(())
+}
+
+fn permanent_copy(dir: &Path) -> io::Result<usize> {
+    let backups = dir.join("backup");
+    let _guard = crate::accounts::lock(&backups)?;
     let files = save_files(dir)?;
     if !files.is_empty() {
         let mut next = backups.join("before-pairing");
@@ -622,17 +677,35 @@ pub fn before_change(store: &Store, dir: &Path, game: Option<&GameSaves>) -> io:
             next = backups.join(format!("before-pairing-{i}"));
         }
         copy_files(dir, &next, &files, &previous)?;
+        return Ok(previous.len() + usize::from(next.try_exists()?));
     }
-    store.try_set(&key, "1").map_err(io::Error::other)
+    Ok(0)
 }
 
 impl SyncStore {
+    pub fn needs_answer(&self, game: &GameSaves) -> bool {
+        let root = game
+            .dir
+            .ancestors()
+            .nth(if game.variant.is_none() {
+                0
+            } else if game.patched || game.playthrough.is_some() {
+                3
+            } else {
+                2
+            })
+            .unwrap_or(&game.dir);
+        self.unconfirmed() || awaiting_answer(root)
+    }
+
     pub fn change<T>(
         &self,
         game: &GameSaves,
         write: impl FnOnce() -> Result<T, Error>,
     ) -> Result<T, Error> {
         self.with(|store| {
+            let _port = prepare_port(store, game, PortAction::Use)
+                .map_err(|e| Error::Refused(e.to_string()))?;
             before_change(store, &game.dir, Some(game))
                 .map_err(|e| Error::Refused(e.to_string()))?;
             write()
@@ -645,6 +718,7 @@ impl SyncStore {
 /// make its memory card's: the game then finds no card inserted, and has nothing to save to.
 pub fn begin_play(store: &mut Store, game: &GameSaves) -> io::Result<()> {
     keep_cut_short(store, game)?;
+    let _port = prepare_port(store, game, PortAction::Use)?;
     before_change(store, &game.dir, Some(game))?;
     let _held = hold();
     crate::swap::recover(&game.dir)?;
@@ -682,12 +756,11 @@ pub fn keep_cut_short(store: &mut Store, game: &GameSaves) -> io::Result<()> {
 
 pub(crate) fn settle_last_play(store: &SyncStore, game: &GameSaves) -> Result<(), Error> {
     store
-        .with(|store| keep_cut_short(store, game))?
-        .map_err(|e| {
-            Error::Refused(format!(
-                "the last play was cut short, and its save can't be backed up: {e}"
-            ))
-        })
+        .with(|store| {
+            keep_cut_short(store, game)?;
+            prepare_port(store, game, PortAction::Use).map(drop)
+        })?
+        .map_err(|e| Error::Refused(format!("could not prepare the last save: {e}")))
 }
 
 /// Held while saves are read or replaced: reading packs a folder save, and would pack a folder
@@ -761,7 +834,7 @@ fn read_held(game: &GameSaves) -> io::Result<Vec<u8>> {
     if let Some(layout) = crate::title_saves::layout(&game.save_emulator) {
         layout.pack_into(&game.dir.join(layout.folder), &game.sram_path())?;
     }
-    if let Some(folder) = &game.folder {
+    if let Some(folder) = game.folder.as_ref().filter(|f| f.port.is_none()) {
         folder.pack_into(&game.sram_path())?;
     }
     std::fs::read(game.sram_path())
@@ -1554,7 +1627,7 @@ pub async fn sync_sram(
             .map_err(|e| Error::Refused(e.to_string()))?;
     if (local.is_some() || replaces_resume)
         && action != SramAction::InSync
-        && (store.unconfirmed() || (restored && action == SramAction::Download))
+        && (store.needs_answer(game) || (restored && action == SramAction::Download))
     {
         action = SramAction::Ask;
     }
@@ -1651,7 +1724,8 @@ pub async fn answer_save(
     question: &SramConflict,
     keep: Keep,
 ) -> Result<SramOutcome, Error> {
-    if store.unconfirmed() && keep == Keep::Server && question.save_id.is_none() {
+    settle_last_play(store, game)?;
+    if store.needs_answer(game) && keep == Keep::Server && question.save_id.is_none() {
         return Ok(SramOutcome::InSync);
     }
     if question.slot.is_some() {
@@ -1996,7 +2070,7 @@ async fn sync_slots(
         let mut server_hash = server.and_then(|s| s.content_hash.clone());
         let synced = record.as_ref().and_then(StateRecord::synced_md5);
         let deleted = local.is_none() && record.as_ref().is_some_and(StateRecord::deleted);
-        if deleted && store.unconfirmed() {
+        if deleted && store.needs_answer(game) {
             continue;
         }
         let local_changed =
@@ -2015,7 +2089,7 @@ async fn sync_slots(
         // servers, where a state can change twice within a tick of the clock, and one that is
         // not the file's for a state that is a zip.
         let unsure = !same_here
-            && if store.unconfirmed() && local.is_some() {
+            && if store.needs_answer(game) && local.is_some() {
                 true
             } else if server_hash.is_some() {
                 synced.is_some() && remote_changed && (local_changed || deleted)
@@ -2067,7 +2141,7 @@ async fn sync_slots(
             .and_then(|r| crate::sync::parse_iso(r.remote_updated_at.as_deref()?))
             .zip(server.and_then(|s| crate::sync::parse_iso(&s.updated_at)))
             .is_some_and(|(held, now)| now < held);
-        let ask = local.is_some() && (store.unconfirmed() || restored);
+        let ask = local.is_some() && (store.needs_answer(game) || restored);
         let upload = match (ask || local_changed, ask || remote_changed) {
             (true, false) => true,
             (false, true) => false,
@@ -2088,7 +2162,7 @@ async fn sync_slots(
                         }
                         keep == Keep::Local
                     }
-                    _ if store.unconfirmed() => {
+                    _ if store.needs_answer(game) => {
                         let group = report.conflict.get_or_insert_with(|| question.clone());
                         if group.save_id.is_none() && question.save_id.is_some() {
                             let others = std::mem::take(&mut group.also);

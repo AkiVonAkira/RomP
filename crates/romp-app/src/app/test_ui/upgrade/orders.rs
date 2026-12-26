@@ -113,7 +113,7 @@ fn random_save_orders() {
         .ok()
         .map_or(300, |s| s.parse::<usize>().unwrap());
     let mut total = [0; 7];
-    let workers = if count > 1000 { 3 } else { 1 };
+    let workers = if count > 1000 { 5 } else { 1 };
     std::thread::scope(|scope| {
         let jobs: Vec<_> = (0..workers)
             .map(|i| {
@@ -126,7 +126,7 @@ fn random_save_orders() {
             }
         }
     });
-    println!("{count} orders, {} steps, {} crashes, {} full disks, {count} failed record writes, {} conflicts, {} uploads, {} double damage, {} refused tokens, {} offline uploads, {} unconfirmed runner writes",count*14,total[0],total[1],total[2],total[3],total[4],total[5],total[6],count*2);
+    println!("{count} orders, {count} claims, {count} port deletions and downloads, {} original steps, {} crashes, {} full disks, {count} failed record writes, {} conflicts, {} uploads, {} double damage, {} refused tokens, {} offline uploads, {} unconfirmed runner writes",count*14,total[0],total[1],total[2],total[3],total[4],total[5],total[6],count*2);
 }
 
 fn run_orders(start: usize, count: usize) -> [usize; 7] {
@@ -155,6 +155,7 @@ fn run_orders(start: usize, count: usize) -> [usize; 7] {
         format!("{}/", b.uri()),
         format!("{}/alias/", a.uri()),
     ];
+    let fixture = Client::new(SERVER.parse().unwrap());
     let clients = addresses
         .each_ref()
         .map(|s| Client::new(s.parse().unwrap()));
@@ -365,10 +366,89 @@ fn run_orders(start: usize, count: usize) -> [usize; 7] {
                 }
             }
             c.sign_out();
+            claim_and_switch(&c, &fixture, &mut next);
+            c.sign_out();
             std::fs::remove_dir_all(data).unwrap();
         }
     }
     drop(second.stdin.take());
     assert!(second.wait().unwrap().success());
     total
+}
+
+fn claim_and_switch(c: &Rc<Controller>, client: &Client, next: &mut impl FnMut(usize) -> usize) {
+    old_saves(SERVER);
+    approve(c, client, 1, "Ann");
+    let games = [1, 2].map(|id| GameSaves {
+        rom_id: id,
+        ..first_game(c.save_dir(id))
+    });
+    for game in &games {
+        revision::runner_save(c, game, &[1, game.rom_id as u8]);
+    }
+    c.sign_out();
+    approve(c, client, 2, "Bo");
+    let chosen = next(2);
+    let claim = || {
+        c.identify(
+            SERVER,
+            c.account().unwrap().player.unwrap(),
+            Some(games[chosen].rom_id),
+        )
+    };
+    let fault = if next(2) == 0 {
+        Kind::Crash
+    } else {
+        Kind::DiskFull
+    };
+    let (result, _) = fault::at(next(15), fault, claim);
+    if result.is_err() {
+        claim().unwrap();
+    }
+    let sync = c.sync_store();
+    for (i, game) in games.iter().enumerate() {
+        assert_eq!(sync.needs_answer(game), i != chosen);
+        revision::runner_save(c, game, &[2, game.rom_id as u8]);
+        assert!(revision::copies(&game.dir).contains(&vec![1, game.rom_id as u8]));
+    }
+    let first = next(2);
+    let delete = next(3);
+    let mut expected: [Option<Vec<u8>>; 2] = [None, None];
+    let mut archives = [PathBuf::new(), PathBuf::new()];
+    for step in 0..4 {
+        let player = (step + first) % 2;
+        approve(c, client, player as i64 + 1, "Renamed");
+        c.set_offline(true);
+        let (game, root) = revision::port(c);
+        archives[player] = game.sram_path();
+        let file = root.join("Save/progress");
+        let start = || saves::begin_play(&mut c.shared.store.lock().unwrap(), &game);
+        let (result, _) = fault::at(next(16), fault, start);
+        if result.is_err() {
+            start().unwrap();
+        }
+        assert_eq!(std::fs::read(&file).ok(), expected[player]);
+        let bytes = vec![player as u8, step as u8, next(256) as u8];
+        write_at(&file, &bytes, SystemTime::now());
+        expected[player] = Some(bytes);
+        saves::end_play(&game);
+        if step == delete {
+            c.delete_game();
+            assert!(!root.exists());
+            revision::port(c);
+            c.download_finished(1, Ok(root), vec![], true);
+            assert_eq!(std::fs::read(file).ok(), expected[player]);
+        }
+        if step == 3 {
+            saves::settle_last_play(&c.sync_store(), &game).unwrap();
+            for (who, expected) in expected.iter().enumerate() {
+                let zip = std::fs::read(&archives[who]).unwrap();
+                let files = game.folder.as_ref().unwrap().read_zip(&zip).unwrap();
+                assert_eq!(
+                    files,
+                    vec![("Save/progress".to_string(), expected.clone().unwrap())]
+                );
+            }
+        }
+    }
 }

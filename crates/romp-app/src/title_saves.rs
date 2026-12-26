@@ -164,13 +164,22 @@ fn meta_of(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
 /// here, so the zip is the same on every computer however the paths differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folder {
+    pub(crate) port: Option<PathBuf>,
     entries: Vec<(String, PathBuf)>,
 }
 
 impl Folder {
     pub fn new(entries: Vec<(String, PathBuf)>) -> Option<Folder> {
-        (!entries.is_empty() && entries.iter().all(|(name, _)| safe_name(name)))
-            .then_some(Folder { entries })
+        (!entries.is_empty() && entries.iter().all(|(name, _)| safe_name(name))).then_some(Folder {
+            entries,
+            port: None,
+        })
+    }
+
+    pub fn port(root: &Path, entries: Vec<(String, PathBuf)>) -> Option<Self> {
+        let mut folder = Self::new(entries)?;
+        folder.port = Some(root.to_owned());
+        Some(folder)
     }
 
     fn entry_of(&self, name: &str) -> Option<&(String, PathBuf)> {
@@ -185,7 +194,7 @@ impl Folder {
         })
     }
 
-    fn save_files(&self) -> io::Result<Files> {
+    pub(crate) fn save_files(&self) -> io::Result<Files> {
         let mut found = Vec::new();
         for (prefix, path) in &self.entries {
             let Some(meta) = meta_of(path)? else {
@@ -242,8 +251,8 @@ impl Folder {
         Ok(files)
     }
 
-    /// What a save zip's files replace. Each entry the zip has is replaced whole; one it lacks
-    /// is left as it is.
+    /// Port downloads change players. Entries missing from the new save must not
+    /// leave the last player’s files behind.
     pub fn targets(&self, files: Files) -> io::Result<Vec<Target>> {
         crate::swap::no_clash(&files, ANY_CASE)?;
         let mut targets: Vec<Target> = Vec::new();
@@ -265,6 +274,16 @@ impl Folder {
                         io::ErrorKind::InvalidData,
                         format!("{name} is there twice"),
                     ))
+                }
+            }
+        }
+        if self.port.is_some() {
+            for (_, path) in &self.entries {
+                if !targets.iter().any(|t| t.path == *path) && meta_of(path)?.is_some() {
+                    targets.push(Target {
+                        path: path.clone(),
+                        new: New::Nothing,
+                    });
                 }
             }
         }

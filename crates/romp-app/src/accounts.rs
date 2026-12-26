@@ -85,7 +85,12 @@ impl SignIn {
         Self::stored(server).identify(data, player, Intent::Pair)
     }
 
-    pub fn identify(mut self, data: &Path, player: Account, intent: Intent) -> io::Result<Self> {
+    pub fn identify(
+        mut self,
+        data: &Path,
+        player: Account,
+        intent: Intent<'_>,
+    ) -> io::Result<Self> {
         let _guard = lock(data)?;
         let paths = self.copies(data);
         let copies = paths.each_ref().map(std::fs::read);
@@ -109,7 +114,12 @@ impl SignIn {
                 !damaged && !self.saves(data).try_exists()? && !paths::has_flat_saves(data)?
             }
             Intent::Stored => !damaged && (self.player.is_none() || self.owner == Some(player)),
-            Intent::Local => true,
+            Intent::Local(id, store) => {
+                if known.is_none() {
+                    crate::saves::before_claim(store, &self.saves(data), id)?;
+                }
+                true
+            }
         };
         self.player = Some(player);
         self.owner = known.or(may_claim.then_some(player));
@@ -131,10 +141,10 @@ impl SignIn {
     }
 }
 
-pub enum Intent {
+pub enum Intent<'a> {
     Pair,
     Stored,
-    Local,
+    Local(i64, &'a crate::store::Store),
 }
 
 pub(crate) fn lock(dir: &Path) -> io::Result<std::fs::File> {
