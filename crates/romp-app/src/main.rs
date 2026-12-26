@@ -96,9 +96,12 @@ struct Args {
     /// if it doesn't play.
     #[arg(long, requires = "core")]
     smoke: Option<PathBuf>,
-    /// The newer version that didn't start, so that this one was put back.
+    /// The newer version whose update didn't work, so that this one was put back.
     #[arg(long, hide = true)]
     update_failed: Option<String>,
+    /// Puts the update that waits beside this program in its place, and starts it.
+    #[arg(long, hide = true)]
+    finish_update: Option<PathBuf>,
 }
 
 /// Has large buffers go back to the system once they're freed. glibc otherwise keeps those from
@@ -140,6 +143,13 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if let Err(e) = adopted {
         tracing::warn!("moving the old data folder: {e}");
+    }
+    if let Some(program) = args.finish_update {
+        return Ok(self_update::finish(&program)?);
+    }
+    if self_update::here().is_some_and(|install| self_update::under_way(&install)) {
+        tracing::info!("an update is being put in place; its RomP opens next");
+        return Ok(());
     }
     slint::BackendSelector::new()
         .with_winit_custom_application_handler(mouse::RawMouse)

@@ -1,0 +1,10 @@
+romp.exe
+romp-runner.exe
+README.md
+LICENSE
+MinGW-w64-LICENSE.txt
+GCC-runtime-LICENSE.txt
+libgcc_s_seh-1.dll
+libstdc++-6.dll
+libwinpthread-1.dll
+shaders/

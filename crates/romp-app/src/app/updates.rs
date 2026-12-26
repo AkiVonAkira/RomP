@@ -113,7 +113,7 @@ impl Controller {
         ui.set_update_shown(busy || (offered && !self.update_dismissed.get()));
     }
 
-    /// Downloads the newer RomP, puts it in place and restarts into it, after the person
+    /// Downloads the newer RomP and restarts into it, after the person
     /// chose Update.
     pub(super) fn install_update(&self) {
         let (Some(install), Some(release)) = (
@@ -152,21 +152,21 @@ impl Controller {
                     .map_err(|e| e.to_string())??;
                 let file = self_update::download(&release, &staging, progress).await?;
                 tokio::task::spawn_blocking(move || {
-                    self_update::install(&install, &file, &release.version)
+                    self_update::prepare(&install, &file, &release.version)
                 })
                 .await
                 .map_err(|e| e.to_string())?
             }
             .await;
-            on_ui(move |c| c.update_installed(result));
+            on_ui(move |c| c.update_ready(result));
         });
     }
 
-    fn update_installed(&self, result: Result<self_update::Installed, String>) {
+    fn update_ready(&self, result: Result<self_update::Ready, String>) {
         match result {
-            // No game starts from here on: `update_working` stays, as the files are the new ones.
+            // No game starts from here on: `update_working` stays, as RomP is about to be replaced.
             Ok(update) => {
-                tracing::info!("updated RomP in place; restarting into it");
+                tracing::info!("the update is ready; restarting into it");
                 self.restart_into.replace(Some(update));
                 if self.may_quit() {
                     let _ = slint::quit_event_loop();
@@ -182,13 +182,13 @@ impl Controller {
         }
     }
 
-    /// Undoes an update that was cut short, and says so, or that the newer RomP which `failed`
-    /// to open gave way to this one.
+    /// Undoes an update that was cut short, and says so, or that the update to `failed` was
+    /// undone.
     pub(super) fn recover_update(&self, failed: Option<String>) {
         let undone = self.update_install.as_ref().and_then(self_update::recover);
         if let Some(version) = undone.or(failed) {
             self.update_failed.replace(Some(tr!(
-                "RomP {0} didn't start, so you're back on RomP {1}.",
+                "The update to RomP {0} didn't work, so you're still on RomP {1}.",
                 version,
                 env!("CARGO_PKG_VERSION")
             )));

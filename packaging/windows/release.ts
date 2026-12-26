@@ -1,7 +1,7 @@
 // Builds the Windows ZIP of this fork on Linux and, only when told to, publishes it to the release feed.
 //
-//   bun packaging/windows/release.ts             build, pack and check; uploads nothing
-//   bun packaging/windows/release.ts --publish   upload the files the last build made
+//   bun packaging/windows/release.ts                      build, pack and check; uploads nothing
+//   bun packaging/windows/release.ts --publish <SHA-256>  upload the tested ZIP with that hash; builds nothing
 //
 // Needs Bun, unzip, objdump, rustup's x86_64-pc-windows-gnu target and MinGW-w64 with POSIX threads.
 // The files go to dist/windows. Publishing reads two variables and prints neither:
@@ -22,15 +22,16 @@ const out = join(root, "dist/windows");
 const manifest = join(out, "publish.json");
 
 const args = process.argv.slice(2);
-const unknown = args.filter((a) => a !== "--publish");
-if (unknown.length) throw Error(`Unknown option ${unknown.join(" ")}. The only one is --publish.`);
+const tested = args[0] === "--publish" ? (args[1] ?? "").toLowerCase() : null;
+if (args.length > 2 || (args.length && tested === null)) throw Error(`Unknown option ${args.join(" ")}. The only one is --publish <SHA-256>`);
+if (tested !== null && !/^[0-9a-f]{64}$/.test(tested)) throw Error("Name the SHA-256 of the ZIP you tested: --publish <SHA-256>");
 
 const version = readFileSync(join(root, "Cargo.toml"), "utf8").match(/^version = "(.+)"$/m)?.[1] ?? "";
 if (!/^\d+\.\d+\.\d+-kayzel\.[1-9]\d*$/.test(version)) throw Error(`${version} is not one of this fork's versions, such as 0.25.1-kayzel.3`);
 if ((await $`git status --porcelain`.cwd(root).text()).trim()) throw Error("Commit or stash the changes in this checkout first");
 const commit = (await $`git rev-parse HEAD`.cwd(root).text()).trim();
 
-if (args.includes("--publish")) await publish();
+if (tested !== null) await publish(tested);
 else await build();
 
 async function build() {
@@ -56,6 +57,10 @@ async function build() {
 	for (const file of ["README.md", "LICENSE"]) copyFileSync(join(root, file), join(folder, file));
 	cpSync(join(root, "crates/romp-app/shaders"), join(folder, "shaders"), { recursive: true });
 	await addRuntime(folder);
+	// RomP refuses an update with any other name at the top.
+	const known = readFileSync(join(import.meta.dir, "files.txt"), "utf8").split("\n");
+	const odd = readdirSync(folder, { withFileTypes: true }).map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).filter((name) => !known.includes(name));
+	if (odd.length) throw Error(`Add ${odd.join(", ")} to packaging/windows/files.txt. A RomP without that line refuses this update: see docs/releasing.md`);
 
 	const file = `${name}.zip`;
 	const path = join(out, file);
@@ -70,7 +75,7 @@ async function build() {
 	const packed: Packed = { commit, version, notes, file, size: statSync(path).size, sha256: sha256(path) };
 	writeFileSync(`${path}.sha256`, `${packed.sha256}  ${file}\n`);
 	writeFileSync(manifest, `${JSON.stringify(packed, null, 2)}\n`);
-	console.log(`Packed ${path}\n${packed.size} bytes, SHA-256 ${packed.sha256}\nNothing was uploaded. Try the ZIP, then run this again with --publish.`);
+	console.log(`Packed ${path}\n${packed.size} bytes, SHA-256 ${packed.sha256}\nNothing was uploaded. Try the ZIP, then run this again with --publish ${packed.sha256}`);
 }
 
 async function addRuntime(folder: string) {
@@ -135,7 +140,16 @@ function zip(folder: string, top: string): Buffer {
 	return Buffer.concat([...body, directory, end]);
 }
 
-async function publish() {
+/** Whether a branch on the server has `commit`. The local copy of its branches can be out of date. */
+async function isPublic(commit: string) {
+	const heads = (await $`git ls-remote --heads origin`.cwd(root).text()).split("\n").map((line) => line.split("\t")[0]!).filter(Boolean);
+	for (const head of heads) {
+		if ((await $`git merge-base --is-ancestor ${commit} ${head}`.cwd(root).quiet().nothrow()).exitCode === 0) return true;
+	}
+	return false;
+}
+
+async function publish(tested: string) {
 	const url = process.env.RELEASE_URL?.replace(/\/$/, "");
 	const token = process.env.RELEASE_TOKEN?.trim();
 	if (!url || !/^(https:|http:\/\/localhost[:/])/.test(url) || !token) throw Error("Set RELEASE_URL to the https address that takes uploads and RELEASE_TOKEN to a publishing token");
@@ -144,9 +158,9 @@ async function publish() {
 	const path = join(out, basename(packed.file));
 	if (packed.commit !== commit || packed.version !== version) throw Error("The files in dist/windows are from another commit. Build again");
 	if (statSync(path).size !== packed.size || sha256(path) !== packed.sha256) throw Error(`${packed.file} changed since it was built. Build again`);
+	if (packed.sha256 !== tested) throw Error(`${packed.file} is not the ZIP you tested: its SHA-256 is ${packed.sha256}`);
 	// The license promises everyone who gets the program its source.
-	const pushed = await $`git branch -r --contains ${commit}`.cwd(root).text();
-	if (!pushed.trim()) throw Error("Push this commit first, so its source is public before the program is");
+	if (!(await isPublic(commit))) throw Error("Push this commit first, so its source is public before the program is");
 
 	const headers = { Authorization: `Bearer ${token}` };
 	const newest = await fetch(`${url}/stable/release.json`, { headers, redirect: "error" });
@@ -155,9 +169,19 @@ async function publish() {
 		if (Bun.semver.order(last, version) >= 0) throw Error(`${last} is already out. Raise the version in Cargo.toml first`);
 	} else if (newest.status !== 204) throw Error(`The release server answered ${newest.status}. For a first release, create the app: see docs/releasing.md`);
 
+	// The server would replace a version that is out without a word.
+	const refuseTaken = async () => {
+		const app = await fetch(`${url}/app`, { headers, redirect: "error" });
+		if (!app.ok) throw Error(`Asking which versions are out: HTTP ${app.status}`);
+		const { releases } = (await app.json()) as { releases: { version: string }[] };
+		if (releases.some((r) => r.version === version)) throw Error(`${version} is already on the server. Raise the version in Cargo.toml first`);
+	};
+	await refuseTaken();
+
 	// The file goes up first and the record last, so the feed never names a file that isn't there.
 	const put = await fetch(`${url}/${packed.file}`, { method: "PUT", headers, redirect: "error", body: Bun.file(path) });
 	if (!put.ok) throw Error(`Uploading ${packed.file}: HTTP ${put.status}`);
+	await refuseTaken();
 	const record = await fetch(`${url}/releases`, {
 		method: "POST",
 		headers: { ...headers, "Content-Type": "application/json" },

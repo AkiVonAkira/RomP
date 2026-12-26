@@ -649,6 +649,27 @@ fn neon_4_another_window_cannot_switch_or_delete_a_live_port() {
 }
 
 #[test]
+fn a_port_romp_lost_track_of_keeps_its_save_locked_until_romp_quits() {
+    let (c, ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (ann, root) = port(&c);
+    let lock = saves::begin_play(&mut c.shared.store.lock().unwrap(), &ann).unwrap();
+    write_at(&root.join("Save/progress"), b"half", SystemTime::now());
+    *c.outside_saves.borrow_mut() = Some(ann.clone());
+    *c.playing.borrow_mut() = c.current_game();
+    c.external_lost("Port", lock);
+    assert!(c.playing.borrow().is_none(), "other games can be played");
+    assert!(ui.get_game_status().contains("can't tell whether Port"));
+    assert!(!ann.sram_path().exists(), "the save was packed");
+    assert!(ann.dir.join(".romp-playing").exists());
+    let store = c.sync_store();
+    assert!(saves::settle_last_play(&store, &ann).is_err());
+    c.lost_ports.borrow_mut().clear();
+    saves::settle_last_play(&store, &ann).unwrap();
+    assert!(!ann.dir.join(".romp-playing").exists());
+}
+
+#[test]
 fn neon_4_no_sign_out_during_port_play() {
     let (c, ui, _dir) = controller();
     pair(&c, Some(user(1, "Ann")));

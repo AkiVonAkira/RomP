@@ -8,6 +8,11 @@ const FEED: &str = "https://releases.kayzel.com/romp";
 /// Not `updates`, where RomP up to 0.25.1-private.2 kept the upstream release it last saw.
 pub const STATE_KEY: &str = "own_updates";
 const CHECK_EVERY: i64 = 24 * 60 * 60;
+/// How long the feed's whole answer may take, and how large it may be: it is a few kilobytes.
+const FEED_TIME: Duration = Duration::from_secs(20);
+const MAX_FEED: usize = 1 << 20;
+/// The largest file RomP downloads as an update, whatever the feed says. Releases are about 50 MB.
+const MAX_FILE: u64 = 512 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Platform {
@@ -220,6 +225,9 @@ fn release_from(record: Record, feed: &str, platform: Platform) -> Result<Option
     if !hex || found.size == 0 {
         return Err(format!("{file} has no checksum or size"));
     }
+    if found.size > MAX_FILE {
+        return Err(format!("{file} is said to be {} bytes", found.size));
+    }
     Ok(Some(Release {
         version,
         notes: record.notes,
@@ -238,10 +246,19 @@ pub enum Problem {
 
 /// Asks the feed for the newest release. `None` when it has none for this computer.
 pub async fn latest(feed: &str, platform: Platform) -> Result<Option<Release>, Problem> {
+    latest_within(FEED_TIME, feed, platform).await
+}
+
+async fn latest_within(
+    time: Duration,
+    feed: &str,
+    platform: Platform,
+) -> Result<Option<Release>, Problem> {
     let unreachable = |e: reqwest::Error| Problem::Unreachable(e.to_string());
-    let response = client(feed)
+    let mut response = client(feed)
         .map_err(unreachable)?
         .get(format!("{feed}/stable/release.json"))
+        .timeout(time)
         .send()
         .await
         .map_err(unreachable)?;
@@ -250,7 +267,13 @@ pub async fn latest(feed: &str, platform: Platform) -> Result<Option<Release>, P
         204 | 404 => return Ok(None),
         other => return Err(Problem::Unreachable(format!("HTTP {other}"))),
     }
-    let body = response.bytes().await.map_err(unreachable)?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
+        if body.len() + chunk.len() > MAX_FEED {
+            return Err(Problem::Unreadable("the answer is too large".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
     if body.trim_ascii().is_empty() {
         return Ok(None);
     }
@@ -621,6 +644,44 @@ mod tests {
         assert!(matches!(answer(down).await.1, Err(Problem::Unreachable(_))));
         let gone = latest("http://localhost:9", Platform::Windows).await;
         assert!(matches!(gone, Err(Problem::Unreachable(_))));
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_never_ends_is_given_up_on() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let feed = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+            for _ in 0..100 {
+                if stream.write_all(b" ").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let began = std::time::Instant::now();
+        let found = latest_within(Duration::from_millis(300), &feed, Platform::Windows).await;
+        assert!(matches!(found, Err(Problem::Unreachable(_))), "{found:?}");
+        assert!(began.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn a_feed_or_a_file_that_is_too_large_is_refused() {
+        let text = record("http://localhost", NEXT).to_string();
+        let long = format!("{text}{}", " ".repeat(MAX_FEED));
+        let long = ResponseTemplate::new(200).set_body_string(long);
+        let too_large = Problem::Unreadable("the answer is too large".into());
+        assert_eq!(answer(long).await.1, Err(too_large));
+        for (size, taken) in [(MAX_FILE, true), (MAX_FILE + 1, false)] {
+            let mut record = record(FEED, NEXT);
+            record["artifacts"][0]["size"] = size.into();
+            let record = serde_json::from_value(record).unwrap();
+            let found = release_from(record, FEED, Platform::Windows);
+            assert_eq!(found.is_ok(), taken, "{size}");
+        }
     }
 
     #[tokio::test]

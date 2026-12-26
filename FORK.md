@@ -39,16 +39,20 @@ Paths without a folder are in `crates/romp-app/src/`. Each row names the tests t
 | The sign-in goes only to the RomM server, below its path. An address without a scheme means HTTPS. | `romm/client.rs` | `the_sign_in_goes_to_the_server_alone`, `the_sign_in_stays_under_the_path_romm_is_at`, `an_address_without_a_scheme_means_https_only` |
 | Switch games play in Lichii. Other games play in runners from `runners.toml` or as native ports ([docs/runners.md](docs/runners.md)). | `lichii.rs`, `runners.rs`, `app/outside.rs` | `runners_toml_maps_platforms_to_programs`, `a_port_starts_from_its_manifest_and_syncs_its_own_saves`, `a_port_can_never_reach_outside_its_folder`, `settings_are_seeded_once_and_the_players_stay` |
 | A port's saves change with the player, and its files stay locked while it plays. | `saves/port.rs`: `PortLock`, `prepare_port` | `neon_4_another_window_cannot_switch_or_delete_a_live_port`, `port_download_owner_then_guest`, `revision_port_switch_packs_before_sync_and_removes_absent_entries` |
-| A port is over when its whole process tree is. An emulator is over when its own process is, whatever it leaves running. | `external.rs`: `launch_tree` for ports, `launch` for emulators | `launch_waits_for_child_after_parent_exits`, `emulator_launch_does_not_wait_for_outliving_child`, `launch_does_not_hang_when_detached_grandchild_keeps_stderr` |
+| A port is over when its whole process tree is. When Windows can't put it in a job, it does not start. When the system stops saying what runs, the save stays locked and unsynced until RomP restarts, and the page says so. An emulator is over when its own process is, whatever it leaves running. | `external.rs`: `launch_tree` and `wait_for_all` for ports, `launch` for emulators; `external_lost` in `app/game.rs` | `a_program_is_not_over_while_the_system_cannot_say`, `a_port_romp_lost_track_of_keeps_its_save_locked_until_romp_quits`, `a_port_that_cannot_be_put_in_a_job_does_not_run` (Windows only), `launch_waits_for_child_after_parent_exits`, `emulator_launch_does_not_wait_for_outliving_child`, `launch_does_not_hang_when_detached_grandchild_keeps_stderr` |
 | Buttons wrap in narrow windows, hints are readable in the light theme, and a withdrawn install does not hide the next one. | `ui/app.slint`, `app/installs.rs` | `game_actions_wrap_above_the_status`, `light_theme_hints_have_light_ink_on_the_dark_bar`, `withdrawn_cards_follow_the_queue`, `withdrawing_a_queued_install_keeps_the_previous_result` |
+
+Limit: on Linux and macOS a port's process tree is its process group. A child that starts its own group or session (`setsid`, a daemon) is not waited for, and its later writes to the save are not synced. Windows has no such gap, because a job holds every child.
 
 ### Updates and builds
 
 | What must stay | Where | Tests |
 | --- | --- | --- |
 | Updates and their notes come from `https://releases.kayzel.com/romp`, and RomP never asks upstream's release page. Versions sort by upstream version, then build, and only a `-kayzel.` version is an update. | `updates.rs`: `FEED`, `newer`, `latest`; `app/updates.rs`; `whats_new.rs` | `updates_come_from_this_forks_https_feed`, `versions_sort_by_upstream_then_build`, `an_upstream_release_is_never_an_update`, `this_build_is_one_of_the_forks_versions`, `this_versions_notes_are_in_the_changelog_it_was_built_with` |
-| Size and SHA-256 are checked before anything is replaced. The old version comes back if the new one does not open. A failed check is silent at the start and one line on Check now. | `self_update.rs`: `download`, `swap`, `recover`, `hand_over`; `main.rs` | `a_changed_short_long_or_failed_download_leaves_nothing`, `an_update_cut_short_at_any_step_is_undone`, `a_new_version_that_stops_before_it_opens_gives_way_to_the_old_one`, `check_now_says_one_line_and_starting_says_nothing` |
-| One script builds the Windows ZIP and publishes it only with `--publish`. | `packaging/windows/release.ts`, [docs/releasing.md](docs/releasing.md) | None. Run its build (last check below). |
+| A download is checked by size and SHA-256, and by the names, number and size of the files in it, before anything is replaced. | `updates.rs`: `MAX_FEED`, `MAX_FILE`; `self_update.rs`: `download`, `prepare`, `unpack`; `packaging/windows/files.txt` | `a_changed_short_long_or_failed_download_leaves_nothing`, `a_feed_or_a_file_that_is_too_large_is_refused`, `an_answer_that_never_ends_is_given_up_on`, `a_zip_with_a_name_that_is_not_romps_is_refused_whole`, `a_zip_that_unpacks_to_too_much_is_refused` |
+| `romp.exe` and its libraries are there at every step of an update. The old version comes back if the new one does not open or is another version than the feed said. | `self_update.rs`: `swap`, `roll_back`, `recover`, `hand_over`, `finish`; `finish_update` and `under_way` in `main.rs` | `a_kill_at_any_step_leaves_a_romp_that_starts_and_settles_the_update`, `a_new_version_that_stops_before_it_opens_gives_way_to_the_old_one`, `a_new_version_that_is_another_one_gives_way_to_the_old_one`, `a_second_window_leaves_an_update_that_is_under_way_alone` |
+| A failed update check is silent at the start and one line on Check now. | `app/updates.rs` | `check_now_says_one_line_and_starting_says_nothing` |
+| One script builds the Windows ZIP. It publishes only the ZIP whose hash follows `--publish`. | `packaging/windows/release.ts`, [docs/releasing.md](docs/releasing.md) | None. Run its build (last check below). |
 | The Windows build works from Linux with MinGW. | `[target.x86_64-pc-windows-gnu]` in `.cargo/config.toml` | None. The same build fails to link without it. |
 | The AppImage carries no upstream update address, and no message tells anyone to run `brew upgrade`. | `Makefile`, `.github/workflows/build.yml`, `app/updates.rs` | None. `git grep -nE 'gh-releases-zsync\|brew upgrade romp' -- Makefile .github '*.rs' '*.slint'` finds nothing. |
 
@@ -61,7 +65,7 @@ Checked against upstream up to `5fbaab1`.
 | `22d0e6b`, `5fbaab1`: `SramLayout` knows the GBA sizes, short Genesis Plus GX saves and empty PicoDrive saves | **Upstream** decides which sizes load and which bytes are written, because it knows the cores' real layouts and ours only compares lengths. Keep its tests. Its files must still be written by our `save_file::write` on the writer thread, or a crash can leave half a save. |
 | `3022c25`: a save of any other size stops the game from starting | **Ours.** The game starts, the save is backed up before the first write over it, and the page says so. Nothing is lost and the player is not locked out. A save that cannot be read at all stops the start in both. |
 | `3022c25`: when save memory appears after the start and there is a save already, it is neither loaded nor written | **Ours.** The save is loaded when the memory appears and written after that. Upstream's way loses what was played. |
-| `3339619`, `16cdaab`: a second RomP hands its game to the first and exits | **Both.** In `main.rs`, drop the instance guard before `self_update::hand_over`. The old process waits there for the new one, so a guard it still holds makes the new one exit and the update is undone. `Args` needs upstream's link and our `update_failed`. Quitting must still wait as `may_quit` says. |
+| `3339619`, `16cdaab`: a second RomP hands its game to the first and exits | **Both.** In `main.rs`, drop the instance guard before `self_update::hand_over`, and handle `finish_update` before claiming it. The old process, or its copy on Windows, waits there for the new one, so a guard it still holds makes the new one exit and the update is undone. `Args` needs upstream's link and our `update_failed`. Quitting must still wait as `may_quit` says. |
 | Anything in `updates.rs`, `self_update.rs` or the update messages | **Ours.** Upstream's would replace this fork with the original. |
 | `version` in `Cargo.toml` | **Ours**, by the rule under Release. Take upstream's part of the number. |
 
@@ -86,9 +90,12 @@ Known flakes: none. A failed test is a failure until the same test fails on the 
 **Publish.** After the checks, on a pushed commit with nothing uncommitted. `RELEASE_URL` and `RELEASE_TOKEN` must be set; [docs/releasing.md](docs/releasing.md) says what they are.
 
 ```sh
-bun packaging/windows/release.ts            # builds, uploads nothing
-bun packaging/windows/release.ts --publish  # uploads that same build
+bun packaging/windows/release.ts --publish <SHA-256 of the ZIP from check 7>
 ```
+
+This builds nothing. It uploads the ZIP in `dist/windows` when that is its hash, and refuses any other. Do not run check 6 again after check 7: another build is another ZIP, which nobody tried.
+
+The ZIP and the hash RomP checks it against come from the same server, so the hash shows a damaged download, not a server or a token in the wrong hands. The ZIP is not signed.
 
 **Read it back.** `version` must be the new one, and `sha256` the one in `dist/windows/*.sha256`:
 
@@ -96,9 +103,9 @@ bun packaging/windows/release.ts --publish  # uploads that same build
 curl -fsS https://releases.kayzel.com/romp/stable/release.json
 ```
 
-A 404 means that nothing is published.
+A 204 means that nothing is published, a 404 that the app is not on the server.
 
-**Take a bad release back.** This needs the publishing token. The feed then names the newest release that is left, or answers 404 when there is none. Read it back after:
+**Take a bad release back.** This needs the publishing token. The feed then names the newest release that is left, or answers 204 when there is none. Read it back after:
 
 ```sh
 curl -fsS -X DELETE -H "Authorization: Bearer $RELEASE_TOKEN" "$RELEASE_URL/releases/stable/0.25.1-kayzel.4"

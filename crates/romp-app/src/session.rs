@@ -59,6 +59,8 @@ pub enum Ending {
     CutShort,
     /// It hung and had to be stopped before it had saved.
     Hung,
+    /// Part of it may still run and write its save.
+    Unknown,
 }
 
 impl Ending {
@@ -84,7 +86,7 @@ impl Ending {
         match self {
             Ending::Done => true,
             Ending::CutShort => game.folder.is_none() && game.save_file == crate::saves::SRAM_FILE,
-            Ending::Hung => false,
+            Ending::Hung | Ending::Unknown => false,
         }
     }
 }

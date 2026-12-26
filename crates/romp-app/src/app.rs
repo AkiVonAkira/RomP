@@ -167,6 +167,8 @@ struct Controller {
     pending_launch: RefCell<Option<save_sync::PendingLaunch>>,
     /// The saves of the game running outside RomP, synced when it closes.
     outside_saves: RefCell<Option<crate::saves::GameSaves>>,
+    /// The locks of ports that may still run although RomP lost track of them.
+    lost_ports: RefCell<Vec<crate::accounts::Lock>>,
     /// The game and another emulator's save its page offers to use.
     other_save: RefCell<Option<(i64, crate::saves::OtherSave)>>,
     /// The game whose history its page shows, with the rows.
@@ -249,7 +251,7 @@ struct Controller {
     update_install: Option<crate::self_update::Install>,
     update_working: Cell<bool>,
     update_failed: RefCell<Option<String>>,
-    restart_into: RefCell<Option<crate::self_update::Installed>>,
+    restart_into: RefCell<Option<crate::self_update::Ready>>,
 }
 
 thread_local! {
@@ -285,8 +287,8 @@ fn open_store() -> rusqlite::Result<Store> {
 const OPEN_FOR: Duration = Duration::from_secs(2);
 
 /// Runs RomP until it quits, returning the updated RomP to start when it quit to update.
-/// `update_failed` is the newer version that just gave way to this one.
-pub fn run(update_failed: Option<String>) -> anyhow::Result<Option<crate::self_update::Installed>> {
+/// `update_failed` is the newer version whose update was just undone.
+pub fn run(update_failed: Option<String>) -> anyhow::Result<Option<crate::self_update::Ready>> {
     crate::vulkan::start_probe();
     let sign_ins = SignIns::new(WithFileFallback::new(
         Keychain,
@@ -359,6 +361,7 @@ fn new_controller(
         download_fraction: Cell::new(0.0),
         pending_launch: RefCell::new(None),
         outside_saves: RefCell::new(None),
+        lost_ports: RefCell::default(),
         other_save: RefCell::new(None),
         history: RefCell::new(None),
         history_generation: Cell::new(0),
@@ -437,7 +440,7 @@ fn run_window(
     controller: Rc<Controller>,
     placement: Option<Placement>,
     update_failed: Option<String>,
-) -> anyhow::Result<Option<crate::self_update::Installed>> {
+) -> anyhow::Result<Option<crate::self_update::Ready>> {
     ui.set_rows(ModelRc::from(controller.library.borrow().rows.clone()));
     CONTROLLER.with(|c| *c.borrow_mut() = Some(controller.clone()));
     controller.wire(&ui);

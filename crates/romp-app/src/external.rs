@@ -448,6 +448,48 @@ impl Running {
     }
 }
 
+/// What is known once a program RomP started is gone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// All of it has ended, the program itself with this code.
+    Over(Option<i32>),
+    /// The system can't say whether a part of it still runs.
+    Unknown,
+}
+
+/// How many times in a row the system may fail to say what still runs.
+const ASK_AGAIN: u32 = 50;
+
+/// Waits for `child` and then for all it started, which `running` tells of.
+fn wait_for_all(
+    child: &mut std::process::Child,
+    every: Duration,
+    mut running: impl FnMut() -> std::io::Result<bool>,
+) -> Ended {
+    let code = match child.wait() {
+        Ok(status) => status.code(),
+        Err(e) => {
+            tracing::error!("waiting for a program: {e}");
+            return Ended::Unknown;
+        }
+    };
+    let mut failed = 0;
+    loop {
+        match running() {
+            Ok(false) => return Ended::Over(code),
+            Ok(true) => failed = 0,
+            Err(e) => {
+                failed += 1;
+                if failed == ASK_AGAIN {
+                    tracing::error!("asking what a program left running: {e}");
+                    return Ended::Unknown;
+                }
+            }
+        }
+        std::thread::sleep(every);
+    }
+}
+
 const STDERR_DRAIN: Duration = Duration::from_millis(200);
 
 type StderrState = std::sync::Arc<(
@@ -501,15 +543,18 @@ mod tree {
     }
 
     impl Tree {
-        pub(super) fn wait(self, child: &mut Child) -> Option<i32> {
-            let code = child.wait().ok().and_then(|status| status.code());
-            while self.0 > 1
-                && (unsafe { libc::kill(-self.0, 0) } == 0
-                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
-            {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            code
+        pub(super) fn wait(self, child: &mut Child) -> super::Ended {
+            super::wait_for_all(child, Duration::from_millis(20), || {
+                if unsafe { libc::kill(-self.0, 0) } == 0 {
+                    return Ok(true);
+                }
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EPERM) => Ok(true),
+                    Some(libc::ESRCH) => Ok(false),
+                    _ => Err(e),
+                }
+            })
         }
     }
 }
@@ -532,7 +577,7 @@ mod tree {
         OpenThread, ResumeThread, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
     };
 
-    struct Handle(HANDLE);
+    pub(super) struct Handle(pub(super) HANDLE);
     impl Drop for Handle {
         fn drop(&mut self) {
             unsafe { CloseHandle(self.0) };
@@ -541,46 +586,43 @@ mod tree {
     // SAFETY: Win32 job handles can be queried and closed from any thread.
     unsafe impl Send for Handle {}
 
-    pub(super) struct Tree(Option<Handle>);
+    pub(super) struct Tree(Handle);
 
     pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-        let job = (!job.is_null()).then_some(Handle(job));
-        if job.is_some() {
-            command.creation_flags(CREATE_SUSPENDED);
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
         }
+        spawn_in(command, Handle(job))
+    }
+
+    /// Starts `command` inside `job`, or not at all: without it, RomP couldn't tell when the
+    /// save is no longer written. It is suspended until it is in the job.
+    pub(super) fn spawn_in(command: &mut Command, job: Handle) -> io::Result<(Child, Tree)> {
+        command.creation_flags(CREATE_SUSPENDED);
         let mut child = command.spawn()?;
-        let Some(job) = job else {
-            return Ok((child, Tree(None)));
-        };
         let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
-        if let Err(e) = resume_process(child.id()) {
+        let ready = match assigned {
+            0 => Err(io::Error::last_os_error()),
+            _ => resume_process(child.id()),
+        };
+        if let Err(e) = ready {
             let _ = child.kill();
             let _ = child.wait();
             return Err(e);
         }
-        if assigned == 0 {
-            tracing::warn!(
-                "could not track launched process tree: {}",
-                io::Error::last_os_error()
-            );
-        }
-        Ok((child, Tree((assigned != 0).then_some(job))))
+        Ok((child, Tree(job)))
     }
 
     impl Tree {
-        pub(super) fn wait(self, child: &mut Child) -> Option<i32> {
-            let code = child.wait().ok().and_then(|status| status.code());
-            if let Some(job) = self.0 {
-                while active_processes(job.0) > 0 {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-            code
+        pub(super) fn wait(self, child: &mut Child) -> super::Ended {
+            super::wait_for_all(child, Duration::from_millis(100), || {
+                active_processes(self.0 .0).map(|n| n > 0)
+            })
         }
     }
 
-    fn active_processes(job: HANDLE) -> u32 {
+    pub(super) fn active_processes(job: HANDLE) -> io::Result<u32> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         let ok = unsafe {
             QueryInformationJobObject(
@@ -591,10 +633,9 @@ mod tree {
                 std::ptr::null_mut(),
             )
         };
-        if ok == 0 {
-            0
-        } else {
-            info.ActiveProcesses
+        match ok {
+            0 => Err(io::Error::last_os_error()),
+            _ => Ok(info.ActiveProcesses),
         }
     }
 
@@ -633,14 +674,17 @@ pub fn launch(
     label: &str,
     on_exit: impl FnOnce(Option<i32>, Vec<String>) + Send + 'static,
 ) -> std::io::Result<Running> {
-    launch_inner(command, label, false, on_exit)
+    launch_inner(command, label, false, |ended, log| match ended {
+        Ended::Over(code) => on_exit(code, log),
+        Ended::Unknown => on_exit(None, log),
+    })
 }
 
 /// Starts a port and waits for its whole process tree before calling `on_exit`.
 pub fn launch_tree(
     command: std::process::Command,
     label: &str,
-    on_exit: impl FnOnce(Option<i32>, Vec<String>) + Send + 'static,
+    on_exit: impl FnOnce(Ended, Vec<String>) + Send + 'static,
 ) -> std::io::Result<Running> {
     launch_inner(command, label, true, on_exit)
 }
@@ -649,7 +693,7 @@ fn launch_inner(
     mut command: std::process::Command,
     label: &str,
     wait_for_tree: bool,
-    on_exit: impl FnOnce(Option<i32>, Vec<String>) + Send + 'static,
+    on_exit: impl FnOnce(Ended, Vec<String>) + Send + 'static,
 ) -> std::io::Result<Running> {
     let label = label.to_string();
     command
@@ -664,12 +708,12 @@ fn launch_inner(
     };
     let stderr = spawn_stderr_reader(child.stderr.take().expect("stderr is piped"), label);
     let waiter = std::thread::spawn(move || {
-        let code = match tree {
+        let ended = match tree {
             Some(tree) => tree.wait(&mut child),
-            None => child.wait().ok().and_then(|status| status.code()),
+            None => wait_for_all(&mut child, Duration::ZERO, || Ok(false)),
         };
         let tail = take_stderr_tail(&stderr);
-        on_exit(code, tail);
+        on_exit(ended, tail);
     });
     Ok(Running {
         waiter: Some(waiter),
@@ -953,9 +997,43 @@ mod tests {
             let _ = tx.send((code, done.is_file()));
         })
         .unwrap();
-        let (code, wrote) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(code, Some(0));
+        let (ended, wrote) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(ended, Ended::Over(Some(0)));
         assert!(wrote, "on_exit fired before the launched child finished");
+    }
+
+    fn quick() -> std::process::Child {
+        let shell = if cfg!(windows) { "cmd" } else { "sh" };
+        let flag = if cfg!(windows) { "/c" } else { "-c" };
+        let mut command = std::process::Command::new(shell);
+        command.args([flag, "exit 3"]).spawn().unwrap()
+    }
+
+    #[test]
+    fn a_program_is_not_over_while_the_system_cannot_say() {
+        let failed = || Err(std::io::Error::other("no answer"));
+        let ended = wait_for_all(&mut quick(), Duration::ZERO, failed);
+        assert_eq!(ended, Ended::Unknown);
+        let mut answers = [failed(), Ok(true), failed(), Ok(false)].into_iter();
+        let ended = wait_for_all(&mut quick(), Duration::ZERO, || answers.next().unwrap());
+        assert_eq!(ended, Ended::Over(Some(3)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_port_that_cannot_be_put_in_a_job_does_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let mut command = std::process::Command::new("cmd");
+        command.args(["/c", "mkdir"]).arg(&ran);
+        let no_job = tree::Handle(std::ptr::null_mut());
+        assert!(tree::spawn_in(&mut command, no_job).is_err());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!ran.exists());
+        assert!(tree::active_processes(std::ptr::dangling_mut()).is_err());
+        let (mut child, tree) = tree::spawn(&mut command).unwrap();
+        assert_eq!(tree.wait(&mut child), Ended::Over(Some(0)));
+        assert!(ran.exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -1010,8 +1088,8 @@ mod tests {
                 unsafe { libc::kill(pid, libc::SIGKILL) };
             }
         }
-        let (code, log) = result.expect("on_exit hung on detached grandchild holding stderr");
-        assert_eq!(code, Some(0));
+        let (ended, log) = result.expect("on_exit hung on detached grandchild holding stderr");
+        assert_eq!(ended, Ended::Over(Some(0)));
         assert!(log.iter().any(|l| l.contains("parent-err")), "{log:?}");
     }
 }

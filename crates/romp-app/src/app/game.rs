@@ -1581,6 +1581,17 @@ impl Controller {
         }
     }
 
+    /// A port is gone, and RomP can't tell whether something it started still writes its save. The
+    /// lock stays until RomP quits, so nothing touches the save meanwhile.
+    pub(super) fn external_lost(&self, name: &str, port: Option<crate::accounts::Lock>) {
+        self.lost_ports.borrow_mut().extend(port);
+        let said = tr!(
+            "RomP can't tell whether {name} has closed, so its save wasn't synced. Close it, then restart RomP.",
+            name
+        );
+        self.game_closed(None, None, false, Ending::Unknown, Some(said));
+    }
+
     fn refresh_version_controls(&self, id: i64) {
         let versions = self.shared.store.lock().unwrap().versions(id);
         let index = versions.iter().position(|v| v.id == id).unwrap_or(0);

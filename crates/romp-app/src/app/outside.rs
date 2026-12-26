@@ -4,7 +4,7 @@ use super::game::{downloaded_path, fetching_status};
 use super::save_sync::{outside_saves_for, sync_before_play, Launch, Start};
 use super::{with_controller, Controller};
 use crate::bios;
-use crate::external::Spawn;
+use crate::external::{Ended, Spawn};
 use crate::lichii;
 use crate::paths;
 use crate::play;
@@ -270,10 +270,19 @@ impl Controller {
             };
         }
         let name = start.name.clone();
-        let on_exit = move |code: Option<i32>, log: Vec<String>| {
-            drop(port);
+        let on_exit = move |ended: Ended, log: Vec<String>| {
+            let port = match ended {
+                Ended::Over(_) => {
+                    drop(port);
+                    None
+                }
+                Ended::Unknown => port,
+            };
             let _ = slint::invoke_from_event_loop(move || {
-                with_controller(|c| c.external_closed(&name, code, log));
+                with_controller(|c| match ended {
+                    Ended::Over(code) => c.external_closed(&name, code, log),
+                    Ended::Unknown => c.external_lost(&name, port),
+                });
             });
         };
         let is_port = start
@@ -284,7 +293,9 @@ impl Controller {
         let launched = if is_port {
             crate::external::launch_tree(start.spawn.command(), &start.name, on_exit)
         } else {
-            crate::external::launch(start.spawn.command(), &start.name, on_exit)
+            crate::external::launch(start.spawn.command(), &start.name, |code, log| {
+                on_exit(Ended::Over(code), log);
+            })
         };
         match launched {
             Ok(running) => {

@@ -249,6 +249,10 @@ msgid "macOS stopped PICO-8 from starting. Open PICO-8 once yourself, then try a
 msgstr ""
 
 #: crates/romp-app/src/app/game.rs
+msgid "RomP can't tell whether {name} has closed, so its save wasn't synced. Close it, then restart RomP."
+msgstr ""
+
+#: crates/romp-app/src/app/game.rs
 msgid "You're offline, so this version doesn't become your main one."
 msgstr ""
 
@@ -1136,7 +1140,7 @@ msgid "Couldn't update RomP: {e}"
 msgstr ""
 
 #: crates/romp-app/src/app/updates.rs
-msgid "RomP {0} didn't start, so you're back on RomP {1}."
+msgid "The update to RomP {0} didn't work, so you're still on RomP {1}."
 msgstr ""
 
 #: crates/romp-app/src/app/whats_new.rs
@@ -2558,11 +2562,15 @@ msgid "The update did not contain RomP"
 msgstr ""
 
 #: crates/romp-app/src/self_update.rs
-msgid "RomP's data is in a folder this update would replace. Move it first"
+msgid "The update has a file that isn't part of RomP: {name}"
 msgstr ""
 
 #: crates/romp-app/src/self_update.rs
-msgid "Could not put the update in place ({e})"
+msgid "it is larger than any RomP"
+msgstr ""
+
+#: crates/romp-app/src/self_update.rs
+msgid "RomP's data is in a folder this update would replace. Move it first"
 msgstr ""
 
 #: crates/romp-app/src/self_update.rs

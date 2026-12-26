@@ -789,6 +789,10 @@ impl Controller {
             ?ending,
             "the save is not synced, as it may be cut short"
         );
+        if ending == Ending::Unknown {
+            // The next start settles it as a play that was cut short.
+            return false;
+        }
         {
             let mut store = self.shared.store.lock().unwrap();
             if let Err(e) = saves::keep_cut_short(&mut store, game) {
