@@ -97,10 +97,8 @@ impl PortLock {
         if game.rom_id != self.id || dir(who) != game.dir || !root.is_dir() {
             return Err(io::Error::other("The game or sign-in changed."));
         }
-        let _held = hold();
         folder.check_paths()?;
         swap::recover(journal)?;
-        swap::recover(&game.dir)?;
         let marker = root.join(".romp-player");
         let last = match fs::read(&marker) {
             Ok(bytes) => {
@@ -119,6 +117,8 @@ impl PortLock {
             player: who.owner,
             ..who
         }));
+        let _held = hold(&[&game.dir, &previous]);
+        swap::recover(&game.dir)?;
         let fresh = matches!(action, PortAction::Download) && last.is_none();
         if !fresh && previous != game.dir {
             swap::recover(&previous)?;

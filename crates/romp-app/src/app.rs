@@ -21,7 +21,7 @@ mod test_ui;
 mod updates;
 mod whats_new;
 
-use crate::accounts::{Account, Intent, SignIn};
+use crate::accounts::{Account, SignIn};
 use crate::cores::Cores;
 use crate::covers::Covers;
 use crate::credentials::{FileSecrets, Keychain, SignIns, TokenStore, WithFileFallback};
@@ -486,9 +486,15 @@ fn run_window(
     slint::run_event_loop()?;
     controller.save_session();
     ui.hide()?;
-    controller.stop_running();
+    let wait = controller.stop_running();
     CONTROLLER.with(|c| c.borrow_mut().take());
-    Ok(controller.restart_into.take())
+    let restart = controller.restart_into.take();
+    drop(controller);
+    drop(ui);
+    if let Some(wait) = wait {
+        wait.wait();
+    }
+    Ok(restart)
 }
 
 impl Controller {
@@ -809,26 +815,10 @@ impl Controller {
         let Some(who) = self.account() else {
             return Ok(());
         };
-        let mut store = self.shared.store.lock().unwrap();
-        if store.account() != Some(who) {
-            return Err(std::io::Error::other("The sign-in changed."));
-        }
-        let intent = answer.map_or(Intent::Stored, |id| Intent::Local(id, &store));
-        let confirmed = who.identify(&paths::data_dir(), player, intent)?;
-        if confirmed.personal() != who.personal() {
-            return Err(std::io::Error::other(
-                "Another player owns this folder. Pair again.",
-            ));
-        }
-        if let Some(id) = answer {
-            crate::saves::confirm_game(&confirmed.saves(&paths::data_dir()).join(id.to_string()))?;
-        }
+        let sync = self.sync_store();
+        let confirmed = who.claim(&paths::data_dir(), server, player, answer, &sync)?;
         if confirmed != who {
-            store.set_account(server, confirmed);
             self.account.set(Some(confirmed));
-            if who.unconfirmed() && !confirmed.unconfirmed() {
-                crate::saves::queue_saves(&mut store, &confirmed.saves(&paths::data_dir()));
-            }
         }
         Ok(())
     }

@@ -85,13 +85,78 @@ impl SignIn {
         Self::stored(server).identify(data, player, Intent::Pair)
     }
 
-    pub fn identify(
-        mut self,
-        data: &Path,
-        player: Account,
-        intent: Intent<'_>,
-    ) -> io::Result<Self> {
+    pub fn identify(mut self, data: &Path, player: Account, intent: Intent) -> io::Result<Self> {
         let _guard = lock(data)?;
+        let owner = self.read_owner(data)?;
+        let may_claim = match intent {
+            Intent::Pair => {
+                !owner.damaged && !self.saves(data).try_exists()? && !paths::has_flat_saves(data)?
+            }
+            #[cfg(test)]
+            Intent::Stored => {
+                !owner.damaged && (self.player.is_none() || self.owner == Some(player))
+            }
+        };
+        self.player = Some(player);
+        self.owner = owner.known.or(may_claim.then_some(player));
+        owner.write(self.owner)?;
+        Ok(self)
+    }
+
+    pub fn claim(
+        self,
+        data: &Path,
+        server: &str,
+        player: Account,
+        answer: Option<i64>,
+        store: &crate::store::SyncStore,
+    ) -> io::Result<Self> {
+        // Lock order: data file lock (try_lock) -> store mutex -> saves mutex -> backup file lock.
+        let _guard = lock(data)?;
+        let owner = self.read_owner(data)?;
+        let still_active = || store.with(|s| s.account() == Some(self)).unwrap_or(false);
+        if !still_active() {
+            return Err(io::Error::other("The sign-in changed."));
+        }
+        let mut copied = Vec::new();
+        if let Some(id) = answer.filter(|_| owner.known.is_none()) {
+            crate::saves::before_claim(still_active, &data.join("saves"), None, &mut copied)?;
+            crate::saves::before_claim(still_active, &self.saves(data), Some(id), &mut copied)?;
+        }
+        let may_claim = answer.is_some()
+            || (!owner.damaged && (self.player.is_none() || self.owner == Some(player)));
+        let confirmed = Self {
+            player: Some(player),
+            owner: owner.known.or(may_claim.then_some(player)),
+            ..self
+        };
+        if confirmed.personal() != self.personal() {
+            return Err(io::Error::other(
+                "Another player owns this folder. Pair again.",
+            ));
+        }
+        store
+            .with(|store| -> io::Result<Self> {
+                if store.account() != Some(self) {
+                    return Err(io::Error::other("The sign-in changed."));
+                }
+                crate::saves::mark_claimed_folders(store, &copied)?;
+                owner.write(confirmed.owner)?;
+                if let Some(id) = answer {
+                    crate::saves::confirm_game(&confirmed.saves(data).join(id.to_string()))?;
+                }
+                if confirmed != self {
+                    store.set_account(server, confirmed);
+                    if self.unconfirmed() && !confirmed.unconfirmed() {
+                        crate::saves::queue_saves(store, &confirmed.saves(data));
+                    }
+                }
+                Ok(confirmed)
+            })
+            .map_err(|_| io::Error::other("The sign-in changed."))?
+    }
+
+    fn read_owner(self, data: &Path) -> io::Result<OwnerState> {
         let paths = self.copies(data);
         let copies = paths.each_ref().map(std::fs::read);
         let known = copies.iter().find_map(|r| {
@@ -109,43 +174,47 @@ impl SignIn {
             }
         }
         let damaged = known.is_none() && copies.iter().any(Result::is_ok);
-        let may_claim = match intent {
-            Intent::Pair => {
-                !damaged && !self.saves(data).try_exists()? && !paths::has_flat_saves(data)?
-            }
-            Intent::Stored => !damaged && (self.player.is_none() || self.owner == Some(player)),
-            Intent::Local(id, store) => {
-                if known.is_none() {
-                    crate::saves::before_claim(store, &data.join("saves"), None)?;
-                    crate::saves::before_claim(store, &self.saves(data), Some(id))?;
-                }
-                true
-            }
-        };
-        self.player = Some(player);
-        self.owner = known.or(may_claim.then_some(player));
-        if let Some(owner) = self.owner {
-            let hash = paths::fnv1a(&serde_json::to_vec(&owner)?);
-            let bytes = serde_json::to_vec(&(owner, hash))?;
-            for (path, copy) in paths.iter().zip(copies) {
-                if copy.as_deref().ok() != Some(&bytes) {
-                    if let Err(e) = crate::saves::replace_file(path, &bytes) {
-                        if known.is_none() {
-                            return Err(io::Error::other(format!("{}: {e}", path.display())));
-                        }
-                        tracing::warn!("repairing {}: {e}", path.display());
-                    }
-                }
-            }
-        }
-        Ok(self)
+        Ok(OwnerState {
+            paths,
+            copies,
+            known,
+            damaged,
+        })
     }
 }
 
-pub enum Intent<'a> {
+struct OwnerState {
+    paths: [PathBuf; 2],
+    copies: [io::Result<Vec<u8>>; 2],
+    known: Option<Account>,
+    damaged: bool,
+}
+
+impl OwnerState {
+    fn write(&self, owner: Option<Account>) -> io::Result<()> {
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+        let hash = paths::fnv1a(&serde_json::to_vec(&owner)?);
+        let bytes = serde_json::to_vec(&(owner, hash))?;
+        for (path, copy) in self.paths.iter().zip(&self.copies) {
+            if copy.as_deref().ok() != Some(&bytes) {
+                if let Err(e) = crate::saves::replace_file(path, &bytes) {
+                    if self.known.is_none() {
+                        return Err(io::Error::other(format!("{}: {e}", path.display())));
+                    }
+                    tracing::warn!("repairing {}: {e}", path.display());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub enum Intent {
     Pair,
+    #[cfg(test)]
     Stored,
-    Local(i64, &'a crate::store::Store),
 }
 
 pub(crate) struct Lock(std::fs::File);

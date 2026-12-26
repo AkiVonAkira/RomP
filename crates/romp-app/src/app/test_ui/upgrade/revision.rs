@@ -868,3 +868,132 @@ fn port_download_failed_move_preserves_the_original() {
     c.delete_game();
     assert_eq!(std::fs::read(root.join("Save/progress")).unwrap(), b"Ann");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn port_outlives_romp_helper() {
+    let Some(data) = std::env::var_os("ROMP_TEST_PORT_QUIT_DATA") else {
+        return;
+    };
+    let dir = PathBuf::from(&data).parent().unwrap().to_path_buf();
+    let (pid_file, allow, quitting) = (
+        dir.join("game.pid"),
+        dir.join("allow"),
+        dir.join("quitting"),
+    );
+    let (c, ui, _dir) = controller();
+    paths::TEST_DATA.set(Some(PathBuf::from(&data)));
+    pair(&c, Some(user(1, "Ann")));
+    let (game, root) = port(&c);
+    let mut spawn = crate::external::Spawn::new(Path::new("sh"));
+    spawn.args = vec![
+        "-c".into(),
+        format!(
+            "echo $$ > '{}'; while [ ! -f '{}' ]; do sleep 0.02; done; printf after > '{}/Save/progress'",
+            pid_file.display(),
+            allow.display(),
+            root.display(),
+        )
+        .into(),
+    ];
+    let detail = c.current_game().unwrap();
+    c.start_outside(
+        detail,
+        crate::app::outside::OutsideStart {
+            name: "port".into(),
+            spawn,
+            saves: Some(game),
+        },
+        None,
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(&pid_file)
+        .ok()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        assert!(Instant::now() < until, "game never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(c.may_quit(), "quitting while a port runs must not prompt");
+    std::fs::write(&quitting, b"quitting").unwrap();
+    let wait = c.stop_running();
+    drop(c);
+    drop(ui);
+    if let Some(wait) = wait {
+        wait.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn port_outlives_romp_keeps_lock_and_recovers_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let (pid_file, allow, quitting) = (
+        temp.path().join("game.pid"),
+        temp.path().join("allow"),
+        temp.path().join("quitting"),
+    );
+    let (c, _ui, _dir) = controller();
+    paths::TEST_DATA.set(Some(data.clone()));
+    pair(&c, Some(user(1, "Ann")));
+    let (ann, root) = port(&c);
+    offline_play(&c, &ann, &root);
+
+    let mut romp = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "app::test_ui::upgrade::revision::port_outlives_romp_helper",
+        ])
+        .env("ROMP_TEST_PORT_QUIT_DATA", &data)
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !quitting.is_file() {
+        assert!(Instant::now() < until, "romp helper never reached quit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let game_pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    let alive = unsafe { libc::kill(game_pid, 0) } == 0;
+    let lock_blocked = saves::prepare_port(
+        &c.shared.store.lock().unwrap(),
+        &ann,
+        saves::PortAction::Use,
+    )
+    .is_err();
+    std::fs::write(&allow, b"go").unwrap();
+    let status = romp.wait().unwrap();
+    if unsafe { libc::kill(game_pid, 0) } == 0 {
+        unsafe { libc::kill(game_pid, libc::SIGKILL) };
+    }
+
+    assert!(alive, "quitting RomP must not end the running port");
+    assert!(
+        lock_blocked,
+        "quitting RomP dropped the port lock while the game still ran"
+    );
+    assert!(status.success());
+    assert!(ann.dir.join(".romp-playing").is_file());
+    saves::settle_last_play(&c.sync_store(), &ann).unwrap();
+    assert!(!ann.dir.join(".romp-playing").exists());
+    let packed = ann
+        .folder
+        .as_ref()
+        .unwrap()
+        .read_zip(&std::fs::read(ann.sram_path()).unwrap())
+        .unwrap();
+    assert!(
+        packed.contains(&("Save/progress".into(), b"after".to_vec())),
+        "{packed:?}"
+    );
+    assert!(std::fs::read_dir(ann.dir.join("backup"))
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().join(&ann.save_file).is_file()));
+}

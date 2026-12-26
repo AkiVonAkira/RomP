@@ -903,6 +903,9 @@ impl Controller {
         let store = self.sync_store();
         let version = self.shared.store.lock().unwrap().get(&version_key(&game));
         let library_session = self.library_session.get();
+        let server = self.server();
+        let data = paths::data_dir();
+        let needs_claim = keep == Keep::Local && self.needs_answer(id);
         self.shared.rt.spawn(async move {
             let result = match &pending.conflict {
                 Conflict::Sram(question) => {
@@ -928,22 +931,44 @@ impl Controller {
                     .and_then(from_channel)
                 }
             };
-            library_session.on_ui(move |c| {
-                let result = result.and_then(|outcome| {
-                    if keep == Keep::Local
-                        && c.needs_answer(id)
+            let result = match result {
+                Ok(outcome)
+                    if needs_claim
                         && matches!(
                             outcome,
                             Synced::Sram(SramOutcome::Uploaded | SramOutcome::InSync)
-                        )
-                    {
-                        if let Some(player) = c.account().and_then(|who| who.player) {
-                            c.identify(&c.server(), player, Some(id))
-                                .map_err(|e| Error::Refused(e.to_string()))?;
-                            c.sync_pending_except(Some(id));
+                        ) =>
+                {
+                    let who = store.with(|s| s.account()).ok().flatten();
+                    if let Some((who, player)) = who.and_then(|w| Some((w, w.player?))) {
+                        let claim_store = store.clone();
+                        let claimed = tokio::task::spawn_blocking(move || {
+                            who.claim(&data, &server, player, Some(id), &claim_store)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
+                        match claimed {
+                            Ok(confirmed) => Ok((outcome, Some((who, confirmed)))),
+                            Err(e) => Err(Error::Refused(e.to_string())),
                         }
+                    } else {
+                        Ok((outcome, None))
                     }
-                    Ok(outcome)
+                }
+                Ok(outcome) => Ok((outcome, None)),
+                Err(e) => Err(e),
+            };
+            library_session.on_ui(move |c| {
+                let result = result.map(|(outcome, claimed)| {
+                    if let Some((before, confirmed)) =
+                        claimed.filter(|(b, _)| c.account() == Some(*b))
+                    {
+                        if confirmed != before {
+                            c.account.set(Some(confirmed));
+                        }
+                        c.sync_pending_except(Some(id));
+                    }
+                    outcome
                 });
                 c.answered(pending, result, store.told());
             });
@@ -1294,6 +1319,201 @@ mod tests {
             crate::accounts::SignIn::pair(&paths::data_dir(), &url, another)
                 .unwrap()
                 .personal()
+        );
+    }
+
+    struct ClearHook;
+    impl Drop for ClearHook {
+        fn drop(&mut self) {
+            saves::set_before_claim_hook(None);
+        }
+    }
+
+    fn unconfirmed_local_conflict() -> (
+        std::rc::Rc<Controller>,
+        crate::AppWindow,
+        tempfile::TempDir,
+        wiremock::MockServer,
+        String,
+        PathBuf,
+    ) {
+        use super::super::test_ui::{controller, signed_in_as_ada};
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let (c, ui, dir_guard) = controller();
+        let data = paths::data_dir();
+        let server = c.shared.rt.block_on(MockServer::start());
+        let url = format!("{}/", server.uri());
+        let dir = paths::server_saves_dir(&data, &url).join("1");
+        let numeric = data.join("saves/9");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&numeric).unwrap();
+        std::fs::write(dir.join("game.srm"), b"mine").unwrap();
+        std::fs::write(numeric.join("game.srm"), b"old numeric").unwrap();
+        signed_in_as_ada(&c, &url);
+        {
+            let store = c.shared.store.lock().unwrap();
+            store.set("scopes", "devices.write");
+            store.set("device_uuid", "dev");
+        }
+        c.channels.set(Some(false));
+        let remote = serde_json::json!({"id":4,"rom_id":1,"file_name":"First.srm","slot":"autosave",
+            "updated_at":"2020-01-01T00:00:00Z","content_hash":saves::content_hash(b"mine"),"emulator":"snes9x"});
+        c.shared.rt.block_on(async {
+            Mock::given(method("GET"))
+                .and(path("/api/saves"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/saves"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(remote))
+                .mount(&server)
+                .await;
+        });
+        c.open_game(1);
+        let detail = c.current_game().unwrap();
+        let game = c
+            .game_saves_for(&detail, crate::cores::core_for_platform("snes").unwrap())
+            .unwrap();
+        let client = c.client.borrow().clone().unwrap();
+        let SramOutcome::Conflict(q) = c
+            .shared
+            .rt
+            .block_on(saves::sync_sram(&client, &c.sync_store(), "dev", &game))
+            .unwrap()
+        else {
+            panic!("expected conflict");
+        };
+        let mut pending = pending_launch(&detail);
+        pending.conflict = Conflict::Sram(q);
+        c.show_conflict(pending);
+        (c, ui, dir_guard, server, url, numeric)
+    }
+
+    static CLAIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn keep_local_copies_numeric_saves_off_ui_thread_without_locking_store() {
+        use super::super::test_ui::drive;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let _serial = CLAIM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _clear = ClearHook;
+        let (c, _ui, _dir, _server, url, numeric) = unconfirmed_local_conflict();
+        let data = paths::data_dir();
+        let ui_thread = std::thread::current().id();
+        let flags = Arc::new([const { AtomicBool::new(false) }; 4]);
+        let store_ref = c.shared.store.clone();
+        let (hook_data, hook_url, flags_c) = (data.clone(), url.clone(), flags.clone());
+        saves::set_before_claim_hook(Some(Arc::new(move |copied| {
+            if !copied.starts_with(&hook_data) || flags_c[0].swap(true, Ordering::SeqCst) {
+                return;
+            }
+            flags_c[1].store(std::thread::current().id() != ui_thread, Ordering::SeqCst);
+            flags_c[2].store(store_ref.try_lock().is_ok(), Ordering::SeqCst);
+            let bo = crate::accounts::Account {
+                id: 2,
+                created_us: 1,
+            };
+            flags_c[3].store(
+                crate::accounts::SignIn::pair(&hook_data, &hook_url, bo).is_err(),
+                Ordering::SeqCst,
+            );
+        })));
+
+        c.keep_save(Keep::Local);
+        c.back_to_library();
+        drive(&c, |c| !c.preparing.get() && c.syncs.borrow().is_empty());
+
+        assert!(flags[0].load(Ordering::SeqCst), "before_claim did not run");
+        assert!(
+            flags[1].load(Ordering::SeqCst),
+            "before_claim ran on the UI thread"
+        );
+        assert!(
+            flags[2].load(Ordering::SeqCst),
+            "before_claim held the store lock while copying"
+        );
+        assert!(
+            flags[3].load(Ordering::SeqCst),
+            "another window paired while before_claim ran"
+        );
+        assert!(!c.sync_store().unconfirmed());
+        assert!(numeric.join("backup/before-pairing/game.srm").is_file());
+        assert!(saves::awaiting_answer(&numeric));
+    }
+
+    #[test]
+    fn sign_out_during_before_claim_aborts_claim_without_gap() {
+        use super::super::test_ui::drive;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc, Condvar, Mutex,
+        };
+        let _serial = CLAIM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _clear = ClearHook;
+        let (c, _ui, _dir, _server, url, numeric) = unconfirmed_local_conflict();
+        let data = paths::data_dir();
+        let ui_thread = std::thread::current().id();
+        let entered = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        struct OpenGate(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for OpenGate {
+            fn drop(&mut self) {
+                *self.0 .0.lock().unwrap() = true;
+                self.0 .1.notify_all();
+            }
+        }
+        let _open_gate = OpenGate(gate.clone());
+        let (hook_data, entered_c, gate_c) = (data.clone(), entered.clone(), gate.clone());
+        saves::set_before_claim_hook(Some(Arc::new(move |copied| {
+            if !copied.starts_with(&hook_data)
+                || std::thread::current().id() == ui_thread
+                || entered_c.swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+            let (lock, cv) = &*gate_c;
+            let _guard = cv.wait_while(lock.lock().unwrap(), |go| !*go).unwrap();
+        })));
+
+        c.keep_save(Keep::Local);
+        drive(&c, |c| entered.load(Ordering::SeqCst) || !c.preparing.get());
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "before_claim never ran off the UI thread"
+        );
+
+        c.sign_out();
+        let bo = crate::accounts::Account {
+            id: 2,
+            created_us: 1,
+        };
+        assert!(
+            crate::accounts::SignIn::pair(&data, &url, bo).is_err(),
+            "another sign-in paired while before_claim held the account lock"
+        );
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        drive(&c, |_| crate::accounts::lock(&data).is_ok());
+
+        let who = crate::accounts::SignIn::pair(&data, &url, bo).unwrap();
+        assert!(
+            who.unconfirmed(),
+            "aborted claim wrote save-owner after sign-out"
+        );
+        assert!(
+            !saves::awaiting_answer(&numeric),
+            "aborted claim left .romp-confirm behind"
         );
     }
 

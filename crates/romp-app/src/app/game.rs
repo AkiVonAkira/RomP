@@ -2228,20 +2228,34 @@ impl Controller {
     }
 
     /// Stops an emulator that is still running as RomP quits, and leaves its save for the next
-    /// start to sync.
-    pub(super) fn stop_running(&self) {
-        let Some(stopping) = self.running.take().and_then(|game| game.stop()) else {
-            return;
-        };
-        let ending = stopping.wait();
-        let Some(detail) = self.playing.take() else {
-            return;
-        };
-        self.shared.store.lock().unwrap().add_pending(detail.id);
-        if let Some(game) = self.game_saves(&detail) {
-            self.trusted(&game, ending);
-            crate::saves::note_left_off(&game);
+    /// start to sync. A running port keeps going on its own; the returned handle waits until its
+    /// process tree ends so the save lock stays held until then.
+    pub(super) fn stop_running(&self) -> Option<crate::external::Running> {
+        let game = self.running.take()?;
+        if let Some(stopping) = game.stop() {
+            let ending = stopping.wait();
+            let detail = self.playing.take()?;
+            self.shared.store.lock().unwrap().add_pending(detail.id);
+            if let Some(game) = self.game_saves(&detail) {
+                self.trusted(&game, ending);
+                crate::saves::note_left_off(&game);
+            }
+            return None;
         }
+        let port = self
+            .outside_saves
+            .borrow_mut()
+            .take()
+            .is_some_and(|g| g.folder.as_ref().is_some_and(|f| f.port.is_some()));
+        if port {
+            if let Some(detail) = self.playing.take() {
+                self.shared.store.lock().unwrap().add_pending(detail.id);
+            }
+            if let play::RunningGame::External(running) = game {
+                return Some(running);
+            }
+        }
+        None
     }
 
     fn game_closed(

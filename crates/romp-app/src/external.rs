@@ -435,8 +435,211 @@ impl Spawn {
     }
 }
 
-/// A program that was started. It counts as running until it has ended by itself.
-pub struct Running;
+/// A program that was started. It counts as running until its process tree has ended.
+pub struct Running {
+    waiter: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Running {
+    pub fn wait(mut self) {
+        if let Some(waiter) = self.waiter.take() {
+            let _ = waiter.join();
+        }
+    }
+}
+
+const STDERR_DRAIN: Duration = Duration::from_millis(200);
+
+type StderrState = std::sync::Arc<(
+    std::sync::Mutex<(std::collections::VecDeque<String>, bool)>,
+    std::sync::Condvar,
+)>;
+
+fn spawn_stderr_reader(stderr: std::process::ChildStderr, label: String) -> StderrState {
+    use std::io::BufRead;
+    let state: StderrState = std::sync::Arc::default();
+    let reader = state.clone();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            tracing::debug!("[{label}] {line}");
+            let mut guard = reader.0.lock().unwrap();
+            if guard.0.len() == LOG_TAIL {
+                guard.0.pop_front();
+            }
+            guard.0.push_back(line);
+        }
+        reader.0.lock().unwrap().1 = true;
+        reader.1.notify_one();
+    });
+    state
+}
+
+fn take_stderr_tail(state: &StderrState) -> Vec<String> {
+    let (mut guard, _) = state
+        .1
+        .wait_timeout_while(state.0.lock().unwrap(), STDERR_DRAIN, |s| !s.1)
+        .unwrap();
+    std::mem::take(&mut guard.0).into()
+}
+
+#[cfg(unix)]
+mod tree {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+    use std::time::Duration;
+
+    pub(super) struct Tree(libc::pid_t);
+
+    pub(super) fn spawn(command: &mut Command) -> std::io::Result<(Child, Tree)> {
+        command.process_group(0);
+        let child = command.spawn()?;
+        let pgid = child.id() as libc::pid_t;
+        Ok((child, Tree(pgid)))
+    }
+
+    impl Tree {
+        pub(super) fn wait(self, child: &mut Child) -> Option<i32> {
+            let code = child.wait().ok().and_then(|status| status.code());
+            while self.0 > 1
+                && (unsafe { libc::kill(-self.0, 0) } == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            code
+        }
+    }
+}
+
+#[cfg(windows)]
+mod tree {
+    use std::io;
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    use std::process::{Child, Command};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
+        SetInformationJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    };
+    use windows_sys::Win32::System::SystemServices::JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO;
+    use windows_sys::Win32::System::Threading::{
+        OpenThread, ResumeThread, CREATE_SUSPENDED, INFINITE, THREAD_SUSPEND_RESUME,
+    };
+    use windows_sys::Win32::System::IO::{CreateIoCompletionPort, GetQueuedCompletionStatus};
+
+    struct Handle(HANDLE);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    // SAFETY: Win32 job and IO completion port handles can be waited on and closed from any thread.
+    unsafe impl Send for Handle {}
+
+    pub(super) struct Tree(Option<(Handle, Handle)>);
+
+    pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, Tree)> {
+        let prepared = create_job();
+        if prepared.is_some() {
+            command.creation_flags(CREATE_SUSPENDED);
+        }
+        let mut child = command.spawn()?;
+        let Some((job, iocp)) = prepared else {
+            return Ok((child, Tree(None)));
+        };
+        let assigned = unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) };
+        if let Err(e) = resume_process(child.id()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        if assigned == 0 {
+            tracing::warn!(
+                "could not track launched process tree: {}",
+                io::Error::last_os_error()
+            );
+        }
+        Ok((child, Tree((assigned != 0).then_some((job, iocp)))))
+    }
+
+    impl Tree {
+        pub(super) fn wait(self, child: &mut Child) -> Option<i32> {
+            if let Some((job, iocp)) = self.0 {
+                let (mut msg, mut key, mut overlapped) = (0u32, 0usize, std::ptr::null_mut());
+                while unsafe {
+                    GetQueuedCompletionStatus(iocp.0, &mut msg, &mut key, &mut overlapped, INFINITE)
+                } != 0
+                {
+                    if key == job.0 as usize && msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO {
+                        break;
+                    }
+                }
+            }
+            child.wait().ok().and_then(|status| status.code())
+        }
+    }
+
+    fn create_job() -> Option<(Handle, Handle)> {
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return None;
+        }
+        let job = Handle(job);
+        let iocp =
+            unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+        if iocp.is_null() {
+            return None;
+        }
+        let iocp = Handle(iocp);
+        let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: job.0,
+            CompletionPort: iocp.0,
+        };
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectAssociateCompletionPortInformation,
+                std::ptr::from_ref(&assoc).cast(),
+                std::mem::size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+            )
+        };
+        (ok != 0).then_some((job, iocp))
+    }
+
+    fn resume_process(pid: u32) -> io::Result<()> {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snap == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let _snap = Handle(snap);
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        let mut resumed = false;
+        let mut ok = unsafe { Thread32First(snap, &mut entry) };
+        while ok != 0 {
+            if entry.th32OwnerProcessID == pid {
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if !thread.is_null() {
+                    let _thread = Handle(thread);
+                    resumed |= unsafe { ResumeThread(thread) } != u32::MAX;
+                }
+            }
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            ok = unsafe { Thread32Next(snap, &mut entry) };
+        }
+        resumed
+            .then_some(())
+            .ok_or_else(|| io::Error::other("could not resume started process"))
+    }
+}
 
 /// Starts the emulator and calls `on_exit` with its exit code and the last lines it printed.
 pub fn launch(
@@ -444,30 +647,21 @@ pub fn launch(
     label: &str,
     on_exit: impl FnOnce(Option<i32>, Vec<String>) + Send + 'static,
 ) -> std::io::Result<Running> {
-    use std::io::BufRead;
     let label = label.to_string();
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    let mut child = command.spawn()?;
-    let stderr = child.stderr.take().expect("stderr is piped");
-    std::thread::spawn(move || {
-        let mut tail = std::collections::VecDeque::new();
-        for line in std::io::BufReader::new(stderr)
-            .lines()
-            .map_while(Result::ok)
-        {
-            tracing::debug!("[{label}] {line}");
-            if tail.len() == LOG_TAIL {
-                tail.pop_front();
-            }
-            tail.push_back(line);
-        }
-        let code = child.wait().ok().and_then(|status| status.code());
-        on_exit(code, tail.into());
+    let (mut child, tree) = tree::spawn(&mut command)?;
+    let stderr = spawn_stderr_reader(child.stderr.take().expect("stderr is piped"), label);
+    let waiter = std::thread::spawn(move || {
+        let code = tree.wait(&mut child);
+        let tail = take_stderr_tail(&stderr);
+        on_exit(code, tail);
     });
-    Ok(Running)
+    Ok(Running {
+        waiter: Some(waiter),
+    })
 }
 
 #[cfg(test)]
@@ -729,5 +923,54 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o111, 0o111);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launch_waits_for_child_after_parent_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = dir.path().join("done");
+        let script = format!(
+            "(sleep 0.35; printf ok > '{}') >/dev/null 2>&1 &",
+            done.display()
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &script]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _running = launch(cmd, "launcher", move |code, _| {
+            let _ = tx.send((code, done.is_file()));
+        })
+        .unwrap();
+        let (code, wrote) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(code, Some(0));
+        assert!(wrote, "on_exit fired before the launched child finished");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launch_does_not_hang_when_detached_grandchild_keeps_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "echo parent-err >&2; setsid sh -c 'echo $$ > \"$1\"; exec sleep 30' _ '{}' </dev/null >/dev/null & while [ ! -s '{}' ]; do sleep 0.01; done",
+            pid_file.display(),
+            pid_file.display()
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", &script]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _running = launch(cmd, "detached", move |code, log| {
+            let _ = tx.send((code, log));
+        })
+        .unwrap();
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(pid) = pid.trim().parse::<i32>() {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+        let (code, log) = result.expect("on_exit hung on detached grandchild holding stderr");
+        assert_eq!(code, Some(0));
+        assert!(log.iter().any(|l| l.contains("parent-err")), "{log:?}");
     }
 }
