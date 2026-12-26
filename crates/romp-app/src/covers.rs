@@ -309,9 +309,13 @@ impl Covers {
 
     /// Deletes the thumbnails of games that are gone, and any a better one has replaced.
     pub fn prune(&self, games: &HashSet<i64>) {
+        self.prune_files(games, names_in(&self.dir));
+    }
+
+    fn prune_files(&self, games: &HashSet<i64>, names: impl Iterator<Item = String>) {
         let mut thumbs = self.thumbs.lock().unwrap();
         thumbs.retain(|id, _| games.contains(id));
-        for name in names_in(&self.dir) {
+        for name in names {
             let needed = if let Some(thumb) = Thumb::parse(&name) {
                 thumbs.get(&thumb.id) == Some(&thumb)
             } else if let Some(id) = is_old_thumb(&name) {
@@ -605,6 +609,134 @@ mod tests {
             .card(client, source, room, room, || true)
             .await
             .ok()?
+    }
+
+    #[test]
+    fn regression_aspects_are_available_while_prune_lists_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let covers = Covers::new(dir.path().into());
+        let names = std::iter::once_with(|| {
+            assert!(covers.thumbs.try_lock().is_ok(), "listing blocks the grid");
+            String::from("unknown")
+        });
+        covers.prune_files(&HashSet::new(), names);
+    }
+
+    #[tokio::test]
+    async fn regression_cancelled_original_is_never_thumbnailed() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/big.png",
+            ResponseTemplate::new(200).set_body_bytes(png(32, 32)),
+        )
+        .await;
+        let client = Client::new(base_of(&server, "/"));
+        let dir = tempfile::tempdir().unwrap();
+        let covers = Covers::new(dir.path().into());
+        covers.ensure_large(&client, 7, LARGE).await.unwrap();
+        let source = source(7);
+        let wanted = std::cell::Cell::new(true);
+        let permits = covers
+            .decodes
+            .acquire_many(PARALLEL_DECODES as u32)
+            .await
+            .unwrap();
+        let request = covers.card(&client, &source, ROOM, ROOM, || wanted.get());
+        tokio::pin!(request);
+        assert!(futures_util::poll!(&mut request).is_pending());
+        wanted.set(false);
+        drop(permits);
+        assert!(request.await.unwrap().is_none());
+        assert!(covers
+            .card(&client, &source, ROOM, ROOM, || false)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(files(dir.path()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn regression_servers_never_share_art() {
+        let a = MockServer::start().await;
+        let b = MockServer::start().await;
+        serve(
+            &a,
+            "/big.png",
+            ResponseTemplate::new(200).set_body_bytes(png(32, 32)),
+        )
+        .await;
+        serve(
+            &b,
+            "/big.png",
+            ResponseTemplate::new(200).set_body_bytes(png(18, 30)),
+        )
+        .await;
+        let a = Client::new(base_of(&a, "/"));
+        let b = Client::new(base_of(&b, "/"));
+        let dir = tempfile::tempdir().unwrap();
+        let covers = Covers::new(dir.path().into());
+        let original = covers.ensure_large(&a, 7, LARGE).await.unwrap();
+        assert_eq!(
+            size(&card(&covers, &a, &source(7), ROOM).await.unwrap()),
+            (32, 32)
+        );
+        assert_eq!(
+            size(&card(&covers, &b, &source(7), ROOM).await.unwrap()),
+            (18, 30)
+        );
+        assert_ne!(original, covers.ensure_large(&b, 7, LARGE).await.unwrap());
+        let restarted = Covers::new(dir.path().into());
+        assert_eq!(
+            size(&card(&restarted, &a, &source(7), ROOM).await.unwrap()),
+            (32, 32)
+        );
+    }
+
+    #[tokio::test]
+    async fn regression_pruning_limits_originals_too() {
+        let server = MockServer::start().await;
+        serve(
+            &server,
+            "/big.png",
+            ResponseTemplate::new(200).set_body_bytes(png(32, 32)),
+        )
+        .await;
+        let client = Client::new(base_of(&server, "/"));
+        let dir = tempfile::tempdir().unwrap();
+        let covers = Covers::new(dir.path().into());
+        let old = covers.ensure_large(&client, 1, LARGE).await.unwrap();
+        let file = std::fs::File::options().write(true).open(&old).unwrap();
+        file.set_len(1 << 30).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        drop(file);
+        let new = covers.ensure_large(&client, 2, LARGE).await.unwrap();
+        covers.prune(&HashSet::from([1, 2]));
+        assert!(!old.exists() && new.exists());
+    }
+
+    #[test]
+    fn regression_bound_raster_decoding() {
+        for bytes in [
+            include_bytes!("covers/cmyk.jpg").as_slice(),
+            include_bytes!("covers/animated.webp").as_slice(),
+        ] {
+            let picture = read(bytes).unwrap().to_rgba8();
+            assert_eq!(picture.dimensions(), (2, 3));
+            assert!(picture.get_pixel(0, 0)[0] > 220);
+        }
+        for bytes in [
+            include_bytes!("covers/animated.gif").as_slice(),
+            include_bytes!("covers/zero.png").as_slice(),
+            include_bytes!("covers/huge.png").as_slice(),
+            include_bytes!("covers/bomb.png").as_slice(),
+        ] {
+            assert!(
+                read(bytes).is_err(),
+                "accepted an invalid or oversized image of {} bytes",
+                bytes.len()
+            );
+        }
     }
 
     fn size(art: &Art) -> (u32, u32) {

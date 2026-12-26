@@ -3,7 +3,7 @@ use super::save_sync::{PendingLaunch, Synced};
 use super::{on_ui, with_controller, Controller, SCREEN_GAME, SCREEN_LIBRARY, SCREEN_SETTINGS};
 use crate::bios;
 use crate::cores::{core_for_platform, CoreInfo};
-use crate::covers::{Art, Source};
+use crate::covers::{Art, Room, Source};
 use crate::details;
 use crate::download::DownloadError;
 use crate::fetch::download_files;
@@ -29,6 +29,19 @@ use tr::tr;
 const SIMILAR_LIMIT: u32 = 12;
 /// How long a game that lost its graphics gets to close before it's started again.
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CoverRequest {
+    id: i64,
+    room: Room,
+    number: u64,
+}
+
+impl CoverRequest {
+    fn current(self, latest: Option<Self>, _room: Option<Room>) -> bool {
+        latest.is_some_and(|request| request.id == self.id)
+    }
+}
 
 pub(super) struct GameState {
     detail: GameDetail,
@@ -2010,6 +2023,28 @@ fn fetching_status(id: i64, name: &'static str, fetching: crate::external::Fetch
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_only_the_latest_cover_for_this_scale_can_replace_the_picture() {
+        for size in [details::CARD_COVER, details::PAGE_COVER] {
+            let first = CoverRequest {
+                id: 7,
+                room: Room::new(size, 1.0),
+                number: 1,
+            };
+            let second = CoverRequest {
+                id: 7,
+                room: Room::new(size, 2.0),
+                number: 2,
+            };
+            let third = CoverRequest { number: 3, ..first };
+            assert!(second.current(Some(second), Some(second.room)));
+            assert!(!first.current(Some(second), Some(second.room)));
+            assert!(!first.current(Some(third), Some(first.room)));
+            assert!(!second.current(Some(second), Some(first.room)));
+            assert!(!first.current(None, Some(first.room)));
+        }
+    }
 
     #[test]
     fn only_a_game_in_romps_own_folder_has_a_download_to_delete() {
