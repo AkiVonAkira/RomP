@@ -150,9 +150,10 @@ impl Controller {
                 let staging = tokio::task::spawn_blocking(move || self_update::staging(&place))
                     .await
                     .map_err(|e| e.to_string())??;
-                let file = self_update::download(&release, &staging, progress).await?;
+                let file = self_update::download(&release, &staging.dir, progress).await?;
                 tokio::task::spawn_blocking(move || {
                     self_update::prepare(&install, &file, &release.version)
+                        .map(|ready| ready.holding(staging))
                 })
                 .await
                 .map_err(|e| e.to_string())?

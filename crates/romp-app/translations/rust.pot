@@ -2546,6 +2546,10 @@ msgid "another emulator"
 msgstr ""
 
 #: crates/romp-app/src/self_update.rs
+msgid "Another RomP window is updating it"
+msgstr ""
+
+#: crates/romp-app/src/self_update.rs
 msgid "Restart RomP to finish the last update first"
 msgstr ""
 

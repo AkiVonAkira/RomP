@@ -217,7 +217,8 @@ pub enum Intent {
     Stored,
 }
 
-pub(crate) struct Lock(std::fs::File);
+#[derive(Debug)]
+pub(crate) struct Lock(pub(crate) std::fs::File);
 
 impl Drop for Lock {
     fn drop(&mut self) {

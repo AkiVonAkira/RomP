@@ -159,7 +159,7 @@ fn main() -> anyhow::Result<()> {
         _ => {
             // Started only now, with this RomP's window, store and background work all gone.
             if let Some(update) = app::run(args.update_failed)? {
-                if let Err(e) = self_update::hand_over(&update) {
+                if let Err(e) = self_update::hand_over(update) {
                     tracing::error!("putting RomP back after an update: {e}");
                 }
             }

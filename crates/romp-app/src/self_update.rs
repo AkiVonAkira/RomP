@@ -10,20 +10,21 @@
 //! moves, so an update that is cut short, or a newer RomP that doesn't start, ends with this
 //! version back in place.
 
+use crate::accounts::Lock;
 use crate::updates::{Platform, Release};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::sync::Mutex;
 use std::time::Duration;
 
 const STAGING: &str = ".romp-update";
 const PENDING: &str = "pending.json";
 /// The version of the RomP that opened after an update, written by itself.
 const OPENED: &str = "opened";
-/// Locked while an update is put in place, until the new RomP has opened.
+/// Locked from the download until the new RomP has opened. It stays there, unlike all else in
+/// staging, so that every window locks the same file.
 const UNDER_WAY: &str = "under-way";
 /// What a release's folder may hold at the top; a name ending in `/` is a folder.
 const RELEASE_FILES: &str = include_str!("../../../packaging/windows/files.txt");
@@ -33,8 +34,6 @@ const MAX_UNPACKED: u64 = 1 << 30;
 /// How long Windows may keep a file of a RomP that is quitting, or of a virus scanner.
 const IN_USE_FOR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Held while staging is emptied, so cleaning up after one update can't take the next one's files.
-static STAGING_USE: Mutex<()> = Mutex::new(());
 
 /// An update that is being put in place, or is and hasn't started yet.
 #[derive(Debug, Serialize, Deserialize)]
@@ -55,9 +54,25 @@ struct Moved {
 }
 
 /// An update that goes in place of `program` once this RomP has quit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Ready {
     program: PathBuf,
+    staging: Option<Staging>,
+}
+
+impl Ready {
+    /// Keeps other windows out of `staging` until the update is handed over.
+    pub fn holding(self, staging: Staging) -> Self {
+        let staging = Some(staging);
+        Self { staging, ..self }
+    }
+}
+
+/// The folder for an update, which no other window touches meanwhile.
+#[derive(Debug)]
+pub struct Staging {
+    pub dir: PathBuf,
+    _lock: Lock,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,15 +142,38 @@ fn writable(dir: &Path) -> bool {
 }
 
 /// An empty folder beside the install for the update, left over from no earlier one.
-pub fn staging(install: &Install) -> Result<PathBuf, String> {
-    let _in_use = STAGING_USE.lock();
+pub fn staging(install: &Install) -> Result<Staging, String> {
     let dir = install.place().join(STAGING);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let Some(lock) = take(&dir).map_err(|e| e.to_string())? else {
+        return Err(tr::tr!("Another RomP window is updating it"));
+    };
     if dir.join(PENDING).exists() {
         return Err(tr::tr!("Restart RomP to finish the last update first"));
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
+    empty(&dir).map_err(|e| e.to_string())?;
+    Ok(Staging { dir, _lock: lock })
+}
+
+/// Locks staging, unless another window has it. A disk that can't lock files doesn't stop anyone.
+fn take(staging: &Path) -> std::io::Result<Option<Lock>> {
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(staging.join(UNDER_WAY))?;
+    let taken = matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+    Ok((!taken).then_some(Lock(file)))
+}
+
+fn empty(staging: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(staging)? {
+        let entry = entry?;
+        if entry.file_name() != UNDER_WAY {
+            romp_proto::save_file::remove(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Downloads `release` into `staging`, telling `progress` how much has come (0 to 1), and keeps
@@ -246,7 +284,10 @@ pub fn prepare(install: &Install, downloaded: &Path, to: &str) -> Result<Ready, 
         files,
     };
     write_pending(staging, &pending).map_err(|e| e.to_string())?;
-    Ok(Ready { program })
+    Ok(Ready {
+        program,
+        staging: None,
+    })
 }
 
 fn in_a_release(name: &str, folder: bool) -> bool {
@@ -412,20 +453,14 @@ pub fn under_way(install: &Install) -> bool {
 }
 
 fn is_locked(staging: &Path) -> bool {
-    std::fs::File::options()
-        .write(true)
-        .open(staging.join(UNDER_WAY))
-        .is_ok_and(|file| matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    matches!(take(staging), Ok(None))
 }
 
 /// Undoes an update that was cut short before its RomP was in place, as this version finds out
 /// when it starts. Returns the version that didn't make it.
 pub fn recover(install: &Install) -> Option<String> {
     read_pending(install.place())?;
-    let lock = std::fs::File::create(install.place().join(STAGING).join(UNDER_WAY)).ok()?;
-    if matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
-        return None;
-    }
+    let _lock = take(&install.place().join(STAGING)).ok()??;
     // Read again now that nobody else can end it.
     let pending = read_pending(install.place()).filter(|p| p.from == VERSION)?;
     if let Err(e) = roll_back(install.place(), &pending) {
@@ -495,13 +530,14 @@ fn verify_mac(_app: &Path) -> Result<(), String> {
 pub fn clean_up(install: &Install) {
     let staging = install.place().join(STAGING);
     std::thread::spawn(move || {
-        let _in_use = STAGING_USE.lock();
         for _ in 0..40 {
-            if !staging.join(PENDING).exists() {
-                let _ = std::fs::remove_dir_all(&staging);
-            }
             if !staging.exists() {
                 return;
+            }
+            if let Ok(Some(_lock)) = take(&staging) {
+                if !staging.join(PENDING).exists() && empty(&staging).is_ok() {
+                    return;
+                }
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -509,13 +545,14 @@ pub fn clean_up(install: &Install) {
 }
 
 /// Puts the update in place and starts it, once everything of this RomP but the process is gone.
-pub fn hand_over(update: &Ready) -> std::io::Result<()> {
+pub fn hand_over(update: Ready) -> std::io::Result<()> {
     if cfg!(windows) {
         match start_helper(&update.program) {
             Ok(()) => return Ok(()),
             Err(e) => tracing::error!("starting the copy that updates RomP: {e}"),
         }
     }
+    drop(update.staging);
     finish(&update.program)
 }
 
@@ -545,8 +582,8 @@ fn start_helper(program: &Path) -> std::io::Result<()> {
 pub fn finish(program: &Path) -> std::io::Result<()> {
     let place = program.parent().unwrap_or(program);
     let staging = place.join(STAGING);
-    let lock = std::fs::File::create(staging.join(UNDER_WAY))?;
-    if let Err(e) = lock.lock() {
+    let lock = Lock(std::fs::File::create(staging.join(UNDER_WAY))?);
+    if let Err(e) = lock.0.lock() {
         tracing::warn!("saying that an update is under way: {e}");
     }
     // Another window can have undone it in between.
@@ -829,10 +866,32 @@ mod tests {
             dir: dir.path().to_path_buf(),
         };
         let first = staging(&install).unwrap();
-        assert_eq!(first, dir.path().join(".romp-update"));
-        std::fs::write(first.join("old"), b"x").unwrap();
+        assert_eq!(first.dir, dir.path().join(".romp-update"));
+        std::fs::write(first.dir.join("old"), b"x").unwrap();
+        drop(first);
         let again = staging(&install).unwrap();
-        assert_eq!(left_in(&again), 0);
+        assert_eq!(left_in(&again.dir), 1, "only the lock");
+    }
+
+    #[test]
+    fn another_window_leaves_a_download_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = Install::WindowsFolder {
+            dir: dir.path().to_path_buf(),
+        };
+        let mine = staging(&install).unwrap();
+        let file = mine.dir.join("RomP.zip");
+        std::fs::write(&file, b"half").unwrap();
+        clean_up(&install);
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(file.exists());
+        assert!(staging(&install).is_err());
+        drop(mine);
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while file.exists() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -885,6 +944,7 @@ mod tests {
         };
         let downloaded = staging(&install)
             .unwrap()
+            .dir
             .join(format!("RomP-{TO}-windows-x86_64.zip"));
         windows_zip(
             &downloaded,
@@ -1098,8 +1158,7 @@ mod tests {
         pending.to = VERSION.into();
         write_pending(&staging, &pending).unwrap();
         assert_eq!(recover(&install), None);
-        let lock = std::fs::File::create(staging.join(UNDER_WAY)).unwrap();
-        lock.lock().unwrap();
+        let lock = take(&staging).unwrap().unwrap();
         started(&install);
         assert!(read_pending(dir.path()).is_some());
         let opened = std::fs::read_to_string(staging.join(OPENED)).unwrap();
@@ -1110,7 +1169,7 @@ mod tests {
         let after = files(dir.path());
         clean_up(&install);
         let until = std::time::Instant::now() + Duration::from_secs(10);
-        while dir.path().join(STAGING).exists() {
+        while left_in(&dir.path().join(STAGING)) > 1 {
             assert!(std::time::Instant::now() < until);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -1121,8 +1180,7 @@ mod tests {
     fn a_second_window_leaves_an_update_that_is_under_way_alone() {
         let (dir, install, mut pending) = prepared();
         assert!(!under_way(&install), "nobody is at it");
-        let lock = std::fs::File::create(dir.path().join(STAGING).join(UNDER_WAY)).unwrap();
-        lock.lock().unwrap();
+        let _lock = take(&dir.path().join(STAGING)).unwrap().unwrap();
         assert!(under_way(&install));
         assert_eq!(recover(&install), None);
         assert!(read_pending(dir.path()).is_some());
@@ -1142,7 +1200,7 @@ mod tests {
         std::fs::write(&file, script(old)).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
         let install = Install::AppImage { file };
-        let downloaded = staging(&install).unwrap().join("RomP.AppImage");
+        let downloaded = staging(&install).unwrap().dir.join("RomP.AppImage");
         std::fs::write(&downloaded, script(new)).unwrap();
         let update = prepare(&install, &downloaded, TO).unwrap();
         (dir, update)
@@ -1164,7 +1222,7 @@ mod tests {
     #[test]
     fn a_new_version_that_stops_before_it_opens_gives_way_to_the_old_one() {
         let (dir, update) = updated("echo \"old $*\" > \"$here/ran\"", "exit 3");
-        hand_over(&update).unwrap();
+        hand_over(update).unwrap();
         assert_eq!(
             wait_for(&dir.path().join("ran")),
             format!("old --update-failed {TO}\n")
@@ -1180,7 +1238,7 @@ mod tests {
             "echo $$ > \"$here/pid\"; cd \"$here/.romp-update\"; \
              printf 0.30.0-kayzel.9 > o; mv o opened; exec sleep 30",
         );
-        hand_over(&update).unwrap();
+        hand_over(update).unwrap();
         assert_eq!(
             wait_for(&dir.path().join("ran")),
             format!("old --update-failed {TO}\n")
@@ -1198,7 +1256,7 @@ mod tests {
         let (dir, update) = updated("echo old > \"$here/ran\"", "exit 3");
         let staged = dir.path().join(STAGING).join("RomP.AppImage");
         std::fs::write(staged, b"\x7fELF not really").unwrap();
-        hand_over(&update).unwrap();
+        hand_over(update).unwrap();
         assert_eq!(wait_for(&dir.path().join("ran")), "old\n");
     }
 
@@ -1211,7 +1269,7 @@ mod tests {
              cd \"$here/.romp-update\"; printf 0.31.0-kayzel.1 > o; mv o opened; sleep 5",
         );
         let began = std::time::Instant::now();
-        hand_over(&update).unwrap();
+        hand_over(update).unwrap();
         assert!(began.elapsed() >= Duration::from_millis(400));
         assert!(
             began.elapsed() < Duration::from_secs(4),
