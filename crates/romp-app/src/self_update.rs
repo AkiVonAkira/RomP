@@ -1080,6 +1080,7 @@ mod tests {
     fn an_update_never_replaces_the_data_folder() {
         let (dir, _, _) = windows();
         let place = dir.path();
+        std::fs::create_dir(place.join("shaders/data")).unwrap();
         let moves = ["shaders", "romp.exe"].map(|n| (PathBuf::new(), n.to_string()));
         assert!(keeps_data(place, &moves, &place.join("data")).is_ok());
         assert!(keeps_data(place, &moves, place).is_ok());
