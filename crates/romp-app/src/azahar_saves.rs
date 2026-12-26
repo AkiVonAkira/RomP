@@ -1,5 +1,7 @@
 //! A 3DS game's saves, kept by Azahar as folders, travel to RomM as one zip.
 
+use crate::swap::{told_apart_by, Target, ANY_CASE};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -22,37 +24,81 @@ fn is_save_file(name: &str) -> bool {
     }
 }
 
-fn dirs(path: &Path) -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::fs::read_dir(path)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect();
+/// A link where a game's saves are. RomP doesn't follow it: the saves of other games may be
+/// behind it, and a save that came down would replace those too.
+#[derive(Debug, thiserror::Error)]
+#[error("{} is a link", .0.display())]
+pub(crate) struct Linked(pub PathBuf);
+
+pub(crate) fn linked(path: PathBuf) -> io::Error {
+    io::Error::other(Linked(path))
+}
+
+/// The folders in a folder and the links in it, or none when it isn't there. One that can't be
+/// read is an error, or the saves in it would pass for deleted.
+pub(crate) fn dirs(path: &Path) -> io::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if (kind.is_dir() || kind.is_symlink()) && !crate::swap::is_leftover(&entry.file_name()) {
+            found.push(entry.path());
+        }
+    }
     found.sort();
-    found
+    Ok(found)
+}
+
+/// Whether a save folder is there. A link is an error.
+pub(crate) fn is_save_folder(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => Err(linked(path.to_path_buf())),
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Every `title/<hi>/<lo>/<leaf>` and `extdata` folder in Azahar's folder; `leaf` picks
-/// `data` (saves) or `content` (installed games).
-fn title_folders(azahar: &Path, leaf: &str) -> Vec<PathBuf> {
+/// `data` (saves) or `content` (installed games, where links are passed over).
+fn title_folders(azahar: &Path, leaf: &str) -> io::Result<Vec<PathBuf>> {
+    let saves = leaf == "data";
+    let folder =
+        |path: &PathBuf| is_save_folder(path).or_else(|e| if saves { Err(e) } else { Ok(false) });
+    let inside = |path: &Path| -> io::Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for path in dirs(path)? {
+            if folder(&path)? {
+                found.push(path);
+            }
+        }
+        Ok(found)
+    };
     let ids = azahar.join(TITLES[0]).join(TITLES[1]);
-    let mut found = Vec::new();
-    for a in dirs(&ids) {
-        for b in dirs(&a) {
-            for hi in dirs(&b.join("title")) {
-                for lo in dirs(&hi) {
-                    found.push(lo.join(leaf));
+    let mut wanted = Vec::new();
+    for a in inside(&ids)? {
+        for b in inside(&a)? {
+            for hi in inside(&b.join("title"))? {
+                for lo in inside(&hi)? {
+                    wanted.push(lo.join(leaf));
                 }
             }
-            if leaf == "data" {
-                found.push(b.join("extdata"));
+            if saves {
+                wanted.push(b.join("extdata"));
             }
         }
     }
-    found.retain(|p| p.is_dir());
-    found
+    let mut found = Vec::new();
+    for path in wanted {
+        if folder(&path)? {
+            found.push(path);
+        }
+    }
+    Ok(found)
 }
 
 pub(crate) fn files_in(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
@@ -61,6 +107,8 @@ pub(crate) fn files_in(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
         let kind = entry.file_type()?;
         if kind.is_dir() {
             files_in(&entry.path(), out)?;
+        } else if kind.is_symlink() {
+            return Err(linked(entry.path()));
         } else if kind.is_file() {
             out.push(entry.path());
         }
@@ -71,22 +119,41 @@ pub(crate) fn files_in(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
 /// The game's save files, by their names in a zip, sorted.
 fn save_files(azahar: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
     let mut files = Vec::new();
-    for folder in title_folders(azahar, "data") {
+    for folder in title_folders(azahar, "data")? {
         files_in(&folder, &mut files)?;
     }
-    let mut named: Vec<(String, PathBuf)> = files
-        .into_iter()
-        .filter_map(|path| {
-            let parts: Vec<String> = path
-                .strip_prefix(azahar)
-                .ok()?
-                .components()
-                .map(|c| c.as_os_str().to_str().map(String::from))
-                .collect::<Option<_>>()?;
-            Some((parts.join("/"), path))
-        })
-        .filter(|(name, _)| is_save_file(name))
+    read_named(files.into_iter().map(|path| {
+        let name = name_inside(azahar, &path).filter(|name| is_save_file(name));
+        (name, path)
+    }))
+}
+
+/// A file's path inside a folder as a zip names it, or None when a zip can't on every computer.
+pub(crate) fn name_inside(root: &Path, path: &Path) -> Option<String> {
+    let parts: Option<Vec<&str>> = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|c| c.as_os_str().to_str())
         .collect();
+    Some(parts?.join("/"))
+}
+
+/// The files with their names in a zip, sorted. One that can't go in is an error: without it the
+/// zip would be sent, and come back, as the whole save.
+pub(crate) fn read_named(
+    files: impl IntoIterator<Item = (Option<String>, PathBuf)>,
+) -> io::Result<Files> {
+    let mut named = files
+        .into_iter()
+        .map(|(name, path)| match name {
+            Some(name) => Ok((name, path)),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} has a name RomP can't sync", path.display()),
+            )),
+        })
+        .collect::<io::Result<Vec<_>>>()?;
     named.sort();
     named
         .into_iter()
@@ -124,25 +191,46 @@ pub(crate) fn zip_files(files: &[(String, Vec<u8>)]) -> io::Result<Option<Vec<u8
 /// The zip there is kept whenever it holds the same files, however it was packed, so a
 /// save downloaded from RomM stays as it came and nothing is compressed for nothing.
 pub fn pack_into(azahar: &Path, zip: &Path) -> io::Result<()> {
-    let files = save_files(azahar)?;
+    pack_changed(zip, &save_files(azahar)?, read_zip)
+}
+
+pub(crate) type Files = Vec<(String, Vec<u8>)>;
+
+pub(crate) fn pack_changed(
+    zip: &Path,
+    files: &[(String, Vec<u8>)],
+    read: impl Fn(&[u8]) -> io::Result<Files>,
+) -> io::Result<()> {
     let unchanged = std::fs::read(zip)
         .ok()
-        .and_then(|bytes| read_zip(&bytes).ok())
-        .is_some_and(|mut there| {
-            there.sort();
-            there == files
-        });
+        .and_then(|bytes| read(&bytes).ok())
+        .is_some_and(|there| same_files(&there, files, ANY_CASE));
     if unchanged {
         return Ok(());
     }
-    match zip_files(&files)? {
-        Some(bytes) => crate::saves::replace_file(zip, &bytes),
+    match zip_files(files)? {
+        Some(bytes) => {
+            crate::saves::replace_file(zip, &bytes)?;
+            crate::accounts::remember(zip, false)
+        }
         None => Ok(()),
     }
 }
 
+/// Whether two lists are of the same files. A folder keeps the letter case it was made with,
+/// which where case makes no difference may not be the zip's, and is no change to the save.
+fn same_files(a: &[(String, Vec<u8>)], b: &[(String, Vec<u8>)], any_case: bool) -> bool {
+    fn by_name(files: &[(String, Vec<u8>)], any_case: bool) -> BTreeMap<String, &[u8]> {
+        let named = files.iter();
+        named
+            .map(|(name, body)| (told_apart_by(name, any_case), &body[..]))
+            .collect()
+    }
+    a.len() == b.len() && by_name(a, any_case) == by_name(b, any_case)
+}
+
 /// The files of a save zip, refused whole if any entry lies outside a game's saves.
-pub fn read_zip(bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
+pub fn read_zip(bytes: &[u8]) -> io::Result<Files> {
     let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     let mut archive =
         zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| bad(e.to_string()))?;
@@ -163,26 +251,19 @@ pub fn read_zip(bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
-/// Puts a save zip's files in place of the game's saves. Installed games stay; a zip with
-/// anything other than saves changes nothing.
-pub fn unpack(azahar: &Path, bytes: &[u8]) -> io::Result<()> {
-    let files = read_zip(bytes)?;
-    for folder in title_folders(azahar, "data") {
-        std::fs::remove_dir_all(folder)?;
-    }
-    for (name, body) in files {
-        let path = azahar.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, body)?;
-    }
-    Ok(())
+/// What a save zip's files replace: the game's saves, all of them. Installed games stay.
+pub fn targets(azahar: &Path, files: Vec<(String, Vec<u8>)>) -> io::Result<Vec<Target>> {
+    let live = title_folders(azahar, "data")?;
+    let depth = |name: &str| match name.split('/').nth(4) {
+        Some("extdata") => 5,
+        _ => 8,
+    };
+    crate::swap::folders(azahar, live, files, depth, ANY_CASE)
 }
 
 /// Removes the games Azahar installed from CIAs, keeping their saves.
 pub fn remove_installed(azahar: &Path) -> io::Result<()> {
-    for folder in title_folders(azahar, "content") {
+    for folder in title_folders(azahar, "content")? {
         std::fs::remove_dir_all(folder)?;
     }
     Ok(())
@@ -212,6 +293,10 @@ mod tests {
     const EXTDATA: &str = "sdmc/Nintendo 3DS/0000/0000/extdata/00000000/0000055d/00000000/00000001";
     const INSTALLED: &str =
         "sdmc/Nintendo 3DS/0000/0000/title/00040000/00055d00/content/00000000.app";
+
+    fn unpack(azahar: &Path, zip: &[u8]) -> io::Result<()> {
+        crate::swap::replace(azahar, &targets(azahar, read_zip(zip)?)?)
+    }
 
     fn put(root: &Path, name: &str, body: &[u8]) {
         let path = root.join(name);
@@ -346,6 +431,34 @@ mod tests {
         put(&azahar, SAVE, b"played");
         pack_into(&azahar, &zip).unwrap();
         assert_ne!(std::fs::metadata(&zip).unwrap().modified().unwrap(), past);
+    }
+
+    #[test]
+    fn a_folder_that_kept_its_letter_case_is_no_change_where_case_makes_none() {
+        let file = |name: &str, body: &[u8]| (name.to_string(), body.to_vec());
+        let zip = [file("t/PCSE00286/b", b"2"), file("t/PCSE00286/a", b"1")];
+        let here = [file("t/pcse00286/a", b"1"), file("t/pcse00286/b", b"2")];
+        assert!(same_files(&zip, &here, true));
+        assert!(!same_files(&zip, &here, false));
+        let played = [file("t/pcse00286/a", b"9"), file("t/pcse00286/b", b"2")];
+        assert!(!same_files(&zip, &played, true));
+        assert!(!same_files(&zip, &here[..1], true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_title_is_passed_over_when_freeing_installed_games() {
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        put(dir.path(), INSTALLED, b"game");
+        put(elsewhere.path(), "000aaa00/content/00000000.app", b"mine");
+        let titles = dir
+            .path()
+            .join("sdmc/Nintendo 3DS/0000/0000/title/00040000");
+        let link = titles.join("000aaa00");
+        std::os::unix::fs::symlink(elsewhere.path().join("000aaa00"), &link).unwrap();
+        remove_installed(dir.path()).unwrap();
+        assert!(!dir.path().join(INSTALLED).exists());
+        assert!(link.join("content/00000000.app").exists());
     }
 
     #[test]

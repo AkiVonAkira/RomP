@@ -1,8 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const LOG_TAIL: usize = 40;
 
@@ -325,38 +324,132 @@ pub fn extract<R: Read + Seek>(reader: R, name: &str, dir: &Path) -> Result<(), 
         .map_err(|e| e.to_string())
 }
 
-pub struct Running {
-    child: Arc<Mutex<std::process::Child>>,
+/// Unpacks a downloaded archive into a folder beside it and removes the archive, returning
+/// what `find` picks in the unpacked folder. When it picks nothing the archive is kept and
+/// `nothing` says why.
+pub fn unpack_game(
+    archive: &Path,
+    find: impl Fn(&Path) -> Option<PathBuf>,
+    nothing: impl FnOnce() -> String,
+    cancelled: impl Fn() -> bool,
+) -> Result<PathBuf, crate::download::DownloadError> {
+    use crate::download::DownloadError::{Cancelled, Unpack};
+    let (Some(parent), Some(stem), Some(ext)) =
+        (archive.parent(), archive.file_stem(), archive.extension())
+    else {
+        return Err(Unpack(tr::tr!("The download has no name")));
+    };
+    if Path::new(stem).file_name().is_none() {
+        return Err(Unpack(tr::tr!("The download has no name")));
+    }
+    let dir = parent.join(stem);
+    let marker = ".romp-unpacked";
+    let source = archive.file_name().unwrap().as_encoded_bytes();
+    let io_error = |e: std::io::Error| Unpack(e.to_string());
+    let stage = romp_unpack::Stage::new(&dir).map_err(io_error)?;
+    if cancelled() {
+        return Err(Cancelled);
+    }
+    let file = match std::fs::File::open(archive) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The first installer removes the archive before releasing the lock.
+            if std::fs::read(dir.join(marker)).is_ok_and(|bytes| bytes == source) {
+                return find(&dir).ok_or_else(|| io_error(e));
+            }
+            return Err(io_error(e));
+        }
+        Err(e) => return Err(io_error(e)),
+    };
+    let result = romp_unpack::extract(
+        std::io::BufReader::new(file),
+        &ext.to_string_lossy().to_ascii_lowercase(),
+        stage.path(),
+        romp_unpack::all,
+        |_, _| {
+            if cancelled() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        },
+    );
+    if cancelled() {
+        return Err(Cancelled);
+    }
+    result.map_err(|e| {
+        let e = format!("{e:#}");
+        Unpack(tr::tr!("Could not unpack the game: {e}", e))
+    })?;
+    let found = find(stage.path()).ok_or_else(|| Unpack(nothing()))?;
+    let installed = within(&dir, &found, stage.path());
+    romp_unpack::write(&stage.path().join(marker), source).map_err(io_error)?;
+    if cancelled() {
+        return Err(Cancelled);
+    }
+    stage.publish().map_err(io_error)?;
+    let _ = std::fs::remove_file(archive);
+    Ok(installed)
 }
 
-impl Running {
-    pub fn wait_exit(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if !matches!(self.child.lock().unwrap().try_wait(), Ok(None)) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
+/// The same path below another folder, without the slash that joining nothing adds.
+fn within(dir: &Path, path: &Path, below: &Path) -> PathBuf {
+    match path.strip_prefix(below) {
+        Ok(rel) if !rel.as_os_str().is_empty() => dir.join(rel),
+        _ => dir.to_path_buf(),
     }
 }
+
+pub fn is_archive(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("7z") || e.eq_ignore_ascii_case("zip"))
+}
+
+/// A program to start, kept as data so a launch can wait while the player is asked something.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Spawn {
+    pub program: PathBuf,
+    pub args: Vec<std::ffi::OsString>,
+    pub cwd: Option<PathBuf>,
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl Spawn {
+    pub fn new(program: &Path) -> Spawn {
+        Spawn {
+            program: program.to_path_buf(),
+            ..Spawn::default()
+        }
+    }
+
+    pub fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args).envs(self.env.iter().cloned());
+        if let Some(cwd) = &self.cwd {
+            command.current_dir(cwd);
+        }
+        command
+    }
+}
+
+/// A program that was started. It counts as running until it has ended by itself.
+pub struct Running;
 
 /// Starts the emulator and calls `on_exit` with its exit code and the last lines it printed.
 pub fn launch(
     mut command: std::process::Command,
-    label: &'static str,
+    label: &str,
     on_exit: impl FnOnce(Option<i32>, Vec<String>) + Send + 'static,
 ) -> std::io::Result<Running> {
     use std::io::BufRead;
+    let label = label.to_string();
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     let mut child = command.spawn()?;
     let stderr = child.stderr.take().expect("stderr is piped");
-    let child = Arc::new(Mutex::new(child));
-    let waiter = child.clone();
     std::thread::spawn(move || {
         let mut tail = std::collections::VecDeque::new();
         for line in std::io::BufReader::new(stderr)
@@ -369,22 +462,16 @@ pub fn launch(
             }
             tail.push_back(line);
         }
-        let code = loop {
-            match waiter.lock().unwrap().try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) => {}
-                Err(_) => break None,
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let code = child.wait().ok().and_then(|status| status.code());
         on_exit(code, tail.into());
     });
-    Ok(Running { child })
+    Ok(Running)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

@@ -1,4 +1,6 @@
 //! In-game saves made up of several files inside a game’s private storage.
+use crate::azahar_saves::{is_save_folder, linked, name_inside, pack_changed, read_named, Files};
+use crate::swap::{New, Target, ANY_CASE};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -62,57 +64,44 @@ impl Layout {
         self.valid_title(id) && (!self.user_only || file.starts_with("user/"))
     }
 
-    fn title_folders(self, root: &Path) -> Vec<PathBuf> {
-        let Some(titles) = self.titles else {
-            return if root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                vec![root.to_owned()]
-            } else {
-                Vec::new()
-            };
+    fn title_folders(self, root: &Path) -> io::Result<Vec<PathBuf>> {
+        let titles = match self.titles {
+            None => vec![root.to_owned()],
+            Some(titles) => crate::azahar_saves::dirs(&root.join(titles))?
+                .into_iter()
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|id| self.valid_title(&id.to_string_lossy()))
+                })
+                .collect(),
         };
-        std::fs::read_dir(root.join(titles))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| {
-                e.file_type().is_ok_and(|t| t.is_dir())
-                    && self.valid_title(&e.file_name().to_string_lossy())
-            })
-            .map(|e| {
-                if self.user_only {
-                    e.path().join("user")
-                } else {
-                    e.path()
-                }
-            })
-            .filter(|path| path.symlink_metadata().is_ok_and(|m| m.is_dir()))
-            .collect()
+        let mut found = Vec::new();
+        for title in titles {
+            if !is_save_folder(&title)? {
+                continue;
+            }
+            if !self.user_only {
+                found.push(title);
+                continue;
+            }
+            let user = title.join("user");
+            if is_save_folder(&user)? {
+                found.push(user);
+            }
+        }
+        Ok(found)
     }
 
     /// The game's save files, by their names in a zip, sorted.
-    fn save_files(self, root: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
+    fn save_files(self, root: &Path) -> io::Result<Files> {
         let mut files = Vec::new();
-        for folder in self.title_folders(root) {
+        for folder in self.title_folders(root)? {
             crate::azahar_saves::files_in(&folder, &mut files)?;
         }
-        let mut named: Vec<(String, PathBuf)> = files
-            .into_iter()
-            .filter_map(|path| {
-                let parts: Vec<String> = path
-                    .strip_prefix(root)
-                    .ok()?
-                    .components()
-                    .map(|c| c.as_os_str().to_str().map(String::from))
-                    .collect::<Option<_>>()?;
-                Some((parts.join("/"), path))
-            })
-            .filter(|(name, _)| self.is_save_file(name))
-            .collect();
-        named.sort();
-        named
-            .into_iter()
-            .map(|(name, path)| Ok((name, std::fs::read(path)?)))
-            .collect()
+        read_named(files.into_iter().map(|path| {
+            let name = name_inside(root, &path).filter(|name| self.is_save_file(name));
+            (name, path)
+        }))
     }
 
     /// The game's saves as a zip that comes out the same whenever they haven't changed.
@@ -123,25 +112,11 @@ impl Layout {
 
     /// Packs the game's saves into `zip`, writing it only when they changed, as Azahar's are.
     pub fn pack_into(self, root: &Path, zip: &Path) -> io::Result<()> {
-        let files = self.save_files(root)?;
-        let unchanged = std::fs::read(zip)
-            .ok()
-            .and_then(|bytes| self.read_zip(&bytes).ok())
-            .is_some_and(|mut there| {
-                there.sort();
-                there == files
-            });
-        if unchanged {
-            return Ok(());
-        }
-        match crate::azahar_saves::zip_files(&files)? {
-            Some(bytes) => crate::saves::replace_file(zip, &bytes),
-            None => Ok(()),
-        }
+        pack_changed(zip, &self.save_files(root)?, |bytes| self.read_zip(bytes))
     }
 
     /// The files of a save zip, refused whole if any entry lies outside a game's saves.
-    pub fn read_zip(self, bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
+    pub fn read_zip(self, bytes: &[u8]) -> io::Result<Files> {
         let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
         let mut archive =
             zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| bad(e.to_string()))?;
@@ -165,22 +140,147 @@ impl Layout {
         Ok(files)
     }
 
-    /// Puts a save zip's files in place of the game's saves. Other system files stay; a
-    /// zip with anything other than saves changes nothing.
-    pub fn unpack(self, root: &Path, bytes: &[u8]) -> io::Result<()> {
-        let files = self.read_zip(bytes)?;
-        for folder in self.title_folders(root) {
-            std::fs::remove_dir_all(folder)?;
-        }
-        for (name, body) in files {
-            let path = root.join(name);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(path, body)?;
-        }
-        Ok(())
+    /// What a save zip's files replace: the game's saves, all of them. Other system files stay.
+    pub fn targets(self, root: &Path, files: Files) -> io::Result<Vec<Target>> {
+        let live = self.title_folders(root)?;
+        let depth = self.titles.map_or(0, |titles| {
+            titles.split('/').count() + if self.user_only { 2 } else { 1 }
+        });
+        crate::swap::folders(root, live, files, |_| depth, ANY_CASE)
     }
+}
+
+/// What is at a path, or None when nothing is.
+fn meta_of(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Saves kept by a program outside RomP, such as Lichii's NAND or a native port's own folder,
+/// synced as one zip. Each entry names where a file or folder goes in the zip and where it is
+/// here, so the zip is the same on every computer however the paths differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Folder {
+    entries: Vec<(String, PathBuf)>,
+}
+
+impl Folder {
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.entries.iter().map(|(_, path)| path.as_path())
+    }
+
+    pub fn new(entries: Vec<(String, PathBuf)>) -> Option<Folder> {
+        (!entries.is_empty() && entries.iter().all(|(name, _)| safe_name(name)))
+            .then_some(Folder { entries })
+    }
+
+    fn entry_of(&self, name: &str) -> Option<&(String, PathBuf)> {
+        if !safe_name(name) {
+            return None;
+        }
+        self.entries.iter().find(|(prefix, _)| {
+            name == prefix
+                || name
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+
+    fn save_files(&self) -> io::Result<Files> {
+        let mut found = Vec::new();
+        for (prefix, path) in &self.entries {
+            let Some(meta) = meta_of(path)? else {
+                continue;
+            };
+            if meta.is_symlink() {
+                return Err(linked(path.clone()));
+            }
+            if meta.is_file() {
+                found.push((Some(prefix.clone()), path.clone()));
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            let mut files = Vec::new();
+            crate::azahar_saves::files_in(path, &mut files)?;
+            found.extend(files.into_iter().map(|file| {
+                let name = name_inside(path, &file).map(|name| format!("{prefix}/{name}"));
+                (name.filter(|name| safe_name(name)), file)
+            }));
+        }
+        read_named(found)
+    }
+
+    /// Packs the saves into `zip`, writing it only when they changed. With no saves, any zip
+    /// there is left as it is.
+    pub fn pack_into(&self, zip: &Path) -> io::Result<()> {
+        pack_changed(zip, &self.save_files()?, |bytes| self.read_zip(bytes))
+    }
+
+    /// The files of a save zip, refused whole if any entry lies outside these saves.
+    pub fn read_zip(&self, bytes: &[u8]) -> io::Result<Files> {
+        let bad = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+        let mut archive =
+            zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| bad(e.to_string()))?;
+        let mut files = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| bad(e.to_string()))?;
+            let name = entry.name().map_err(|e| bad(e.to_string()))?.to_string();
+            if entry.is_dir() {
+                continue;
+            }
+            if self.entry_of(&name).is_none() {
+                return Err(bad(format!("{name} is outside the game save folder")));
+            }
+            let mut body = Vec::new();
+            entry.read_to_end(&mut body)?;
+            files.push((name, body));
+        }
+        if files.is_empty() {
+            return Err(bad("no save files in archive".into()));
+        }
+        Ok(files)
+    }
+
+    /// What a save zip's files replace. Each entry the zip has is replaced whole; one it lacks
+    /// is left as it is.
+    pub fn targets(&self, files: Files) -> io::Result<Vec<Target>> {
+        crate::swap::no_clash(&files, ANY_CASE)?;
+        let mut targets: Vec<Target> = Vec::new();
+        for (name, body) in files {
+            let (prefix, path) = self.entry_of(&name).expect("read_zip checked every entry");
+            let at = targets.iter().position(|t| t.path == *path);
+            let new = match name[prefix.len()..].strip_prefix('/') {
+                None => New::File(body),
+                Some(rest) => New::Folder(vec![(rest.split('/').collect(), body)]),
+            };
+            match (at.map(|i| &mut targets[i].new), new) {
+                (None, new) => targets.push(Target {
+                    path: path.clone(),
+                    new,
+                }),
+                (Some(New::Folder(files)), New::Folder(more)) => files.extend(more),
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{name} is there twice"),
+                    ))
+                }
+            }
+        }
+        Ok(targets)
+    }
+}
+
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .split('/')
+            .all(|p| !matches!(p, "" | "." | "..") && !p.contains(['\\', ':']))
 }
 
 #[cfg(test)]
@@ -191,6 +291,10 @@ mod tests {
     const SAVE: &str = "ux0/user/00/savedata/PCSE00286/MainData.bin";
     const TROPHY: &str = "ux0/user/00/trophy/data/NPWR04600_00/TROPUSR.DAT";
     const REGISTRY: &str = "vd0/registry/system.dreg";
+
+    fn unpack(layout: Layout, root: &Path, zip: &[u8]) -> io::Result<()> {
+        crate::swap::replace(root, &layout.targets(root, layout.read_zip(zip)?)?)
+    }
 
     fn put(root: &Path, name: &str, body: &[u8]) {
         let path = root.join(name);
@@ -233,10 +337,10 @@ mod tests {
             "mlc01/usr/save/00050000/1010ed00/user/../bad",
             "mlc01/usr/save/00050000/invalid/user/data",
         ] {
-            assert!(CEMU.unpack(root, &zip_of(&[(bad, b"bad")])).is_err());
+            assert!(unpack(CEMU, root, &zip_of(&[(bad, b"bad")])).is_err());
         }
         put(root, user, b"new");
-        CEMU.unpack(root, &zip).unwrap();
+        unpack(CEMU, root, &zip).unwrap();
         assert_eq!(std::fs::read(root.join(user)).unwrap(), b"progress");
         assert_eq!(std::fs::read(root.join(meta)).unwrap(), b"local");
         assert_eq!(CEMU.pack(root).unwrap().unwrap(), zip);
@@ -274,7 +378,7 @@ mod tests {
             "ux0/user/00/savedata/PCSE00286/Old.bin",
             b"stale",
         );
-        VITA.unpack(there.path(), &zip).unwrap();
+        unpack(VITA, there.path(), &zip).unwrap();
         assert_eq!(std::fs::read(there.path().join(SAVE)).unwrap(), b"progress");
         assert_eq!(std::fs::read(there.path().join(TROPHY)).unwrap(), b"theirs");
         assert!(!there.path().join(REGISTRY).exists());
@@ -287,6 +391,26 @@ mod tests {
         assert!(VITA.pack(empty.path()).unwrap().is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_save_with_a_file_that_cannot_go_in_a_zip_is_refused_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), SAVE, b"progress");
+        let odd = "ux0/user/00/savedata/PCSE00286/12:30.bin";
+        put(dir.path(), odd, b"ONLY");
+        assert!(VITA.pack(dir.path()).is_err());
+        assert!(VITA
+            .pack_into(dir.path(), &dir.path().join("save.zip"))
+            .is_err());
+
+        let path = dir.path().join("ux0/user/00/savedata/PCSE00286");
+        let outside = Folder::new(vec![("save".into(), path)]).unwrap();
+        assert!(outside.save_files().is_err());
+        std::fs::remove_file(dir.path().join(odd)).unwrap();
+        assert_eq!(outside.save_files().unwrap().len(), 1);
+        assert!(VITA.pack(dir.path()).unwrap().is_some());
+    }
+
     #[test]
     fn a_zip_reaching_outside_savedata_is_refused() {
         for name in [REGISTRY, "../x", TROPHY] {
@@ -294,7 +418,7 @@ mod tests {
             assert!(VITA.read_zip(&zip).is_err(), "{name}");
             let dir = tempfile::tempdir().unwrap();
             put(dir.path(), SAVE, b"kept");
-            assert!(VITA.unpack(dir.path(), &zip).is_err());
+            assert!(unpack(VITA, dir.path(), &zip).is_err());
             assert_eq!(std::fs::read(dir.path().join(SAVE)).unwrap(), b"kept");
         }
     }

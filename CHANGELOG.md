@@ -14,10 +14,45 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 - Covers are sharp at every interface size and screen scale: RomP makes them from RomM's large cover, at the size they're shown.
 - A game with no cover shows its title and its console's icon and colour.
+- **Use this computer's save** first backs up RomM's save on this computer, then replaces it. If the backup fails or another device saves in the meantime, RomP leaves the server copy alone.
+- An address typed without `https://` or `http://` is only tried over https, so your sign-in never goes over an unprotected connection you didn't ask for. If your server has no https, type `http://` in front of the address. Servers you are already signed in to keep working.
 
 ### Fixed
 
 - Covers are never cut off, in the library, on a game's page or among similar games.
+- Saves sync only once the emulator has closed and written them. The library stays usable while RomP waits, and a save from an emulator that had to be stopped isn't synced.
+- A web page, an empty file or a damaged download from the server no longer replaces a save, and a save RomP can't read is no longer taken for a missing one.
+- Replacing a save that is a folder, as for Nintendo 3DS, PS Vita and Wii U, no longer risks losing it when the disk is full or RomP is closed halfway.
+- Playing on while a save uploads no longer marks the newer save as synced.
+- Signing out or changing server forgets which saves were synced, so another server's game can't take their place. Saves not sent yet stay on this computer and sync when you sign in to the same server again.
+- Opening Settings while RomP asks which save to keep no longer holds up other syncs and updates. RomP asks again when the game next syncs or starts.
+- Taking a newer save from RomM 5.5 no longer deletes its resume state there, or asks about it, at the next sync.
+- The question whether to play without syncing closes with its game's page, and a download cancelled at the last moment stays cancelled.
+- When a save can't be fetched before a game, the question whether to play anyway says why, and the game's page keeps the reason if you don't.
+- After a crash, a game no longer resumes from a state older than your in-game save. It starts from the save and says so, and the older state stays in the game's backups.
+- When an emulator can't read the save on this computer, RomP says so and copies it to the backups before the game saves over it.
+- When a game's saves are behind a link to another folder, its page says that they aren't synced, and why.
+- Taking a save that is a folder whose name differs only in upper and lower case no longer loses files on Windows and macOS.
+- A read-only file in an old save folder no longer keeps its game from starting or syncing.
+- Files of one game whose names differ only in upper and lower case keep their own saves, and a file named like a Windows device, such as `CON`, can have saves on Windows.
+- An answer to a question about a save is only about the save it was asked about. A save that reaches RomM meanwhile is never replaced, and RomP asks again.
+- When your in-game save changed here and the resume state changed on another device, RomP asks which to keep instead of putting the two together.
+- Resuming a game never goes back behind your in-game save, also after signing out, and a game doesn't start when the save it would replace can't be backed up.
+- Playing on several devices no longer deletes a save state on RomM that RomP hasn't seen, even when RomP closes halfway through a sync.
+- A game that makes its save memory late no longer starts over your save with an empty one.
+- When RomP or the computer goes down while an emulator writes a save made of folders, the last whole save goes to the backups and RomP asks before it syncs what was left.
+- A save with a file that can't be synced under its name is no longer sent without that file.
+- A power cut no longer leaves a save half replaced.
+- Another user of the same RomM server no longer gets the saves of whoever played on this computer before. The first start after the update settles whose the saves already here are, and nobody else gets them later. If RomP can't tell, it keeps them, syncs none of them, and says so on the game's page. An older version of RomP asks anyone else to sign in again.
+- Files of one game with the same name in different folders keep their own saves. Each of them gets a copy of the saves they shared.
+- Signing in finds every save kept for that server, also those of patched games, playthroughs, other files of a game and emulators outside RomP.
+- Unpacking a game no longer fills the disk. RomP stops while 256 MB is still free, says how much the game needs, and removes what it had unpacked.
+- An archive with a file that Windows can't write, or that would land outside the game's folder, is refused before anything is unpacked, and RomP names the file.
+- Switch firmware and mods are unpacked whole before they replace what is installed, and stop before they fill the disk.
+- An empty download is no longer taken for a whole game, and an empty save from RomM is no longer taken for a save.
+- Your sign-in is sent to your RomM server only, also when the server names a file on another host.
+- A CUE or GDI sheet with a line that names no file no longer keeps its game from unpacking.
+- Installing a core again leaves its system files that haven't changed alone, so it works while one of them is open on Windows.
 
 ## [0.25.0] - 2026-12-20
 

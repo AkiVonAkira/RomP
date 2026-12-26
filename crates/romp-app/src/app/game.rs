@@ -1,5 +1,5 @@
 use super::card_covers::{detail_source, show_art};
-use super::save_sync::{PendingLaunch, Synced};
+use super::save_sync::{version_key, Launch, PendingLaunch, Start, Synced};
 use super::{on_ui, with_controller, Controller, SCREEN_GAME, SCREEN_LIBRARY, SCREEN_SETTINGS};
 use crate::bios;
 use crate::cores::{core_for_platform, CoreInfo};
@@ -14,6 +14,7 @@ use crate::restore::{game_window_key, Placement};
 use crate::romm::client::Error;
 use crate::romm::types::ServerFile;
 use crate::rpcs3;
+use crate::session::Ending;
 use crate::store::GameDetail;
 use crate::xemu::{self, Xemu};
 use crate::{GameCard, Shot};
@@ -27,8 +28,6 @@ use std::sync::Arc;
 use tr::tr;
 
 const SIMILAR_LIMIT: u32 = 12;
-/// How long a game that lost its graphics gets to close before it's started again.
-const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(4);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CoverRequest {
@@ -72,6 +71,26 @@ pub(super) fn playable(platform_slug: &str) -> bool {
     core_for_platform(platform_slug).is_some()
         || platform_slug == xemu::PLATFORM
         || (platform_slug == rpcs3::PLATFORM && rpcs3::available())
+        || crate::lichii::plays(platform_slug)
+        || crate::runners::plays(
+            &crate::runners::Config::load(&paths::data_dir()),
+            platform_slug,
+        )
+}
+
+type Unpack = fn(&Path, &dyn Fn() -> bool) -> Result<PathBuf, DownloadError>;
+
+/// How a platform's downloaded archive is unpacked as it arrives, when it is.
+fn unpacker(platform_slug: &str) -> Option<Unpack> {
+    if platform_slug == rpcs3::PLATFORM {
+        return Some(|archive, stop| rpcs3::unpack_game(archive, stop));
+    }
+    let config = crate::runners::Config::load(&paths::data_dir());
+    crate::runners::unpacks(&config, platform_slug).then_some(unpack_folder as Unpack)
+}
+
+fn unpack_folder(archive: &Path, stop: &dyn Fn() -> bool) -> Result<PathBuf, DownloadError> {
+    crate::external::unpack_game(archive, |dir| Some(dir.to_path_buf()), String::new, stop)
 }
 
 /// What started a download: the game page's button, or a game sent from RomM.
@@ -253,7 +272,6 @@ impl Controller {
         });
         self.refresh_game_page(true);
         if let Some(ui) = self.ui() {
-            ui.set_game_status("".into());
             ui.set_game_shots(ModelRc::from(shots));
             ui.set_game_similar(ModelRc::from(similar));
             ui.set_screen(SCREEN_GAME);
@@ -375,13 +393,15 @@ impl Controller {
         if self.shared.store.lock().unwrap().knows_file_choices(id) {
             return;
         }
-        let store = self.shared.store.clone();
+        let store = self.sync_store();
         self.shared.rt.spawn(async move {
             let rom = match client.rom_detail(id).await {
                 Ok(rom) => rom,
                 Err(e) => return tracing::warn!("files of {id}: {e}"),
             };
-            super::save_sync::remember_channel_file(&store, &rom);
+            if super::save_sync::remember_channel_file(&store, &rom).is_err() {
+                return;
+            }
             let Ok(files) = crate::layout::plan(&rom) else {
                 return;
             };
@@ -389,7 +409,7 @@ impl Controller {
                 .iter()
                 .map(|c| c.to_string_lossy().into_owned())
                 .collect();
-            store.lock().unwrap().set_file_choices(id, &choices);
+            let _ = store.with(|store| store.set_file_choices(id, &choices));
             on_ui(move |c| {
                 if c.current_game_id() == Some(id) {
                     c.refresh_file_controls(id);
@@ -588,20 +608,37 @@ impl Controller {
         self.refresh_file_controls(detail.id);
         self.refresh_patches(detail.id);
         ui.set_game_can_download(!self.offline.get() && self.downloading_id().is_none());
-        if !playable {
-            ui.set_game_status(tr!("RomP can't play {} games yet.", detail.platform).into());
-        } else if !on_server && !downloaded {
-            ui.set_game_status(match detail.server_file {
-                ServerFile::Physical => {
-                    tr!("This is a physical copy: your server has no file to download.").into()
+        self.render_game_status(&detail);
+    }
+
+    fn render_game_status(&self, detail: &GameDetail) {
+        let Some(ui) = self.ui() else { return };
+        let text = self
+            .game_statuses
+            .borrow()
+            .get(&detail.id)
+            .cloned()
+            .unwrap_or_else(|| {
+                if !playable(&detail.platform_slug) {
+                    tr!("RomP can't play {} games yet.", detail.platform)
+                } else if detail.server_file != ServerFile::Present
+                    && downloaded_path(detail).is_none()
+                {
+                    match detail.server_file {
+                        ServerFile::Physical => {
+                            tr!("This is a physical copy: your server has no file to download.")
+                        }
+                        _ => tr!("This game's file is missing on your server."),
+                    }
+                } else if self.downloading_id().is_some_and(|d| d != detail.id) {
+                    tr!("Another download is in progress.")
+                } else if self.offline.get() && downloaded_path(detail).is_none() {
+                    tr!("Connect to your server to download this game.")
+                } else {
+                    String::new()
                 }
-                _ => tr!("This game's file is missing on your server.").into(),
             });
-        } else if self.downloading_id().is_some_and(|d| d != detail.id) {
-            ui.set_game_status(tr!("Another download is in progress.").into());
-        } else if self.offline.get() && downloaded_path(&detail).is_none() {
-            ui.set_game_status(tr!("Connect to your server to download this game.").into());
-        }
+        ui.set_game_status(text.into());
     }
 
     pub(super) fn load_game_cover(&self, detail: &GameDetail) {
@@ -713,11 +750,8 @@ impl Controller {
         *self.downloading.borrow_mut() = Some((detail.id, cancel.clone(), origin.clone()));
         self.download_fraction.set(0.0);
         let looking = origin == Origin::Library;
-        if !looking && self.current_game().map(|g| g.id) == Some(detail.id) {
-            if let Some(ui) = self.ui() {
-                ui.set_game_progress(0.0);
-                ui.set_game_status(tr!("Downloading…").into());
-            }
+        if !looking {
+            self.game_status(detail.id, tr!("Downloading…"));
         }
         let library = self.library_folder();
         self.refresh_game_page(false);
@@ -730,12 +764,14 @@ impl Controller {
             }
             Origin::Install(_) => None,
         };
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let last = AtomicU64::new(u64::MAX);
             let progress = |done: u64, total: u64| {
                 let permille = done.saturating_mul(1000) / total.max(1);
                 if last.swap(permille / 10, Ordering::Relaxed) != permille / 10 {
-                    on_ui(move |c| c.download_progress(id, permille as f32 / 1000.0));
+                    library_session
+                        .on_ui(move |c| c.download_progress(id, permille as f32 / 1000.0));
                 }
             };
             let roms = paths::server_roms_dir(client.base().as_str());
@@ -765,14 +801,23 @@ impl Controller {
                 store.lock().unwrap().set_file_choices(id, &choices);
             }
             let mut result = downloaded.map(|d| d.launch);
+            // Left packed, so choosing Download again goes on from here.
+            if result.is_ok() && cancel.load(Ordering::SeqCst) {
+                result = Err(DownloadError::Cancelled);
+            }
             if let Ok(path) = &result {
-                if detail.platform_slug == rpcs3::PLATFORM && rpcs3::is_archive(path) {
-                    on_ui(move |c| c.game_status(id, tr!("Unpacking…")));
+                let unpack = crate::external::is_archive(path)
+                    .then(|| unpacker(&detail.platform_slug))
+                    .flatten();
+                if let Some(unpack) = unpack {
+                    library_session.on_ui(move |c| c.game_status(id, tr!("Unpacking…")));
                     let archive = path.clone();
-                    result = tokio::task::spawn_blocking(move || rpcs3::unpack_game(&archive))
-                        .await
-                        .unwrap_or_else(|e| Err(e.to_string()))
-                        .map_err(DownloadError::Unpack);
+                    let stop = cancel.clone();
+                    result = tokio::task::spawn_blocking(move || {
+                        unpack(&archive, &|| stop.load(Ordering::SeqCst))
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(DownloadError::Unpack(e.to_string())));
                 }
             }
             let mut missing = Vec::new();
@@ -800,7 +845,7 @@ impl Controller {
                     }
                 };
             }
-            on_ui(move |c| c.download_finished(id, result, missing, fetched));
+            library_session.on_ui(move |c| c.download_finished(id, result, missing, fetched));
         });
     }
 
@@ -826,11 +871,21 @@ impl Controller {
         missing: Vec<String>,
         fetched: bool,
     ) {
-        let origin = self
+        let (cancelled, origin) = self
             .downloading
             .borrow_mut()
             .take()
-            .map_or(Origin::Page, |(_, _, origin)| origin);
+            .map_or((false, Origin::Page), |(_, cancel, origin)| {
+                (cancel.load(Ordering::SeqCst), origin)
+            });
+        // Cancelled after the last byte arrived, as while it was unpacked or its BIOS fetched.
+        let result = result.and_then(|path| {
+            if cancelled {
+                Err(DownloadError::Cancelled)
+            } else {
+                Ok(path)
+            }
+        });
         let romm_cancelled = match &origin {
             Origin::Install(id) => self.installs.borrow().cancelled_by_romm(id),
             Origin::Page | Origin::Library => false,
@@ -862,12 +917,11 @@ impl Controller {
             }
             Err(e) => e.to_string(),
         };
-        if !nothing_found && self.current_game().map(|g| g.id) == Some(id) {
-            if let Some(ui) = self.ui() {
-                ui.set_game_status(status.into());
-            }
+        if !nothing_found {
+            self.game_status(id, status);
         }
         self.refresh_game_page(true);
+        self.reload_games();
         match origin {
             Origin::Install(request_id) => self.install_finished(request_id, outcome),
             Origin::Page | Origin::Library => self.pump_installs(),
@@ -908,27 +962,58 @@ impl Controller {
     }
 
     fn prepare_game(&self, slot: Option<u8>) {
-        let Some(ui) = self.ui() else { return };
         let Some(detail) = self.current_game() else {
             return;
         };
         // Taken now, so asking again while this run gets ready can't change what it is.
         let install = self.install_run.take();
+        if self.closing.get().is_some() {
+            self.game_status(
+                detail.id,
+                tr!("Still syncing your saves. Try again in a moment."),
+            );
+            return;
+        }
         if self.running.borrow().is_some() || self.preparing.get() {
-            ui.set_game_status(tr!("A game is already running.").into());
+            self.game_status(detail.id, tr!("A game is already running."));
             return;
         }
         if self.update_working.get() {
-            ui.set_game_status(tr!("RomP is updating. Play once it has restarted.").into());
+            self.game_status(
+                detail.id,
+                tr!("RomP is updating. Play once it has restarted."),
+            );
             return;
         }
-        if self.syncing_game.get() == Some(detail.id) || self.syncs.borrow().syncing(detail.id) {
-            ui.set_game_status(tr!("Still syncing your saves. Try again in a moment.").into());
+        if !self.knows_saves() {
+            self.game_status(detail.id, super::save_sync::unknown_account_text());
+            return;
+        }
+        if self.syncs.borrow().syncing(detail.id) {
+            self.game_status(
+                detail.id,
+                tr!("Still syncing your saves. Try again in a moment."),
+            );
+            return;
+        }
+        if self.choosing_save(&detail) {
+            self.says_saves_apart(&detail);
             return;
         }
         let Some(rom) = downloaded_path(&detail) else {
             return;
         };
+        self.clear_conflict();
+        if let Some(outside) = super::outside::outside_for(&detail, Some(&rom)) {
+            return self.play_outside(detail, rom, outside);
+        }
+        if crate::runners::NATIVE.contains(&detail.platform_slug.as_str()) {
+            let (manifest, config) = (crate::runners::MANIFEST, crate::runners::CONFIG);
+            self.game_status(detail.id,
+                tr!("RomP starts this game once its folder has a {manifest}, or {config} names a program for its platform.", manifest, config),
+            );
+            return;
+        }
         if detail.platform_slug == xemu::PLATFORM {
             return self.play_with_xemu(detail, rom);
         }
@@ -946,16 +1031,20 @@ impl Controller {
             return;
         };
         if crate::cores::refuses_file(core.id, &rom) {
-            ui.set_game_status(
-                tr!("RomP can't play PS Vita .pkg games. It plays them as a .zip or .vpk.").into(),
+            self.game_status(
+                detail.id,
+                tr!("RomP can't play PS Vita .pkg games. It plays them as a .zip or .vpk."),
             );
             return;
         }
+        let Some(game) = self.game_saves_for(&detail, core) else {
+            return;
+        };
         self.requested_slot.set(slot);
         self.install_starting.set(install);
         self.preparing.set(true);
         self.show_update();
-        ui.set_game_status(tr!("Getting ready…").into());
+        self.game_status(detail.id, tr!("Getting ready…"));
         let cores = self.shared.cores.clone();
         let http = self.shared.http.clone();
         let client = self.client.borrow().clone();
@@ -973,11 +1062,12 @@ impl Controller {
         }
         let id = detail.id;
         let known = self.channels.get();
-        let sync = self
-            .sync_device()
-            .map(|device| (device, self.game_saves_for(&detail, core)))
-            .filter(|_| !offline);
-        let store = self.shared.store.clone();
+        let sync = self.sync_device().filter(|_| !offline).map(|device| {
+            let version = self.shared.store.lock().unwrap().get(&version_key(&game));
+            (device, game, version)
+        });
+        let store = self.sync_store();
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let rom = if let Some(patch) = patch {
                 match patch
@@ -986,7 +1076,7 @@ impl Controller {
                 {
                     Ok(path) => path,
                     Err(message) => {
-                        on_ui(move |c| {
+                        library_session.on_ui(move |c| {
                             c.preparing.set(false);
                             c.game_status(id, message);
                         });
@@ -1007,7 +1097,8 @@ impl Controller {
                 Some(path) => Ok(path),
                 None => {
                     let name = core.name;
-                    on_ui(move |c| c.game_status(id, tr!("Installing {name}…", name)));
+                    library_session
+                        .on_ui(move |c| c.game_status(id, tr!("Installing {name}…", name)));
                     cores.install(&http, base, core).await
                 }
             };
@@ -1015,7 +1106,7 @@ impl Controller {
             let core_path = match core_path {
                 Ok(path) if !crate::cores::system_files_present(core, &system) => {
                     let name = core.name;
-                    on_ui(move |c| {
+                    library_session.on_ui(move |c| {
                         c.game_status(id, tr!("Installing {name}'s system files…", name));
                     });
                     crate::cores::install_system_files(
@@ -1047,19 +1138,15 @@ impl Controller {
             }
             if let (Some(client), true) = (&client, achievements && !offline) {
                 if let Ok(rom) = client.rom_detail(id).await {
-                    super::save_sync::remember_channel_file(&store, &rom);
+                    let _ = super::save_sync::remember_channel_file(&store, &rom);
                     if let Some(hash) = rom.ra_hash.filter(|h| !h.is_empty()) {
-                        on_ui(move |c| *c.ra_hash.borrow_mut() = Some((id, hash)));
+                        library_session.on_ui(move |c| *c.ra_hash.borrow_mut() = Some((id, hash)));
                     }
                 }
             }
             let sram = match (&client, sync) {
-                (Some(client), Some((device, game))) => {
-                    on_ui(move |c| c.game_status(id, tr!("Syncing your save…")));
-                    let version = store
-                        .lock()
-                        .unwrap()
-                        .get(&super::save_sync::version_key(&game));
+                (Some(client), Some((device, game, version))) => {
+                    library_session.on_ui(move |c| c.game_status(id, tr!("Syncing your save…")));
                     let (channels, result) = super::save_sync::sync_before_play(
                         client,
                         &store,
@@ -1070,14 +1157,16 @@ impl Controller {
                     )
                     .await;
                     let base = client.base().clone();
-                    on_ui(move |c| {
+                    library_session.on_ui(move |c| {
                         c.heard_channels(&base, channels);
                     });
                     Some(result)
                 }
                 _ => None,
             };
-            on_ui(move |c| c.launch_ready(detail, rom, core, core_path, missing, sram));
+            let synced = sram.map(|result| (result, store.told()));
+            library_session
+                .on_ui(move |c| c.launch_ready(detail, rom, core, core_path, missing, synced));
         });
     }
 
@@ -1088,11 +1177,14 @@ impl Controller {
         let http = self.shared.http.clone();
         let client = self.client.borrow().clone();
         let offline = self.offline.get();
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let id = detail.id;
             let xemu = Xemu::new(paths::cores_dir().join("xemu"));
             let exe = xemu
-                .ensure(&http, offline, |f| fetching_status(id, "xemu", f))
+                .ensure(&http, offline, |f| {
+                    fetching_status(library_session, id, "xemu", f);
+                })
                 .await;
             let hdd = match exe {
                 Ok(_) => {
@@ -1119,7 +1211,7 @@ impl Controller {
                 }
             }
             let ready = exe.and_then(|exe| hdd.map(|hdd| (exe, hdd)));
-            on_ui(move |c| c.launch_xemu(detail, rom, ready, missing));
+            library_session.on_ui(move |c| c.launch_xemu(detail, rom, ready, missing));
         });
     }
 
@@ -1143,7 +1235,7 @@ impl Controller {
         let (Some(bootrom), Some(flash)) = (bios.bootrom, bios.flash) else {
             return;
         };
-        let save_dir = paths::game_save_dir(&paths::data_dir(), &self.server(), detail.id);
+        let save_dir = self.save_dir(detail.id);
         let hdd = match xemu::prepare_hdd(&template, &save_dir) {
             Ok(hdd) => hdd,
             Err(e) => {
@@ -1179,10 +1271,9 @@ impl Controller {
                 tr!("Could not write {name}'s settings: {e}", name = "xemu", e),
             );
         }
-        let id = detail.id;
         let on_exit = move |code: Option<i32>, log: Vec<String>| {
             let _ = slint::invoke_from_event_loop(move || {
-                with_controller(|c| c.external_closed(id, "xemu", code, log));
+                with_controller(|c| c.external_closed("xemu", code, log));
             });
         };
         match xemu::launch(&exe, &config_path, &rom, prefs.fullscreen, on_exit) {
@@ -1223,10 +1314,9 @@ impl Controller {
             fullscreen: prefs.fullscreen,
             volume: prefs.volume,
         };
-        let id = detail.id;
         let on_exit = move |code: Option<i32>, log: Vec<String>| {
             let _ = slint::invoke_from_event_loop(move || {
-                with_controller(|c| c.pico8_closed(id, code, log));
+                with_controller(|c| c.pico8_closed(code, log));
             });
         };
         match pico8::launch(exe, &config, on_exit) {
@@ -1251,6 +1341,7 @@ impl Controller {
         let http = self.shared.http.clone();
         let client = self.client.borrow().clone();
         let offline = self.offline.get();
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let id = detail.id;
             let emulator = rpcs3::emulator(paths::cores_dir().join("rpcs3"));
@@ -1260,7 +1351,7 @@ impl Controller {
                     rpcs3::releases().as_deref(),
                     offline,
                     std::time::SystemTime::now(),
-                    |f| fetching_status(id, "RPCS3", f),
+                    |f| fetching_status(library_session, id, "RPCS3", f),
                 )
                 .await;
             let system = paths::system_dir();
@@ -1284,7 +1375,7 @@ impl Controller {
             let pup = rpcs3::find_firmware(&bios::ps3_dir(&system));
             let ready = match (exe, pup) {
                 (Ok(exe), Some(pup)) if !home.firmware_installed() => {
-                    on_ui(move |c| {
+                    library_session.on_ui(move |c| {
                         c.game_status(id, tr!("Installing the PS3 system software…"));
                     });
                     tokio::task::spawn_blocking(move || {
@@ -1295,7 +1386,7 @@ impl Controller {
                 }
                 (exe, _) => exe,
             };
-            on_ui(move |c| c.launch_rpcs3(detail, rom, ready, missing));
+            library_session.on_ui(move |c| c.launch_rpcs3(detail, rom, ready, missing));
         });
     }
 
@@ -1352,10 +1443,9 @@ impl Controller {
                 tr!("Could not write {name}'s settings: {e}", name = "RPCS3", e),
             );
         }
-        let id = detail.id;
         let on_exit = move |code: Option<i32>, log: Vec<String>| {
             let _ = slint::invoke_from_event_loop(move || {
-                with_controller(|c| c.external_closed(id, "RPCS3", code, log));
+                with_controller(|c| c.external_closed("RPCS3", code, log));
             });
         };
         match rpcs3::launch(&exe, &home, &config_path, &boot, prefs.fullscreen, on_exit) {
@@ -1373,30 +1463,25 @@ impl Controller {
         }
     }
 
-    fn pico8_closed(&self, id: i64, code: Option<i32>, log: Vec<String>) {
-        // macOS kills a downloaded program it has not been told to trust before it says a word.
+    fn pico8_closed(&self, code: Option<i32>, log: Vec<String>) {
         if cfg!(target_os = "macos") && code.is_none() && log.is_empty() {
-            self.game_closed(None, None, false);
-            return self.game_status(
-                id,
-                tr!("macOS stopped PICO-8 from starting. Open PICO-8 once yourself, then try again."),
+            let error = tr!(
+                "macOS stopped PICO-8 from starting. Open PICO-8 once yourself, then try again."
             );
+            return self.game_closed(None, None, false, Ending::of_program(code), Some(error));
         }
-        self.external_closed(id, pico8::NAME, code, log);
+        self.external_closed(pico8::NAME, code, log);
     }
 
-    fn external_closed(&self, id: i64, name: &str, code: Option<i32>, log: Vec<String>) {
-        self.game_closed(None, None, false);
-        if code != Some(0) {
-            let detail = log.last().cloned().unwrap_or_default();
+    pub(super) fn external_closed(&self, name: &str, code: Option<i32>, log: Vec<String>) {
+        let error = (code != Some(0)).then(|| {
             tracing::warn!("{name} exited with {code:?}:\n{}", log.join("\n"));
-            self.game_status(
-                id,
-                format!("{name} stopped unexpectedly. {detail}")
-                    .trim()
-                    .to_string(),
-            );
-        }
+            let detail = log.last().cloned().unwrap_or_default();
+            format!("{name} stopped unexpectedly. {detail}")
+                .trim()
+                .to_string()
+        });
+        self.game_closed(None, None, false, Ending::of_program(code), error);
     }
 
     fn refresh_version_controls(&self, id: i64) {
@@ -1525,6 +1610,7 @@ impl Controller {
         };
         self.reload_games();
         self.open_game(id);
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let result = client.set_main_version(id).await;
             // RomM clears the old main version's siblings too, which can change what other cards
@@ -1533,7 +1619,7 @@ impl Controller {
                 Ok(()) => client.picked_rom_ids().await.ok(),
                 Err(_) => None,
             };
-            on_ui(move |c| {
+            library_session.on_ui(move |c| {
                 if let Some(picks) = picks.filter(|p| !p.is_empty()) {
                     c.shared.store.lock().unwrap().set_picks(&picks);
                     c.reload_games();
@@ -1553,10 +1639,13 @@ impl Controller {
     }
 
     pub(super) fn game_status(&self, id: i64, text: String) {
-        if self.current_game().map(|g| g.id) == Some(id) {
-            if let Some(ui) = self.ui() {
-                ui.set_game_status(text.into());
-            }
+        if text.is_empty() {
+            self.game_statuses.borrow_mut().remove(&id);
+        } else {
+            self.game_statuses.borrow_mut().insert(id, text.clone());
+        }
+        if let Some(detail) = self.current_game().filter(|d| d.id == id) {
+            self.render_game_status(&detail);
         }
     }
 
@@ -1567,7 +1656,7 @@ impl Controller {
         core: &'static CoreInfo,
         core_path: Result<PathBuf, String>,
         missing: Vec<String>,
-        sram: Option<Result<Synced, Error>>,
+        synced: Option<(Result<Synced, Error>, Option<String>)>,
     ) {
         let core_path = match core_path {
             Ok(path) => path,
@@ -1582,38 +1671,58 @@ impl Controller {
             self.show_update();
             return self.game_status(detail.id, bios::missing_message(&missing));
         }
+        let start = Start::Core { core, core_path };
+        let (sram, note) = synced.map_or((None, None), |(result, note)| (Some(result), note));
+        self.launch_synced(Launch { detail, rom, start }, sram, note);
+    }
+
+    /// Starts a game once its saves synced, asking first when they conflict or couldn't sync.
+    /// `note` is what the sync has to tell the player.
+    pub(super) fn launch_synced(
+        &self,
+        launch: Launch,
+        sram: Option<Result<Synced, Error>>,
+        mut note: Option<String>,
+    ) {
+        let id = launch.detail.id;
         match sram {
-            Some(Ok(Synced::Unreadable)) => {
+            Some(Ok(Synced::Sram(crate::saves::SramOutcome::Unreadable))) => {
                 // Asking again would find the same, and the save here still plays.
-                self.shared.store.lock().unwrap().remove_pending(detail.id);
-                self.game_status(detail.id, super::save_sync::unreadable_text());
+                self.shared.store.lock().unwrap().remove_pending(id);
+                note = Some(super::save_sync::unreadable_text());
             }
             Some(Ok(synced)) => {
                 if let Some(conflict) = synced.conflict() {
-                    return self.show_conflict(PendingLaunch {
-                        detail,
-                        rom,
-                        core,
-                        core_path,
-                        conflict,
-                    });
+                    return self.show_conflict(PendingLaunch { launch, conflict });
                 }
             }
+            Some(Err(Error::Linked(link))) => note = Some(super::save_sync::linked_text(&link)),
             Some(Err(e)) if super::save_sync::asks_before_playing(&e) => {
                 tracing::warn!("save sync before launch: {e}");
-                return self.open_dialog(super::collections::DialogAction::PlayUnsynced(Box::new(
-                    super::save_sync::Launch {
-                        detail,
-                        rom,
-                        core,
-                        core_path,
-                    },
-                )));
+                if !self.on_game_page(id) {
+                    self.preparing.set(false);
+                    self.show_update();
+                    return self.game_status(id, tr!("Couldn't sync saves: {e}.", e));
+                }
+                return self.open_dialog(super::collections::DialogAction::PlayUnsynced(
+                    Box::new(launch),
+                    e.to_string(),
+                ));
             }
             Some(Err(e)) => tracing::warn!("save sync before launch: {e}"),
             _ => {}
         }
-        self.start_game(detail, rom, core, core_path);
+        self.begin(launch, note);
+    }
+
+    /// `note` is shown on the game's page once the game has started.
+    pub(super) fn begin(&self, launch: Launch, note: Option<String>) {
+        match launch.start {
+            Start::Core { core, core_path } => {
+                self.start_game(launch.detail, launch.rom, core, core_path, note);
+            }
+            Start::Outside(start) => self.start_outside(launch.detail, *start, note),
+        }
     }
 
     /// How a console's games are drawn: the player's choice, or the console's default.
@@ -1651,29 +1760,57 @@ impl Controller {
         rom: PathBuf,
         core: &'static CoreInfo,
         core_path: PathBuf,
+        note: Option<String>,
     ) {
         self.preparing.set(false);
         self.show_update();
-        let saves = self.game_saves_for(&detail, core);
-        if let Err(e) = crate::saves::make_save_folder(&saves) {
-            tracing::warn!("making {}'s save folder: {e}", detail.title);
-        }
+        let Some(saves) = self.game_saves_for(&detail, core) else {
+            return;
+        };
+        let ready = {
+            let mut store = self.shared.store.lock().unwrap();
+            crate::saves::begin_play(&mut store, &saves)
+        };
+        let resume = || crate::saves::may_resume(&saves);
+        let goes_on =
+            match ready.and_then(|()| resume().inspect_err(|_| crate::saves::end_play(&saves))) {
+                Ok(goes_on) => goes_on,
+                Err(e) => {
+                    tracing::warn!("readying {}'s saves: {e}", detail.title);
+                    return self.game_status(detail.id, tr!("Could not start the game: {e}", e));
+                }
+            };
         let states_dir = saves.states_dir();
-        let save_dir = saves.dir;
         let prefs = self.prefs.get();
         let states = crate::cores::saves_states(core.id);
+        let save_dir = saves.dir.clone();
         let reliable = states && crate::cores::resumes_reliably(core.id);
         let achievements = self.achievements_launch(&detail);
         let hardcore = achievements.as_ref().is_some_and(|a| a.hardcore);
         let requested = self.requested_slot.take().filter(|_| !hardcore && states);
         self.played_slot.set(requested);
-        let load_slot = requested.or_else(|| {
-            (reliable
-                && prefs.resume
-                && !hardcore
-                && states_dir.join(crate::saves::AUTO_STATE).exists())
-            .then_some(0)
-        });
+        let resumes = requested.is_none()
+            && reliable
+            && prefs.resume
+            && !hardcore
+            && states_dir.join(crate::saves::AUTO_STATE).exists();
+        let load_slot = requested.or((resumes && goes_on).then_some(0));
+        let mut note = note;
+        if resumes {
+            tracing::info!(
+                rom_id = detail.id,
+                "starting from {}",
+                if goes_on {
+                    "the state it left off with"
+                } else {
+                    "the in-game save, which is newer than the state it left off with"
+                }
+            );
+        }
+        if resumes && !goes_on {
+            let newer = tr!("Started from your in-game save, as it is newer than where you left off. The older state is in this game's backups.");
+            note = Some(super::save_sync::with_note(newer, note));
+        }
         let game_mappings = Rc::new(RefCell::new(
             self.mappings.borrow().for_console(&detail.platform_slug),
         ));
@@ -1804,6 +1941,15 @@ impl Controller {
             achievements,
             look: Some(self.look_options(&detail.platform_slug)),
             smoke: None,
+            save_not_read: {
+                let id = detail.id;
+                Box::new(move |text| {
+                    with_controller(|c| {
+                        c.game_status(id, text.clone());
+                        *c.play_note.borrow_mut() = Some(text);
+                    });
+                })
+            },
             screenshot_taken: {
                 let id = detail.id;
                 Box::new(move |path| {
@@ -1823,26 +1969,29 @@ impl Controller {
                 })
             },
         };
-        let on_closed = move |identity, hardcore| {
-            let _ = slint::invoke_from_event_loop(move || {
-                with_controller(|c| c.game_closed(Some(core), identity, hardcore));
-            });
+        let id = detail.id;
+        let on_closing = move || with_controller(|c| c.game_closing(id));
+        let on_closed = move |identity, hardcore, ending| {
+            on_ui(move |c| c.game_closed(Some(core), identity, hardcore, ending, None));
         };
         let open_controllers = || {
             let _ = slint::invoke_from_event_loop(|| with_controller(|c| c.open_players()));
         };
-        match play::launch(options, on_closed, open_controllers) {
+        match play::launch(options, on_closing, on_closed, open_controllers) {
             Ok(running) => {
                 *self.running.borrow_mut() = Some(running);
                 *self.game_mappings.borrow_mut() =
                     Some((detail.platform_slug.clone(), game_mappings));
-                self.game_status(detail.id, String::new());
+                self.game_status(detail.id, note.clone().unwrap_or_default());
+                *self.start_notice.borrow_mut() = note;
+                self.play_note.take();
                 self.record_play(detail.id);
                 *self.playing.borrow_mut() = Some(detail);
                 self.show_update();
                 self.opengl_trying.set(trying);
             }
             Err(e) => {
+                crate::saves::end_play(&saves);
                 self.graphics_notice.take();
                 self.game_status(
                     detail.id,
@@ -1931,7 +2080,11 @@ impl Controller {
     /// Restarts the game after a graphics or disc key failure, once nothing is still running
     /// or syncing, and only while its page is still the one open.
     pub(super) fn retry_after_close(&self) {
-        if self.running.borrow().is_some() || self.syncing_game.get().is_some() {
+        if self.running.borrow().is_some() {
+            return;
+        }
+        let retry = self.game_retry.get();
+        if retry.is_some_and(|(id, _)| self.syncs.borrow().syncing(id)) {
             return;
         }
         let Some((id, trial)) = self.game_retry.take() else {
@@ -1953,7 +2106,8 @@ impl Controller {
             );
             self.keep_on_opengl(core);
         }
-        let Some(notice) = self.graphics_notice.take() else {
+        let notice = self.graphics_notice.take();
+        let Some(notice) = notice.or(self.start_notice.take()) else {
             return;
         };
         if let Some(running) = self.running.borrow().as_ref() {
@@ -1965,19 +2119,45 @@ impl Controller {
         }
     }
 
+    /// The game's window has closed and its emulator is finishing. The game still counts as
+    /// running, its save as waiting to sync, and quitting waits, until `game_closed`.
+    fn game_closing(&self, id: i64) {
+        let Some(detail) = self.playing.borrow().clone().filter(|d| d.id == id) else {
+            return;
+        };
+        self.shared.store.lock().unwrap().add_pending(id);
+        let token = self.syncs.borrow_mut().begin(id, detail.title);
+        self.closing.set(Some(token));
+    }
+
+    /// Stops an emulator that is still running as RomP quits, and leaves its save for the next
+    /// start to sync.
+    pub(super) fn stop_running(&self) {
+        let Some(stopping) = self.running.take().and_then(|game| game.stop()) else {
+            return;
+        };
+        let ending = stopping.wait();
+        let Some(detail) = self.playing.take() else {
+            return;
+        };
+        self.shared.store.lock().unwrap().add_pending(detail.id);
+        if let Some(game) = self.game_saves(&detail) {
+            self.trusted(&game, ending);
+            crate::saves::note_left_off(&game);
+        }
+    }
+
     fn game_closed(
         &self,
         core: Option<&'static CoreInfo>,
         identity: Option<CoreIdentity>,
         hardcore: bool,
+        ending: Ending,
+        launch_error: Option<String>,
     ) {
-        let running = self.running.borrow_mut().take();
+        self.running.borrow_mut().take();
         self.game_mappings.borrow_mut().take();
         self.opengl_trying.take();
-        if let (Some(running), Some(_)) = (&running, self.game_retry.get()) {
-            // The game starts again on the same saves, so the old emulator has to be gone first.
-            running.wait_exit(RETRY_AFTER);
-        }
         // Set when the emulator was moved to OpenGL and its game then never showed a picture.
         let unseen_notice = self
             .game_retry
@@ -1990,6 +2170,7 @@ impl Controller {
         self.pump_installs();
         self.save_players();
         let playing = self.playing.borrow_mut().take();
+        let outside = self.outside_saves.borrow_mut().take();
         self.show_update();
         if let Some(detail) = playing
             .as_ref()
@@ -2004,10 +2185,22 @@ impl Controller {
         }
         if let Some(detail) = playing {
             let id = detail.id;
-            self.after_play(detail, core, identity, hardcore);
-            if let Some(notice) = unseen_notice {
+            let game = core
+                .and_then(|core| self.game_saves_for(&detail, core))
+                .or(outside);
+            let trusted = game.as_ref().is_none_or(|game| self.trusted(game, ending));
+            if let Some(game) = &game {
+                crate::saves::note_left_off(game);
+            }
+            if trusted {
+                self.after_play(detail, game, identity, hardcore, launch_error.is_some());
+            }
+            if let Some(notice) = launch_error.or(unseen_notice) {
                 self.game_status(id, notice);
             }
+        }
+        if let Some(token) = self.closing.take() {
+            self.sync_ended(token);
         }
         self.retry_after_close();
     }
@@ -2016,8 +2209,8 @@ impl Controller {
         let Some(detail) = self.current_game() else {
             return;
         };
-        if self.running.borrow().is_some() || self.preparing.get() {
-            return self.game_status(detail.id, tr!("Close the running game first."));
+        if !self.can_modify_saves(detail.id) {
+            return;
         }
         // RomM's own files are never RomP's to delete, whatever asked for it.
         if self.plays_from_library(&detail) {
@@ -2028,11 +2221,7 @@ impl Controller {
         }
         let _ = std::fs::remove_dir_all(super::patches::cache_dir(&self.server(), detail.id));
         let _ = std::fs::remove_dir_all(paths::unpacked_dir().join(detail.id.to_string()));
-        crate::azahar_saves::remove_installed_for_game(&paths::game_save_dir(
-            &paths::data_dir(),
-            &self.server(),
-            detail.id,
-        ));
+        crate::azahar_saves::remove_installed_for_game(&self.save_dir(detail.id));
         self.shared
             .store
             .lock()
@@ -2057,8 +2246,13 @@ fn save_look(
 }
 
 /// Says on the game page that a standalone emulator is being installed or updated.
-fn fetching_status(id: i64, name: &'static str, fetching: crate::external::Fetch) {
-    on_ui(move |c| {
+pub(super) fn fetching_status(
+    library_session: super::LibrarySession,
+    id: i64,
+    name: &'static str,
+    fetching: crate::external::Fetch,
+) {
+    library_session.on_ui(move |c| {
         let text = match fetching {
             crate::external::Fetch::Installing => tr!("Installing {name}…", name),
             crate::external::Fetch::Updating => tr!("Updating {name}…", name),
@@ -2085,6 +2279,145 @@ mod tests {
             assert!(!first.current(slot.get(), Some(first.room)));
             assert!(!first.current(None, Some(first.room)));
         }
+    }
+
+    #[test]
+    fn resumed_download_follows_its_page() {
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        c.open_game(1);
+        c.game_status(1, "Paused".into());
+        let game = c.current_game().unwrap();
+        *c.client.borrow_mut() = Some(crate::romm::client::Client::new(
+            "http://localhost/".parse().unwrap(),
+        ));
+        c.start_download(game, Origin::Page, None);
+        c.open_game(2);
+        assert_ne!(ui.get_game_status(), "Downloading…");
+        c.open_game(1);
+        assert_eq!(ui.get_game_status(), "Downloading…");
+        c.cancel_download();
+    }
+
+    /// A thread has one test window, so each case gets a thread.
+    fn each_in_its_own_window<T: Send + 'static>(cases: [T; 2], test: fn(T)) {
+        for case in cases {
+            let done = std::thread::spawn(move || test(case)).join();
+            done.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        }
+    }
+
+    #[test]
+    fn a_download_cancelled_after_its_last_byte_is_not_installed() {
+        each_in_its_own_window([true, false], |cancelled| {
+            let (c, ui, dir) = super::super::test_ui::controller();
+            c.open_game(1);
+            let path = dir.path().join("First.sfc");
+            std::fs::write(&path, b"rom").unwrap();
+            let cancel = Arc::new(AtomicBool::new(false));
+            *c.downloading.borrow_mut() = Some((1, cancel, Origin::Page));
+            if cancelled {
+                c.cancel_download();
+            }
+            c.download_finished(1, Ok(path), Vec::new(), true);
+            assert_eq!(ui.get_game_downloaded(), !cancelled);
+            let kept = c.shared.store.lock().unwrap().game(1).unwrap().local_path;
+            assert_eq!(kept.is_some(), !cancelled);
+        });
+    }
+
+    #[test]
+    fn a_download_cancelled_at_its_end_does_nothing_more() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        let server = c.shared.rt.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/roms/1"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 1, "platform_id": 1, "platform_slug": "snes", "fs_name": "First.sfc",
+                    "fs_path": "roms/snes", "has_multiple_files": false,
+                    "files": [{"id": 1, "file_name": "First.sfc", "file_path": "roms/snes",
+                               "file_size_bytes": 3, "sha1_hash": null}]
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(query_param("file_ids", "1"))
+                .respond_with(ResponseTemplate::new(200).set_body_string("rom"))
+                .expect(1)
+                .mount(&server)
+                .await;
+            server
+        });
+        *c.client.borrow_mut() = Some(crate::romm::client::Client::new(
+            server.uri().parse().unwrap(),
+        ));
+        c.open_game(1);
+        let mut game = c.current_game().unwrap();
+        game.cover_large = Some("/assets/cover.png".into());
+        let covers_asked = || {
+            let asked = c.shared.rt.block_on(server.received_requests()).unwrap();
+            asked
+                .iter()
+                .filter(|r| r.url.path() == "/assets/cover.png")
+                .count()
+        };
+        c.start_download(game.clone(), Origin::Page, None);
+        super::super::test_ui::drive(&c, |c| c.downloading_id().is_none());
+        assert!(ui.get_game_downloaded());
+        let before = covers_asked();
+        assert!(before > 0);
+
+        c.shared.store.lock().unwrap().set_local_path(1, None);
+        c.open_game(1);
+        c.start_download(game, Origin::Page, None);
+        c.cancel_download();
+        super::super::test_ui::drive(&c, |c| c.downloading_id().is_none());
+        assert!(!ui.get_game_downloaded());
+        assert_eq!(covers_asked(), before);
+    }
+
+    #[test]
+    fn a_game_whose_window_closed_runs_until_its_emulator_is_gone() {
+        each_in_its_own_window([Ending::Done, Ending::Hung], |ending| {
+            let record = |c: &Controller, game: &crate::saves::GameSaves| {
+                let store = c.shared.store.lock().unwrap();
+                store.in_game_save_record(1, game.record_variant())
+            };
+            let (c, ui, _dir) = super::super::test_ui::controller();
+            c.open_game(1);
+            let detail = c.current_game().unwrap();
+            let core = crate::cores::core_for_platform("snes").unwrap();
+            let game = c.game_saves_for(&detail, core).unwrap();
+            let mut store = c.shared.store.lock().unwrap();
+            store.set_in_game_save_record(1, game.record_variant(), "synced", 1);
+            drop(store);
+            *c.playing.borrow_mut() = Some(detail);
+
+            c.game_closing(1);
+            assert!(c.syncs.borrow().syncing(1), "RomP could quit");
+            assert_eq!(c.shared.store.lock().unwrap().pending(), [1]);
+            c.play_game();
+            let busy = ui.get_game_status();
+            assert!(busy.contains("Still syncing"), "{busy}");
+            assert!(!c.preparing.get());
+
+            c.game_closed(Some(core), None, false, ending, None);
+            assert!(!c.syncs.borrow().syncing(1));
+            assert!(c.closing.get().is_none());
+            let queued = !c.shared.store.lock().unwrap().pending().is_empty();
+            let status = ui.get_game_status();
+            if ending == Ending::Hung {
+                assert!(!queued, "a save that may be half written would sync");
+                assert_eq!(record(&c, &game), None);
+                assert!(status.contains("wasn't synced"), "{status}");
+            } else {
+                assert!(queued);
+                assert!(record(&c, &game).is_some());
+                assert!(!status.contains("wasn't synced"), "{status}");
+            }
+        });
     }
 
     #[test]

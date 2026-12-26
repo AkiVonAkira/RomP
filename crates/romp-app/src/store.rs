@@ -2,11 +2,14 @@ mod collections;
 
 pub use collections::{CollectionItem, CollectionKind, CollectionRecord};
 
+use crate::accounts::Account;
+use crate::romm::client::Error;
 use crate::romm::types::{Platform, PlayStatus, Progress, Rom, RomMetadata, ServerFile};
 use crate::versions;
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlatformItem {
@@ -90,7 +93,7 @@ pub struct ChannelRecord {
     pub held_snapshot_id: Option<i64>,
     pub held_save_hash: Option<String>,
     pub local_save_hash: Option<String>,
-    /// core, then slot, to content hash.
+    /// core, then slot, to content hash, marked (`channels::absent`) when only RomM has it.
     pub states: BTreeMap<String, BTreeMap<String, String>>,
     pub adopted: bool,
 }
@@ -141,6 +144,7 @@ pub struct GameFilter {
 
 pub struct Store {
     conn: Connection,
+    library: u64,
 }
 
 /// Whether any version of `g`'s game is downloaded, for counts under "downloaded only".
@@ -152,6 +156,7 @@ const SHOWN: &str = "shown AS (
    FROM games GROUP BY card)";
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS romm_played (id INTEGER PRIMARY KEY, played INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS platforms (id INTEGER PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS games (
@@ -200,6 +205,13 @@ fn json_column<T: serde::de::DeserializeOwned + Default>(text: Option<String>) -
 
 fn non_empty(s: &Option<String>) -> Option<&str> {
     s.as_deref().filter(|s| !s.is_empty())
+}
+
+const OTHER_SERVER: &str = "other_account_server";
+
+/// Tells a token from the one before it without keeping it.
+pub fn token_mark(token: &str) -> u32 {
+    crate::paths::fnv1a(token.as_bytes()) as u32
 }
 
 fn library_folder_key(server: &str) -> String {
@@ -453,7 +465,7 @@ impl Store {
                  COMMIT;",
             )?;
         }
-        Ok(Self { conn })
+        Ok(Self { conn, library: 0 })
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -584,6 +596,9 @@ impl Store {
                 ],
             )
             .expect("upsert game");
+            if let Some(played) = r.last_played() {
+                Self::remember_remote_play(&tx, r.id, played);
+            }
             tx.execute("DELETE FROM siblings WHERE rom_id = ?1", [r.id])
                 .expect("clear siblings");
             for sibling in &r.sibling_roms {
@@ -1076,7 +1091,23 @@ impl Store {
     }
 
     pub fn mark_played(&mut self, id: i64, when: i64) {
-        self.merge_last_played(&[(id, when)]);
+        self.record_plays(&[(id, when)], false);
+    }
+
+    fn remember_remote_play(tx: &rusqlite::Transaction<'_>, id: i64, played: i64) {
+        tx.execute(
+            "INSERT OR REPLACE INTO romm_played VALUES (?1,?2)",
+            params![id, played],
+        )
+        .expect("remember RomM play date");
+    }
+
+    pub fn romm_played(&self, id: i64) -> Option<i64> {
+        self.conn
+            .query_row("SELECT played FROM romm_played WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .ok()
     }
 
     /// Takes RomM's statuses as the whole truth: games it didn't list have none.
@@ -1135,8 +1166,15 @@ impl Store {
     }
 
     pub fn merge_last_played(&mut self, plays: &[(i64, i64)]) {
+        self.record_plays(plays, true);
+    }
+
+    fn record_plays(&mut self, plays: &[(i64, i64)], remote: bool) {
         let tx = self.conn.transaction().expect("tx");
         for (id, when) in plays {
+            if remote {
+                Self::remember_remote_play(&tx, *id, *when);
+            }
             tx.execute(
                 "UPDATE games SET last_played = MAX(COALESCE(last_played, 0), ?2) WHERE id = ?1",
                 params![id, when],
@@ -1268,6 +1306,15 @@ impl Store {
             .expect("write in-game save record");
     }
 
+    pub fn delete_in_game_save_record(&mut self, rom_id: i64, variant: &str) {
+        self.conn
+            .execute(
+                "DELETE FROM in_game_save_sync WHERE rom_id = ?1 AND variant = ?2",
+                params![rom_id, variant],
+            )
+            .expect("delete in-game save record");
+    }
+
     pub fn channel_record(
         &self,
         rom_id: i64,
@@ -1337,6 +1384,20 @@ impl Store {
             .expect("delete channel record");
     }
 
+    pub fn reset_save_sync(&mut self, id: i64) {
+        let tx = self.conn.transaction().expect("start resetting save sync");
+        for table in [
+            "state_sync",
+            "in_game_save_sync",
+            "channel_sync",
+            "pending_saves",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE rom_id = ?1"), [id])
+                .expect("forget previous save");
+        }
+        tx.commit().expect("reset save sync");
+    }
+
     pub fn add_pending(&mut self, rom_id: i64) {
         self.conn
             .execute(
@@ -1399,11 +1460,61 @@ impl Store {
         tx.commit().expect("commit");
     }
 
-    pub fn switch_server(&mut self, server: &str) {
-        if self.get("server").as_deref() != Some(server) {
+    /// The server signed in to.
+    pub fn server(&self) -> Option<String> {
+        self.get("server").or_else(|| self.get(OTHER_SERVER))
+    }
+
+    /// Who is signed in, when that was with this token: an older version of RomP signs in
+    /// without saying who it is.
+    pub fn account(&self, token: &str) -> Option<Account> {
+        let (account, mark): (Account, u32) = serde_json::from_str(&self.get("account")?).ok()?;
+        (mark == token_mark(token)).then_some(account)
+    }
+
+    /// Signs in to a server. The library, and what is known of saves synced, stays only when it
+    /// is certain that the account does.
+    pub fn sign_in(&mut self, server: &str, who: Option<&Account>, token: &str, first: bool) {
+        let before = self
+            .get("account")
+            .and_then(|json| serde_json::from_str::<(Account, u32)>(&json).ok());
+        let same = self.server().as_deref() == Some(server)
+            && before
+                .zip(who)
+                .is_some_and(|((before, _), who)| before.is(who));
+        if !same {
             self.clear_library();
-            self.set("server", server);
         }
+        self.set_account(server, who, token, first);
+    }
+
+    /// An older version of RomP knows one folder of saves for each server, the first account's.
+    /// It finds no one signed in while another account is, so it can't sync that folder for it.
+    pub fn set_account(&mut self, server: &str, who: Option<&Account>, token: &str, first: bool) {
+        self.forget_account();
+        self.set(if first { "server" } else { OTHER_SERVER }, server);
+        if let Some(who) = who {
+            let json = serde_json::to_string(&(who, token_mark(token)));
+            self.set("account", &json.expect("an account serializes"));
+        }
+    }
+
+    pub fn forget_account(&mut self) {
+        for key in ["server", OTHER_SERVER, "account"] {
+            self.remove(key);
+        }
+    }
+
+    /// Forgets what was synced and what waits, as the saves here turned out to be another
+    /// account's. Syncs already begun end as cancelled.
+    pub fn forget_synced_saves(&mut self) {
+        self.library += 1;
+        self.conn
+            .execute_batch(
+                "BEGIN; DELETE FROM in_game_save_sync; DELETE FROM state_sync;
+                 DELETE FROM channel_sync; DELETE FROM pending_saves; COMMIT;",
+            )
+            .expect("forget synced saves");
     }
 
     pub fn game_ids(&self) -> HashSet<i64> {
@@ -1420,18 +1531,85 @@ impl Store {
             .unwrap_or(0) as usize
     }
 
+    /// Which sign-in the library is from: it changes whenever the library is cleared, so work
+    /// begun before then can tell its game ids are another server's.
+    pub fn library(&self) -> u64 {
+        self.library
+    }
+
     pub fn clear_library(&mut self) {
+        self.library += 1;
         self.conn
             .execute_batch(
-                "DELETE FROM games; DELETE FROM platforms; DELETE FROM state_sync; DELETE FROM channel_sync; DELETE FROM pending_saves;
+                "BEGIN; DELETE FROM in_game_save_sync;
+                 DELETE FROM romm_played; DELETE FROM games; DELETE FROM platforms; DELETE FROM state_sync; DELETE FROM channel_sync; DELETE FROM pending_saves;
                  DELETE FROM play_sessions; DELETE FROM recommendations;
                  DELETE FROM pending_screenshots;
                  DELETE FROM collections; DELETE FROM collection_roms; DELETE FROM siblings;
                  DELETE FROM kv WHERE key = 'last_sync_at';
                  DELETE FROM kv WHERE key GLOB 'playthrough:*' OR key GLOB 'patch:*' OR key GLOB 'patches:*';
-                 DELETE FROM kv WHERE key LIKE 'channel\\_file:%' ESCAPE '\\';",
+                 DELETE FROM kv WHERE key LIKE 'channel\\_file:%' ESCAPE '\\';
+                 COMMIT;",
             )
             .expect("clear library");
+    }
+}
+
+/// The store as one sync uses it, for the sign-in it began under. Once the player has signed out
+/// it reads and writes nothing and the sync ends as cancelled, as the ids in it are then another
+/// server's games. A sync is given only this, never the store.
+#[derive(Clone)]
+pub struct SyncStore {
+    store: Arc<Mutex<Store>>,
+    library: u64,
+    note: Arc<Mutex<Option<String>>>,
+}
+
+impl SyncStore {
+    pub fn new(store: &Arc<Mutex<Store>>) -> Self {
+        Self {
+            library: store.lock().unwrap().library(),
+            store: store.clone(),
+            note: Arc::default(),
+        }
+    }
+
+    pub fn with<T>(&self, work: impl FnOnce(&mut Store) -> T) -> Result<T, Error> {
+        let mut store = self.store.lock().unwrap();
+        if store.library() == self.library {
+            Ok(work(&mut store))
+        } else {
+            Err(Error::Cancelled)
+        }
+    }
+
+    /// Keeps something the player must be told, whatever the sync comes to.
+    pub fn tell(&self, note: String) {
+        let mut told = self.note.lock().unwrap();
+        *told = Some(match told.take() {
+            Some(before) if before != note => format!("{before} {note}"),
+            _ => note,
+        });
+    }
+
+    pub fn told(&self) -> Option<String> {
+        self.note.lock().unwrap().take()
+    }
+}
+
+#[cfg(test)]
+impl SyncStore {
+    pub fn of(store: Store) -> Self {
+        Self::new(&Arc::new(Mutex::new(store)))
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for SyncStore {
+    type Target = Mutex<Store>;
+
+    fn deref(&self) -> &Mutex<Store> {
+        &self.store
     }
 }
 
@@ -1471,6 +1649,36 @@ mod tests {
 
     fn ids(s: &Store, f: GameFilter) -> Vec<i64> {
         s.games(&f).into_iter().map(|g| g.id).collect()
+    }
+
+    #[test]
+    fn another_account_on_the_same_server_starts_with_nothing_synced() {
+        let who = |id: i64, name: &str| Account {
+            server: "server-1".into(),
+            id,
+            name: name.into(),
+        };
+        let (ada, bo) = (who(1, "ada"), who(2, "bo"));
+        let mut s = Store::open_in_memory().unwrap();
+        s.sign_in("http://a/", Some(&ada), "t1", true);
+        s.set_in_game_save_record(7, "", "hash", 1);
+        s.add_pending(7);
+        s.sign_in("http://a/", Some(&ada), "t2", true);
+        assert!(s.in_game_save_record(7, "").is_some(), "paired again");
+        assert_eq!(s.account("t2"), Some(ada));
+        assert_eq!(s.account("t3"), None, "signed in by an older version");
+
+        s.sign_in("http://a/", Some(&bo), "t3", false);
+        assert_eq!(s.in_game_save_record(7, ""), None);
+        assert_eq!(s.pending(), Vec::<i64>::new());
+        assert_eq!(s.server().as_deref(), Some("http://a/"));
+        assert_eq!(s.get("server"), None, "an older version asks to sign in");
+
+        s.set_in_game_save_record(7, "", "hash", 1);
+        s.sign_in("http://a/", None, "t4", true);
+        assert_eq!(s.in_game_save_record(7, ""), None, "it may be anyone");
+        s.forget_account();
+        assert_eq!(s.server(), None);
     }
 
     #[test]
@@ -1783,7 +1991,11 @@ mod tests {
     fn clear_library_drops_games_and_platforms_but_keeps_kv() {
         let mut s = seeded();
         s.set("device_id", "x");
+        s.set_in_game_save_record(7, "", "aaa", 100);
+        let library = s.library();
         s.clear_library();
+        assert_eq!(s.in_game_save_record(7, ""), None);
+        assert_ne!(s.library(), library);
         assert!(s.games(&GameFilter::default()).is_empty());
         assert!(s.platforms(false).is_empty());
         assert_eq!(s.get("device_id").as_deref(), Some("x"));
@@ -1800,14 +2012,19 @@ mod tests {
     #[test]
     fn switching_server_clears_the_library_only_when_it_changes() {
         let mut s = seeded();
+        let who = Account {
+            server: "server-1".into(),
+            id: 1,
+            name: "ada".into(),
+        };
         s.set("last_sync_at", "t");
-        s.switch_server("http://a/");
+        s.sign_in("http://a/", Some(&who), "", true);
         assert_eq!(s.game_count(), 0);
         assert_eq!(s.get("server").as_deref(), Some("http://a/"));
         assert_eq!(s.get("last_sync_at"), None);
         s.upsert_games(&[rom(1, 1, "A", "x")]);
         s.set("last_sync_at", "t");
-        s.switch_server("http://a/");
+        s.sign_in("http://a/", Some(&who), "", true);
         assert_eq!(s.game_count(), 1);
         assert_eq!(s.get("last_sync_at").as_deref(), Some("t"));
     }

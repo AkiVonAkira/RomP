@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
@@ -41,34 +41,34 @@ pub fn open_scummvm(
         .to_string_lossy()
         .to_ascii_lowercase();
     let effective_path = if matches!(ext.as_str(), "zip" | "7z") {
-        let base = scratch_dir(session);
-        std::fs::create_dir(&base)?;
-        let entries = extract_entries_single_pass(path, &ext, &base, None, unpacking)?;
-        let hooks: Vec<_> = entries
-            .iter()
-            .filter(|(_, file)| {
-                file.extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("scummvm"))
-            })
-            .collect();
-        match hooks.as_slice() {
-            [(_, file)] => file.clone(),
-            [] => entries
+        scratch(session, |base| {
+            let entries = extract_entries_single_pass(path, &ext, base, None, unpacking)?;
+            let hooks: Vec<_> = entries
                 .iter()
                 .filter(|(_, file)| {
-                    !file.extension().is_some_and(|e| {
-                        ["txt", "nfo", "pdf", "md", "jpg", "png", "html"]
-                            .iter()
-                            .any(|x| e.eq_ignore_ascii_case(x))
-                    })
+                    file.extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("scummvm"))
                 })
-                .min_by_key(|(name, _)| (name.matches('/').count(), name))
-                .map(|(_, file)| file.clone())
-                .context("No ScummVM game files found in the archive")?,
-            _ => anyhow::bail!(
-                "Several .scummvm launchers found. Keep one game and its launcher per archive."
-            ),
-        }
+                .collect();
+            Ok(match hooks.as_slice() {
+                [(_, file)] => file.clone(),
+                [] => entries
+                    .iter()
+                    .filter(|(_, file)| {
+                        !file.extension().is_some_and(|e| {
+                            ["txt", "nfo", "pdf", "md", "jpg", "png", "html"]
+                                .iter()
+                                .any(|x| e.eq_ignore_ascii_case(x))
+                        })
+                    })
+                    .min_by_key(|(name, _)| (name.matches('/').count(), name))
+                    .map(|(_, file)| file.clone())
+                    .context("No ScummVM game files found in the archive")?,
+                _ => anyhow::bail!(
+                    "Several .scummvm launchers found. Keep one game and its launcher per archive."
+                ),
+            })
+        })?
     } else {
         path.to_owned()
     };
@@ -216,38 +216,9 @@ fn open_zip(
     let mut entry = archive
         .by_index(idx)
         .with_context(|| format!("decompress zip entry {name}"))?;
-    let mut bytes = Vec::with_capacity(entry.size() as usize);
-    entry
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("decompress zip entry {name}"))?;
-    settle(&mut bytes);
-
-    if !need_fullpath {
-        let file_name = Path::new(&name)
-            .file_name()
-            .ok_or_else(|| anyhow!("invalid entry name in archive: {name}"))?;
-        let effective_path = zip_path
-            .parent()
-            .map(|p| p.join(file_name))
-            .unwrap_or_else(|| PathBuf::from(file_name));
-        return Ok(LoadedRom {
-            effective_path,
-            bytes: Some(bytes),
-        });
-    }
-
-    let base = scratch_dir(session_id);
-    std::fs::create_dir_all(&base).with_context(|| format!("mkdir {}", base.display()))?;
-    let file_name = Path::new(&name)
-        .file_name()
-        .ok_or_else(|| anyhow!("invalid entry name in archive: {name}"))?;
-    let out_path = base.join(file_name);
-    std::fs::write(&out_path, &bytes).with_context(|| format!("write {}", out_path.display()))?;
-    let canon = dunce::canonicalize(&out_path).unwrap_or(out_path);
-    Ok(LoadedRom {
-        effective_path: canon,
-        bytes: None,
-    })
+    let bytes =
+        read_entry(&mut entry, size).with_context(|| format!("decompress zip entry {name}"))?;
+    cartridge(zip_path, session_id, need_fullpath, &name, bytes)
 }
 
 fn settle(bytes: &mut [u8]) {
@@ -327,43 +298,44 @@ fn open_7z(
         info!(archive = %archive_path.display(), entry = %name, size, "extracted ROM from 7z archive");
     }
 
-    let mut bytes: Vec<u8> = Vec::with_capacity(size as usize);
+    let mut bytes: Vec<u8> = Vec::new();
     let chosen_name = name.clone();
     reader
         .for_each_entries(|entry, reader| {
             if entry.name() == chosen_name {
-                std::io::copy(reader, &mut bytes)?;
+                bytes = read_entry(reader, size)?;
                 return Ok(false);
             }
             Ok(true)
         })
         .with_context(|| format!("decompress 7z entry {name}"))?;
-    settle(&mut bytes);
+    cartridge(archive_path, session_id, need_fullpath, &name, bytes)
+}
 
+fn cartridge(
+    archive_path: &Path,
+    session_id: &str,
+    need_fullpath: bool,
+    name: &str,
+    mut bytes: Vec<u8>,
+) -> Result<LoadedRom> {
+    settle(&mut bytes);
+    let file_name = Path::new(name)
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid entry name in archive: {name}"))?;
     if !need_fullpath {
-        let file_name = Path::new(&name)
-            .file_name()
-            .ok_or_else(|| anyhow!("invalid entry name in archive: {name}"))?;
-        let effective_path = archive_path
-            .parent()
-            .map(|p| p.join(file_name))
-            .unwrap_or_else(|| PathBuf::from(file_name));
         return Ok(LoadedRom {
-            effective_path,
+            effective_path: archive_path.with_file_name(file_name),
             bytes: Some(bytes),
         });
     }
-
-    let base = scratch_dir(session_id);
-    std::fs::create_dir_all(&base).with_context(|| format!("mkdir {}", base.display()))?;
-    let file_name = Path::new(&name)
-        .file_name()
-        .ok_or_else(|| anyhow!("invalid entry name in archive: {name}"))?;
-    let out_path = base.join(file_name);
-    std::fs::write(&out_path, &bytes).with_context(|| format!("write {}", out_path.display()))?;
-    let canon = dunce::canonicalize(&out_path).unwrap_or(out_path);
+    let effective_path = scratch(session_id, |base| {
+        let path = base.join(file_name);
+        romp_unpack::write(&path, &bytes)?;
+        Ok(path)
+    })?;
     Ok(LoadedRom {
-        effective_path: canon,
+        effective_path,
         bytes: None,
     })
 }
@@ -490,9 +462,6 @@ fn extract_disc_image_archive(
     kind: DiscImageKind,
     unpacking: &mut dyn FnMut(u8),
 ) -> Result<LoadedRom> {
-    let base = disc_cache.map_or_else(|| scratch_dir(session_id), Path::to_path_buf);
-    std::fs::create_dir_all(&base).with_context(|| format!("mkdir {}", base.display()))?;
-
     let primary_entry_name = match &kind {
         DiscImageKind::Cue(n)
         | DiscImageKind::Gdi(n)
@@ -500,45 +469,75 @@ fn extract_disc_image_archive(
         | DiscImageKind::Image(n) => n.clone(),
     };
     let primary = disc_path(&primary_entry_name, &primary_entry_name)?;
-    let primary_out_path = base.join(primary);
-
-    let marker = match disc_cache {
-        Some(_) => {
-            let marker = UnpackedMarker::of(archive_path, &primary.to_string_lossy())?;
-            if UnpackedMarker::read(&base).as_ref() == Some(&marker) && primary_out_path.is_file() {
-                info!(archive = %archive_path.display(), "reusing the disc unpacked before");
-                let canon = dunce::canonicalize(&primary_out_path).unwrap_or(primary_out_path);
+    let mut extract = |base: &Path| -> Result<PathBuf> {
+        unpack_disc(
+            archive_path,
+            archive_ext,
+            base,
+            &kind,
+            &primary_entry_name,
+            unpacking,
+        )?;
+        Ok(base.join(primary))
+    };
+    let effective_path = if let Some(cache) = disc_cache {
+        // Only this game's directory is writable in the runner sandbox.
+        let target = cache.join(".romp-disc");
+        let stage = romp_unpack::Stage::new(&target)?;
+        let marker = UnpackedMarker::of(archive_path, &primary.to_string_lossy())?;
+        for dir in [target.as_path(), cache] {
+            let path = dir.join(primary);
+            if UnpackedMarker::read(dir).as_ref() == Some(&marker) && path.is_file() {
                 return Ok(LoadedRom {
-                    effective_path: canon,
+                    effective_path: dunce::canonicalize(&path).unwrap_or(path),
                     bytes: None,
                 });
             }
-            empty_dir(&base)?;
-            Some(marker)
         }
-        None => None,
+        extract(stage.path())?;
+        marker.write(stage.path())?;
+        stage.publish()?;
+        let path = target.join(primary);
+        dunce::canonicalize(&path).unwrap_or(path)
+    } else {
+        scratch(session_id, extract)?
     };
+    Ok(LoadedRom {
+        effective_path,
+        bytes: None,
+    })
+}
 
+fn unpack_disc(
+    archive_path: &Path,
+    archive_ext: &str,
+    base: &Path,
+    kind: &DiscImageKind,
+    primary_entry_name: &str,
+    unpacking: &mut dyn FnMut(u8),
+) -> Result<()> {
+    let primary = disc_path(primary_entry_name, primary_entry_name)?;
+    let primary_out_path = base.join(primary);
     let extracted = extract_entries_single_pass(
         archive_path,
         archive_ext,
-        &base,
-        Some(&primary_entry_name),
+        base,
+        Some(primary_entry_name),
         unpacking,
     )?;
 
-    let renamed = match &kind {
+    let renamed = match kind {
         DiscImageKind::Cue(_) => {
             let cue_bytes = std::fs::read(&primary_out_path)
                 .with_context(|| format!("read extracted cue {}", primary_out_path.display()))?;
             let refs = parse_cue_referenced_files(&cue_bytes);
-            rename_data_files_to_index_refs(&base, &extracted, &refs, &primary_entry_name)?
+            rename_data_files_to_index_refs(base, &extracted, &refs, primary_entry_name)?
         }
         DiscImageKind::Gdi(_) => {
             let gdi_bytes = std::fs::read(&primary_out_path)
                 .with_context(|| format!("read extracted gdi {}", primary_out_path.display()))?;
             let refs = parse_gdi_referenced_files(&gdi_bytes);
-            rename_data_files_to_index_refs(&base, &extracted, &refs, &primary_entry_name)?
+            rename_data_files_to_index_refs(base, &extracted, &refs, primary_entry_name)?
         }
         DiscImageKind::Image(_)
             if primary.extension().is_some_and(|ext| {
@@ -574,14 +573,35 @@ fn extract_disc_image_archive(
         renamed = renamed,
         "extracted disc image from archive"
     );
-    if let Some(marker) = marker {
-        marker.write(&base)?;
-    }
+    Ok(())
+}
 
-    let canon = dunce::canonicalize(&primary_out_path).unwrap_or(primary_out_path);
-    Ok(LoadedRom {
-        effective_path: canon,
-        bytes: None,
+fn scratch(session: &str, extract: impl FnOnce(&Path) -> Result<PathBuf>) -> Result<PathBuf> {
+    let root = scratch_dir(session);
+    // Windows creates and labels the session root before entering the sandbox.
+    let created = match std::fs::create_dir(&root) {
+        Ok(()) => true,
+        Err(e)
+            if cfg!(windows)
+                && e.kind() == std::io::ErrorKind::AlreadyExists
+                && std::fs::read_dir(&root)?.next().is_none() =>
+        {
+            false
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let publish = || -> Result<PathBuf> {
+        let stage = tempfile::tempdir_in(&root)?;
+        let path = extract(stage.path())?;
+        let target = root.join("game");
+        let published = target.join(path.strip_prefix(stage.path())?);
+        std::fs::rename(stage.path(), target)?;
+        Ok(dunce::canonicalize(&published).unwrap_or(published))
+    };
+    publish().inspect_err(|_| {
+        if created {
+            let _ = std::fs::remove_dir(&root);
+        }
     })
 }
 
@@ -625,7 +645,7 @@ impl UnpackedMarker {
                 .map(str::to_string)
         };
         let primary = value("primary")?;
-        if Path::new(&primary).file_name()?.to_str()? != primary {
+        if folder_path(&primary).is_err() {
             return None;
         }
         Some(Self {
@@ -642,25 +662,11 @@ impl UnpackedMarker {
             "archive={}\nsize={}\nmodified={}\nprimary={}\n",
             self.archive, self.size, self.modified, self.primary
         );
-        std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))
+        romp_unpack::write(&path, text.as_bytes())
+            .with_context(|| format!("write {}", path.display()))
     }
 }
 
-fn empty_dir(dir: &Path) -> Result<()> {
-    for entry in std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))? {
-        let path = entry?.path();
-        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
-        let removed = if is_dir {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        removed.with_context(|| format!("remove {}", path.display()))?;
-    }
-    Ok(())
-}
-
-// Solid 7z streams must be decoded in one pass, so every entry is extracted or drained in order.
 fn extract_entries_single_pass(
     archive_path: &Path,
     archive_ext: &str,
@@ -674,111 +680,42 @@ fn extract_entries_single_pass(
             .split('/')
             .any(|p| p == "__MACOSX" || p.starts_with("._") || p == ".DS_Store"),
     };
-    let destination = |name: &str| -> std::io::Result<PathBuf> {
+    let select = |name: &str| {
+        if !wanted(name) {
+            return Ok(None);
+        }
         let relative = match disc {
             Some(primary) => disc_path(name, primary)?,
             None => folder_path(name.trim_start_matches("./"))?,
         };
-        Ok(base.join(relative))
+        Ok(Some(relative.to_owned()))
     };
-    let mut extracted: Vec<(String, PathBuf)> = Vec::new();
-    let mut done = 0u64;
+    let mut last = 0;
     unpacking(0);
-    match archive_ext {
-        "zip" => {
-            let f = std::fs::File::open(archive_path)
-                .with_context(|| format!("open archive {}", archive_path.display()))?;
-            let mut archive = zip::ZipArchive::new(f)
-                .with_context(|| format!("read zip {}", archive_path.display()))?;
-            let mut total = 0u64;
-            for i in 0..archive.len() {
-                let entry = archive
-                    .by_index(i)
-                    .with_context(|| format!("read zip entry {i}"))?;
-                if !entry.is_dir() && wanted(&entry.name()?) {
-                    total += entry.size();
-                }
+    romp_unpack::extract(
+        std::fs::File::open(archive_path)?,
+        archive_ext,
+        base,
+        select,
+        |done, total| {
+            let percent = (done.min(total).saturating_mul(100))
+                .checked_div(total)
+                .unwrap_or(100) as u8;
+            if percent != last {
+                unpacking(percent);
+                last = percent;
             }
-            for i in 0..archive.len() {
-                let mut entry = archive
-                    .by_index(i)
-                    .with_context(|| format!("read zip entry {i}"))?;
-                if entry.is_dir() {
-                    continue;
-                }
-                let name = entry.name()?.to_string();
-                if !wanted(&name) {
-                    continue;
-                }
-                let out_path = destination(&name)?;
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut out = std::fs::File::create(&out_path)
-                    .with_context(|| format!("create {}", out_path.display()))?;
-                copy_counted(&mut entry, &mut out, &mut done, total, unpacking)
-                    .with_context(|| format!("decompress zip entry {name}"))?;
-                extracted.push((name, out_path));
-            }
-        }
-        "7z" => {
-            let mut reader =
-                sevenz_rust2::ArchiveReader::open(archive_path, sevenz_rust2::Password::empty())
-                    .with_context(|| format!("read 7z {}", archive_path.display()))?;
-            let total = reader
-                .archive()
-                .files
-                .iter()
-                .filter(|e| !e.is_directory() && wanted(e.name()))
-                .map(sevenz_rust2::ArchiveEntry::size)
-                .sum();
-            reader
-                .for_each_entries(|entry, r| {
-                    let name = entry.name().to_string();
-                    if entry.is_directory() || !wanted(&name) {
-                        std::io::copy(r, &mut std::io::sink())?;
-                        return Ok(true);
-                    }
-                    let out_path = destination(&name)?;
-                    if let Some(parent) = out_path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let mut out = std::fs::File::create(&out_path).map_err(|e| {
-                        std::io::Error::other(format!("create {}: {e}", out_path.display()))
-                    })?;
-                    copy_counted(r, &mut out, &mut done, total, unpacking)?;
-                    extracted.push((name, out_path));
-                    Ok(true)
-                })
-                .with_context(|| format!("walk 7z {}", archive_path.display()))?;
-        }
-        _ => return Err(anyhow!("unsupported archive ext: {archive_ext}")),
-    }
-    Ok(extracted)
+            Ok(())
+        },
+    )
 }
 
-/// Copies one entry out, saying each new whole percent of the disc's bytes that is now unpacked.
-fn copy_counted(
-    from: &mut dyn Read,
-    to: &mut dyn Write,
-    done: &mut u64,
-    total: u64,
-    unpacking: &mut dyn FnMut(u8),
-) -> std::io::Result<()> {
-    let percent = |done: u64| (done.min(total) * 100).checked_div(total).unwrap_or(100) as u8;
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = from.read(&mut buf)?;
-        if n == 0 {
-            return Ok(());
-        }
-        to.write_all(&buf[..n])?;
-        let before = percent(*done);
-        *done += n as u64;
-        if percent(*done) != before {
-            unpacking(percent(*done));
-        }
-    }
+/// All of an entry of `size` bytes. A size too big for this computer is an error and not a crash.
+fn read_entry(from: &mut dyn Read, size: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(usize::try_from(size).unwrap_or(usize::MAX))?;
+    from.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn wii_u_folder(primary: &str) -> bool {
@@ -855,10 +792,10 @@ fn rename_data_files_to_index_refs(
     let mut consumed: Vec<usize> = Vec::new();
     let mut renamed_count = 0usize;
     for ref_name in references {
-        let ref_basename = Path::new(ref_name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(ref_name);
+        // A line such as `..` names no file, and joined as it is would leave the folder.
+        let Some(ref_basename) = Path::new(ref_name).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
         let target_path = base.join(ref_basename);
         if target_path.exists() {
             if let Some(idx) = extracted.iter().position(|(_, p)| p == &target_path) {
@@ -1019,6 +956,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sheet_line_that_names_no_file_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("game");
+        std::fs::create_dir(&base).unwrap();
+        let track = base.join("track");
+        std::fs::write(&track, b"data").unwrap();
+        let extracted = [("Game/track".to_string(), track.clone())];
+        let sheet = b"FILE \"..\" BINARY\nFILE \"a/..\" BINARY\n";
+        let refs = parse_cue_referenced_files(sheet);
+        assert_eq!(refs, ["..", "a/.."]);
+        let renamed = rename_data_files_to_index_refs(&base, &extracted, &refs, "Game/a.cue");
+        assert_eq!(renamed.unwrap(), 0);
+        assert_eq!(std::fs::read(track).unwrap(), b"data");
+    }
+
+    #[test]
     fn scummvm_keeps_the_game_tree_and_prefers_its_hook() {
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("game.zip");
@@ -1036,10 +989,10 @@ mod tests {
         let rom = open_scummvm(&zip, &tag, &mut |_| {}).unwrap();
         assert_eq!(
             rom.effective_path,
-            scratch_dir(&tag).join("Game/play.scummvm")
+            scratch_dir(&tag).join("game/Game/play.scummvm")
         );
         assert_eq!(
-            std::fs::read(scratch_dir(&tag).join("Game/audio/speech.sof")).unwrap(),
+            std::fs::read(scratch_dir(&tag).join("game/Game/audio/speech.sof")).unwrap(),
             b"speech"
         );
         std::fs::remove_dir_all(scratch_dir(&tag)).unwrap();
@@ -1139,6 +1092,175 @@ mod tests {
         assert!(other.exists());
     }
 
+    #[test]
+    fn a_bad_archive_never_owns_an_existing_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("kept");
+        std::fs::create_dir(&cache).unwrap();
+        let archive = tmp.path().join("bad.zip");
+        std::fs::write(&archive, b"broken").unwrap();
+        let save = cache.join("older.sav");
+        let download = cache.join("concurrent.part");
+        for file in [&save, &download] {
+            std::fs::write(file, b"intact").unwrap();
+        }
+        assert!(open_rom(
+            &archive,
+            "bad",
+            Some(&cache),
+            true,
+            "iso",
+            false,
+            &mut |_| {}
+        )
+        .is_err());
+        for file in [save, download] {
+            assert_eq!(std::fs::read(file).unwrap(), b"intact");
+        }
+    }
+
+    #[test]
+    fn a_failed_replacement_preserves_the_previous_disc_and_its_saves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("kept");
+        let archive = tmp.path().join("game.zip");
+        zip_of(&archive, &[("old.iso", b"old")]);
+        let (old, _) = launch(&archive, &cache);
+        let save = old.with_extension("sav");
+        std::fs::write(&save, b"intact").unwrap();
+        understating_zip(&archive, "new.iso", &vec![0; 1_000_000], 10);
+        assert!(open_rom(
+            &archive,
+            "failed",
+            Some(&cache),
+            true,
+            "iso",
+            false,
+            &mut |_| {}
+        )
+        .is_err());
+        assert_eq!(std::fs::read(old).unwrap(), b"old");
+        assert_eq!(std::fs::read(save).unwrap(), b"intact");
+    }
+
+    #[test]
+    fn an_existing_wii_u_folder_is_reused_without_unpacking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("game.zip");
+        let cache = tmp.path().join("kept");
+        let primary = "game/code/start.rpx";
+        zip_of(&archive, &[(primary, b"game")]);
+        std::fs::create_dir_all(cache.join("game/code")).unwrap();
+        std::fs::write(cache.join(primary), b"game").unwrap();
+        UnpackedMarker::of(&archive, primary)
+            .unwrap()
+            .write(&cache)
+            .unwrap();
+        let game = open_rom(
+            &archive,
+            "legacy",
+            Some(&cache),
+            true,
+            "rpx",
+            false,
+            &mut |_| panic!("already unpacked"),
+        )
+        .unwrap();
+        assert_eq!(
+            game.effective_path,
+            dunce::canonicalize(cache.join(primary)).unwrap()
+        );
+    }
+
+    #[test]
+    fn two_launches_unpack_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("game.zip");
+        let cache = tmp.path().join("kept");
+        zip_of(&archive, &[("game.iso", &vec![1; 2 << 20])]);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                barrier.wait();
+                launch(&archive, &cache)
+            });
+            let first = open_rom(
+                &archive,
+                "first",
+                Some(&cache),
+                true,
+                "iso",
+                false,
+                &mut |p| {
+                    if p == 0 {
+                        barrier.wait();
+                    }
+                },
+            )
+            .unwrap();
+            let (second, said) = other.join().unwrap();
+            assert!(said.is_empty());
+            assert_eq!(second, first.effective_path);
+            assert_eq!(std::fs::read(second).unwrap(), vec![1; 2 << 20]);
+        });
+    }
+
+    #[test]
+    fn a_dead_runner_cannot_publish_half_a_disc() {
+        const CHILD: &str = "ROMP_TEST_INTERRUPTED_UNPACK";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(dir);
+            let _ = open_rom(
+                &root.join("game.zip"),
+                "interrupted",
+                Some(&root.join("cache")),
+                true,
+                "iso",
+                false,
+                &mut |percent| {
+                    if percent > 0 && percent < 100 {
+                        std::process::exit(42);
+                    }
+                },
+            );
+            panic!("expected to stop partway through extraction");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("game.zip");
+        let cache = tmp.path().join("cache");
+        zip_of(&archive, &[("old.iso", b"old")]);
+        let (old, _) = launch(&archive, &cache);
+        zip_of(&archive, &[("new.iso", &vec![7; 2 << 20])]);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "archive::tests::a_dead_runner_cannot_publish_half_a_disc",
+            ])
+            .env(CHILD, tmp.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
+        assert_eq!(std::fs::read(old).unwrap(), b"old");
+        let (game, said) = launch(&archive, &cache);
+        assert!(!said.is_empty());
+        assert_eq!(std::fs::read(game).unwrap(), vec![7; 2 << 20]);
+        assert!(launch(&archive, &cache).1.is_empty());
+    }
+
+    #[test]
+    fn a_scratch_collision_keeps_the_existing_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("game.zip");
+        zip_of(&archive, &[("game.scummvm", b"data")]);
+        let session = format!("occupied-{}", std::process::id());
+        let root = scratch_dir(&session);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("save"), b"progress").unwrap();
+        assert!(open_scummvm(&archive, &session, &mut |_| {}).is_err());
+        assert_eq!(std::fs::read(root.join("save")).unwrap(), b"progress");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn zip_of(path: &Path, files: &[(&str, &[u8])]) {
         let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
         let options = zip::write::SimpleFileOptions::default()
@@ -1215,9 +1337,12 @@ mod tests {
                 )
                 .unwrap();
                 assert!(game.bytes.is_none());
-                assert_eq!(std::fs::read(game.effective_path).unwrap(), b"disc");
-                assert_eq!(std::fs::read(cache.join("game.key")).unwrap(), b"key");
-                assert!(!cache.join("other.key").exists());
+                assert_eq!(std::fs::read(&game.effective_path).unwrap(), b"disc");
+                assert_eq!(
+                    std::fs::read(game.effective_path.with_extension("key")).unwrap(),
+                    b"key"
+                );
+                assert!(!game.effective_path.with_file_name("other.key").exists());
             }
             assert_eq!(progress.iter().filter(|&&p| p == 0).count(), 1);
             assert_eq!(progress.last(), Some(&100));
@@ -1248,7 +1373,7 @@ mod tests {
         .unwrap();
         assert!(game.effective_path.ends_with("game/code/game.rpx"));
         assert_eq!(
-            std::fs::read(cache.join("game/content/files/data")).unwrap(),
+            std::fs::read(cache.join(".romp-disc/game/content/files/data")).unwrap(),
             b"data"
         );
         for bad in [
@@ -1329,7 +1454,7 @@ mod tests {
         let mut said = Vec::new();
         let rom = open_rom(
             &archive,
-            "test-disc-zip",
+            &format!("test-disc-zip-{}", std::process::id()),
             None,
             true,
             "cue|ccd|chd|toc|m3u|zip",
@@ -1345,6 +1470,11 @@ mod tests {
             .effective_path
             .with_file_name("Game (Track 01).bin")
             .is_file());
+        std::fs::remove_dir_all(scratch_dir(&format!(
+            "test-disc-zip-{}",
+            std::process::id()
+        )))
+        .unwrap();
     }
 
     fn disc_7z(dir: &Path, files: &[(&str, &[u8])]) -> PathBuf {
@@ -1410,8 +1540,8 @@ mod tests {
         let (second, said) = launch(&archive, &cache);
         assert_eq!(second.file_name().unwrap(), "Game.iso");
         assert!(!said.is_empty());
-        assert!(!cache.join("Game.cue").exists());
-        assert!(!cache.join("Game (Track 01).bin").exists());
+        assert!(!first.exists());
+        assert!(!first.with_file_name("Game (Track 01).bin").exists());
 
         std::fs::write(&second, b"edited").unwrap();
         let later = std::fs::metadata(&archive).unwrap().modified().unwrap()
@@ -1427,6 +1557,79 @@ mod tests {
         assert_eq!(std::fs::read(&third).unwrap(), b"a bigger disc than before");
     }
 
+    /// A zip whose `name` holds `body` but says it is `size` bytes long.
+    fn understating_zip(path: &Path, name: &str, body: &[u8], size: u32) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, body).unwrap();
+        zip.finish().unwrap();
+        let mut bytes = std::fs::read(path).unwrap();
+        assert!(bytes.len() < body.len() / 100, "it inflates");
+        let real = (body.len() as u32).to_le_bytes();
+        let mut changed = 0;
+        for (header, at) in [(b"PK\x03\x04", 22), (b"PK\x01\x02", 24)] {
+            let starts: Vec<usize> = bytes
+                .windows(4)
+                .enumerate()
+                .filter(|(_, w)| w == header)
+                .map(|(i, _)| i + at)
+                .collect();
+            for start in starts {
+                let field = &mut bytes[start..start + 4];
+                if field == real {
+                    field.copy_from_slice(&size.to_le_bytes());
+                    changed += 1;
+                }
+            }
+        }
+        assert_eq!(changed, 2, "a size in each header");
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn an_archive_that_holds_more_than_it_says_is_not_unpacked_and_leaves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let body = vec![0; 3_000_000];
+        for (name, whole_path) in [("Game.iso", true), ("Game.sfc", true), ("Game.sfc", false)] {
+            let archive = tmp.path().join("Game.zip");
+            understating_zip(&archive, name, &body, 1000);
+            let session = format!("test-bomb-{}-{name}-{whole_path}", std::process::id());
+            let opened = open_rom(
+                &archive,
+                &session,
+                None,
+                whole_path,
+                "iso|sfc",
+                false,
+                &mut |_| {},
+            );
+            let error = format!("{:#}", opened.err().expect(name));
+            assert!(error.contains("declared"), "{error}");
+            assert!(!scratch_dir(&session).exists(), "{name}");
+        }
+        let archive = tmp.path().join("Game.zip");
+        understating_zip(&archive, "Game/play.scummvm", &body, 1000);
+        let session = format!("test-bomb-scummvm-{}", std::process::id());
+        assert!(open_scummvm(&archive, &session, &mut |_| {}).is_err());
+        assert!(!scratch_dir(&session).exists());
+
+        understating_zip(&archive, "Game.iso", &body, 1000);
+        let cache = tmp.path().join("kept");
+        std::fs::create_dir(&cache).unwrap();
+        let kept = open_rom(
+            &archive,
+            "test-bomb-kept",
+            Some(&cache),
+            true,
+            "iso",
+            false,
+            &mut |_| {},
+        );
+        assert!(kept.is_err());
+        assert!(!cache.join(".romp-disc").exists());
+    }
+
     #[test]
     fn a_kept_disc_without_its_marker_is_unpacked_again() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1439,7 +1642,7 @@ mod tests {
         let (rom, said) = launch(&archive, &cache);
         assert!(!said.is_empty());
         assert_eq!(std::fs::read(&rom).unwrap(), b"the whole disc");
-        assert!(!cache.join("half").exists());
+        assert_eq!(std::fs::read(cache.join("half/left.bin")).unwrap(), b"over");
         assert!(tmp.path().join("src/Game.iso").exists());
     }
 
@@ -1483,7 +1686,7 @@ mod tests {
 
         let rom = open_rom(
             &archive,
-            "test-atari-zip",
+            &format!("test-atari-zip-{}", std::process::id()),
             None,
             true,
             "xfd|atr|zip|xex",
@@ -1493,6 +1696,11 @@ mod tests {
         .unwrap();
         assert_eq!(rom.effective_path.file_name().unwrap(), "Game - Disk 1.atr");
         assert_eq!(std::fs::read(&rom.effective_path).unwrap(), b"disk one");
+        std::fs::remove_dir_all(scratch_dir(&format!(
+            "test-atari-zip-{}",
+            std::process::id()
+        )))
+        .unwrap();
     }
 
     #[test]

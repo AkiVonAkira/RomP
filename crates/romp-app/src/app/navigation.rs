@@ -23,7 +23,7 @@ impl Controller {
     }
 
     fn nav_tick(&self) {
-        if self.running.borrow().is_some() {
+        if self.running.borrow().as_ref().is_some_and(|g| !g.closing()) {
             self.nav_repeat.borrow_mut().update(0, DPAD, Instant::now());
             return;
         }

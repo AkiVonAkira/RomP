@@ -749,6 +749,10 @@ msgid "That doesn't look like a RomM server ({e})."
 msgstr "Isso não parece ser um servidor RomM ({e})."
 
 #: crates/romp-app/src/app.rs
+msgid "RomP tried https. If your server has no https, type http:// in front of the address."
+msgstr "O RomP tentou com https. Se o seu servidor não tem https, digite http:// na frente do endereço."
+
+#: crates/romp-app/src/app.rs
 msgid "This computer doesn't trust the server's certificate. If the server signed it itself, add it to this computer's trusted certificates."
 msgstr "Este computador não confia no certificado do servidor. Se o próprio servidor o assinou, adicione-o aos certificados confiáveis deste computador."
 

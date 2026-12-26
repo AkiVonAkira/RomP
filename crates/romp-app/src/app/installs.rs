@@ -1,7 +1,7 @@
 //! Games sent from RomM's "Install on device": heard over the device socket, claimed, and
 //! downloaded one at a time through the same path as the game page's Download.
 use super::game::Origin;
-use super::{on_ui, with_controller, Controller};
+use super::{with_controller, Controller};
 use crate::installs::{card, Cancelled, Stage};
 use crate::romm::client::InstallOutcome;
 use crate::romm::device_socket::{self, DeviceEvent};
@@ -39,6 +39,7 @@ impl Controller {
             return self.close_installs();
         }
         let setting = self.prefs.get().accept_installs;
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let allows = client
                 .heartbeat()
@@ -51,7 +52,7 @@ impl Controller {
                     tracing::warn!("offering this device for installs: {e}");
                 }
             }
-            on_ui(move |c| c.open_installs(allows));
+            library_session.on_ui(move |c| c.open_installs(allows));
         });
     }
 
@@ -74,11 +75,12 @@ impl Controller {
         let Some(token) = client.token().map(str::to_string) else {
             return;
         };
+        let library_session = self.library_session.get();
         let socket = device_socket::spawn(
             self.shared.rt.handle(),
             client.base().clone(),
             token,
-            |event| on_ui(move |c| c.device_event(event)),
+            move |event| library_session.on_ui(move |c| c.device_event(event)),
         );
         *self.device_socket.borrow_mut() = Some(socket);
     }
@@ -105,15 +107,30 @@ impl Controller {
         match event {
             DeviceEvent::Connected | DeviceEvent::InstallQueued { .. } => self.claim_installs(),
             DeviceEvent::InstallCancelled { id } => {
-                if self.installs.borrow_mut().cancel(&id) != Cancelled::Running {
-                    return;
-                }
-                // Only the install's own download stops; one started from a game page doesn't.
-                if self.install_downloading().as_deref() == Some(id.as_str()) {
-                    self.cancel_download();
-                } else {
-                    self.installs.borrow_mut().finish();
-                    self.pump_installs();
+                let cancelled = self.installs.borrow_mut().cancel(&id);
+                match cancelled {
+                    Cancelled::Running
+                        if self.install_downloading().as_deref() == Some(id.as_str()) =>
+                    {
+                        self.cancel_download();
+                    }
+                    Cancelled::Running => {
+                        self.installs.borrow_mut().finish();
+                        self.hide_install_card();
+                        self.pump_installs();
+                        self.show_waiting_install();
+                    }
+                    Cancelled::Queued if self.install_downloading().is_none() => {
+                        if self.ui().is_some_and(|ui| {
+                            ui.get_install_card_shown()
+                                && (ui.get_install_card_done() || ui.get_install_card_failed())
+                        }) {
+                            return;
+                        }
+                        self.hide_install_card();
+                        self.show_waiting_install();
+                    }
+                    _ => {}
                 }
             }
             DeviceEvent::Refused(reason) => {
@@ -129,9 +146,10 @@ impl Controller {
         else {
             return;
         };
+        let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             match client.claim_installs(&device).await {
-                Ok(requests) => on_ui(move |c| {
+                Ok(requests) => library_session.on_ui(move |c| {
                     c.installs.borrow_mut().add(requests);
                     c.pump_installs();
                     c.show_waiting_install();
@@ -159,7 +177,8 @@ impl Controller {
         let detail = self.shared.store.lock().unwrap().game(request.rom_id);
         let Some(detail) = detail else {
             // Added to RomM since the last sync: sync once, then try again.
-            let waited = self.install_awaiting_sync.borrow().as_deref() == Some(&request.id);
+            let waited =
+                self.install_awaiting_sync.borrow().as_deref() == Some(request.id.as_str());
             if !waited {
                 *self.install_awaiting_sync.borrow_mut() = Some(request.id.clone());
                 return self.sync();
@@ -252,6 +271,39 @@ impl Controller {
         }
     }
 
+    pub(super) fn cancel_install_card(&self) {
+        let Some(rom_id) = self.install_card_rom.get() else {
+            return;
+        };
+        let request = {
+            let queue = self.installs.borrow();
+            queue
+                .running()
+                .into_iter()
+                .chain(queue.first_waiting())
+                .find(|r| r.rom_id == rom_id)
+                .cloned()
+        };
+        let Some(request) = request else {
+            self.hide_install_card();
+            return self.show_waiting_install();
+        };
+        let cancelled = self.installs.borrow_mut().cancel_local(&request.id);
+        match cancelled {
+            Cancelled::Running if self.install_downloading().as_deref() == Some(&request.id) => {
+                return self.cancel_download();
+            }
+            Cancelled::Running => self.installs.borrow_mut().finish(),
+            Cancelled::Queued => {}
+            Cancelled::Unknown => return self.hide_install_card(),
+        }
+        let reason = tr!("Cancelled on this device");
+        self.report_install(&request, InstallOutcome::Failed, Some(&reason));
+        self.hide_install_card();
+        self.pump_installs();
+        self.show_waiting_install();
+    }
+
     /// `Ok(fetched)`: whether anything had to be downloaded. `Err(None)`: the download stopped.
     pub(super) fn install_finished(
         &self,
@@ -327,6 +379,56 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn withdrawing_a_queued_install_keeps_the_previous_result() {
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        for stage in [Stage::Done, Stage::Failed("offline".into())] {
+            c.show_install_card("First", 1, &stage);
+            let title = ui.get_install_card_title();
+            c.installs.borrow_mut().add(vec![InstallRequest {
+                id: "next".into(),
+                rom_id: 2,
+                file_ids: vec![],
+                status: "taken".into(),
+            }]);
+            c.device_event(DeviceEvent::InstallCancelled { id: "next".into() });
+            assert!(c.installs.borrow().is_idle());
+            assert!(ui.get_install_card_shown());
+            assert_eq!(ui.get_install_card_title(), title);
+            assert_eq!(c.install_card_rom.get(), Some(1));
+        }
+    }
+
+    #[test]
+    fn withdrawn_cards_follow_the_queue() {
+        let (c, ui, _dir) = super::super::test_ui::controller();
+        let request = |rom_id: i64| InstallRequest {
+            id: rom_id.to_string(),
+            rom_id,
+            file_ids: vec![],
+            status: "taken".into(),
+        };
+        c.installs.borrow_mut().add(vec![request(1), request(2)]);
+        c.show_waiting_install();
+        assert_eq!(ui.get_install_card_title(), "First sent from RomM");
+        c.device_event(DeviceEvent::InstallCancelled { id: "1".into() });
+        assert_eq!(ui.get_install_card_title(), "Second sent from RomM");
+        c.device_event(DeviceEvent::InstallCancelled { id: "2".into() });
+        assert!(!ui.get_install_card_shown());
+        c.installs.borrow_mut().add(vec![request(1), request(2)]);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        *c.downloading.borrow_mut() = Some((2, cancel.clone(), Origin::Page));
+        c.show_waiting_install();
+        c.cancel_install_card();
+        assert_eq!(ui.get_install_card_title(), "Second sent from RomM");
+        assert!(!cancel.load(std::sync::atomic::Ordering::SeqCst));
+        c.cancel_install_card();
+        assert!(!ui.get_install_card_shown());
+        c.show_install_card("First", 1, &Stage::Waiting);
+        c.cancel_install_card();
+        assert!(!ui.get_install_card_shown());
+    }
 
     #[test]
     fn installs_run_only_when_everything_allows_it() {

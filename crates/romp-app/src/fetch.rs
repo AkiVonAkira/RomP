@@ -53,10 +53,16 @@ pub struct Library<'a> {
     pub only: bool,
 }
 
-/// Whether a game may start from RomM's folder. xemu and RPCS3 run outside the sandbox that
-/// keeps an emulator from writing beside its game, so their games are downloaded.
+/// Whether a game may start from RomM's folder. xemu, RPCS3, runners and native ports run
+/// outside the sandbox that keeps an emulator from writing beside its game, so their games
+/// are downloaded. Lichii only reads beside the game, as its saves and mods stay in its home.
 pub fn plays_in_place(platform: &str) -> bool {
-    platform != crate::xemu::PLATFORM && platform != crate::rpcs3::PLATFORM
+    platform != crate::xemu::PLATFORM
+        && platform != crate::rpcs3::PLATFORM
+        && !crate::runners::plays(
+            &crate::runners::Config::load(&crate::paths::data_dir()),
+            platform,
+        )
 }
 
 /// Where a game's files go, and where they may already be.
