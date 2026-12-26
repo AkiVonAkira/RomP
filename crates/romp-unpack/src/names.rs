@@ -5,16 +5,24 @@ use std::path::{Component, Path, PathBuf};
 /// Whether names that differ only in letter case are one file here.
 pub(crate) const ANY_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
-/// The place `rel` of the entry `name`, or why it can't be unpacked. What Windows can't write by
-/// that name is refused everywhere, as games move between computers; only signs Linux and macOS
-/// allow in names, such as `:` and `?`, are refused on Windows alone, as older sets have them.
+/// The place `rel` of the entry `name`, or why it can't be unpacked. Backslashes, drive letters
+/// and device names are refused everywhere. A sign such as `?` and a dot or space at the end are
+/// refused on Windows alone, as honest sets have them and the other systems can write them.
 pub(crate) fn place(name: &str, rel: &Path, windows: bool) -> io::Result<PathBuf> {
     let refused = |why: &str| Err(refusal(name, why));
-    let Some(text) = rel.to_str() else {
+    if rel.to_str().is_none() {
         return refused("its name is not readable text");
-    };
-    if text.contains('\\') {
+    }
+    // Asked of the name in the archive, as a path is taken apart another way on each system.
+    if name.contains('\\') {
         return refused("its name has a backslash, which is a folder on Windows and not elsewhere");
+    }
+    let drive = |part: &str| {
+        let mut start = part.chars();
+        start.next().is_some_and(|c| c.is_ascii_alphabetic()) && start.next() == Some(':')
+    };
+    if name.split('/').any(drive) {
+        return refused("its name starts with a drive letter");
     }
     let mut place = PathBuf::new();
     for part in rel.components() {
@@ -24,11 +32,7 @@ pub(crate) fn place(name: &str, rel: &Path, windows: bool) -> io::Result<PathBuf
             _ => return refused("it would land outside the game's folder"),
         };
         place.push(part);
-        let mut start = part.chars();
-        if start.next().is_some_and(|c| c.is_ascii_alphabetic()) && start.next() == Some(':') {
-            return refused("its name starts with a drive letter");
-        }
-        if part.ends_with(['.', ' ']) {
+        if windows && part.ends_with(['.', ' ']) {
             return refused("a name ends in a dot or a space, which Windows drops");
         }
         if is_device(part) {
@@ -86,8 +90,6 @@ mod tests {
             ("disc/nul.bin", "device"),
             ("Aux.tar.gz", "device"),
             ("com1/track.bin", "device"),
-            ("Vol. 1./track.bin", "dot or a space"),
-            ("track.bin ", "dot or a space"),
             ("disc\\track.bin", "backslash"),
             ("..\\track.bin", "backslash"),
             ("C:/track.bin", "drive letter"),
@@ -117,7 +119,13 @@ mod tests {
                 assert!(place(name, Path::new(name), windows).is_ok(), "{name}");
             }
         }
-        for name in ["What's up?.bin", "Zelda: Hack.sfc", "Q*bert.nes"] {
+        for name in [
+            "What's up?.bin",
+            "Zelda: Hack.sfc",
+            "Q*bert.nes",
+            "E.V.O./track.bin",
+            "track.bin ",
+        ] {
             assert!(place(name, Path::new(name), false).is_ok(), "{name}");
             assert!(place(name, Path::new(name), true).is_err(), "{name}");
         }

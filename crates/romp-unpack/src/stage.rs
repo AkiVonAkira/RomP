@@ -66,17 +66,21 @@ impl Stage {
     /// has it open can keep it from being replaced on Windows.
     pub fn merge_into(&self, dir: &Path, mut files: Vec<PathBuf>, last: &Path) -> io::Result<()> {
         files.sort_by_key(|path| *path == last);
+        let mut moves = Vec::new();
         for path in files {
             let rel = path.strip_prefix(&self.next).map_err(io::Error::other)?;
             let target = dir.join(rel);
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent).map_err(|e| at(parent, &e))?;
             }
-            if same(&path, &target)? {
-                continue;
+            if !same(&path, &target)? {
+                replaceable(&target).map_err(|e| at(&target, &e))?;
+                moves.push((path, target));
             }
+        }
+        // Whatever is known to be in the way was found before the first file is replaced.
+        for (path, target) in moves {
             if target.is_dir() {
-                // Only an empty folder goes: whatever is in one may be the player's.
                 fs::remove_dir(&target).map_err(|e| at(&target, &e))?;
             }
             fs::rename(&path, &target).map_err(|e| at(&target, &e))?;
@@ -109,6 +113,19 @@ impl Stage {
         }
         Ok(())
     }
+}
+
+/// Only an empty folder may go, as whatever is in one may be the player's, and Windows keeps a
+/// file that is open.
+fn replaceable(target: &Path) -> io::Result<()> {
+    if target.is_dir() && fs::read_dir(target)?.next().is_some() {
+        return Err(io::Error::other("a folder with files in it is in the way"));
+    }
+    #[cfg(windows)]
+    if target.is_file() {
+        File::options().write(true).open(target)?;
+    }
+    Ok(())
 }
 
 fn at(path: &Path, e: &io::Error) -> io::Error {

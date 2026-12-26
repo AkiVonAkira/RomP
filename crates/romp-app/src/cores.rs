@@ -1353,6 +1353,7 @@ mod tests {
         let marker = std::path::Path::new("PPSSPP/ppge_atlas.zim");
         let bytes = zip_of(&[
             ("PPSSPP/ppge_atlas.zim", b"asset"),
+            ("PPSSPP/another", b"new"),
             ("PPSSPP/font", b"font"),
             ("PPSSPP/lang", b"lang"),
         ]);
@@ -1370,9 +1371,14 @@ mod tests {
         std::fs::remove_file(&font).unwrap();
         std::fs::create_dir_all(&font).unwrap();
         std::fs::write(font.join("mine"), b"mine").unwrap();
+        std::fs::write(system.join("PPSSPP/another"), b"old").unwrap();
         let error = extract_into(&bytes, &system, marker).unwrap_err();
         assert!(error.contains(&*font.to_string_lossy()), "{error}");
         assert_eq!(std::fs::read(font.join("mine")).unwrap(), b"mine");
+        assert_eq!(
+            std::fs::read(system.join("PPSSPP/another")).unwrap(),
+            b"old"
+        );
         assert!(!system.join(marker).exists());
     }
 

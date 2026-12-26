@@ -145,13 +145,7 @@ mod tests {
 
     #[test]
     fn an_archive_with_a_refused_name_writes_nothing_and_says_which() {
-        for name in [
-            "disc/CON.bin",
-            "a\\b.bin",
-            "C:b.bin",
-            "Vol./a.bin",
-            "../a.bin",
-        ] {
+        for name in ["disc/CON.bin", "a\\b.bin", "C:b.bin", "../a.bin"] {
             let (dir, files) = unpack(zip_of(&["good.bin", name]), "zip");
             let error = format!("{:#}", files.unwrap_err());
             assert!(error.contains(&format!("\"{name}\"")), "{error}");
