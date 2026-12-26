@@ -416,6 +416,17 @@ mod tests {
     }
 
     #[test]
+    fn a_private_build_cannot_install_or_offer_an_upstream_release() {
+        let state = State {
+            latest: Some(release("99.0.0")),
+            ..State::default()
+        };
+        let private = "0.25.1-private.1";
+        assert!(state.available(private).is_none());
+        assert!(state.offer(private).is_none());
+    }
+
+    #[test]
     fn state_round_trips_and_bad_json_starts_over() {
         let state = State {
             checked_at: 42,
