@@ -770,12 +770,12 @@ impl Controller {
     }
 
     fn confirm_account(&self, server: &str, player: Account) {
-        if let Err(e) = self.identify(server, player, Intent::Stored) {
+        if let Err(e) = self.identify(server, player, None) {
             tracing::warn!("recording save ownership: {e}");
         }
     }
 
-    fn identify(&self, server: &str, player: Account, intent: Intent) -> std::io::Result<()> {
+    fn identify(&self, server: &str, player: Account, answer: Option<i64>) -> std::io::Result<()> {
         let Some(who) = self.account() else {
             return Ok(());
         };
@@ -783,11 +783,15 @@ impl Controller {
         if store.account() != Some(who) {
             return Err(std::io::Error::other("The sign-in changed."));
         }
+        let intent = answer.map_or(Intent::Stored, |id| Intent::Local(id, &store));
         let confirmed = who.identify(&paths::data_dir(), player, intent)?;
         if confirmed.personal() != who.personal() {
             return Err(std::io::Error::other(
                 "Another player owns this folder. Pair again.",
             ));
+        }
+        if let Some(id) = answer {
+            crate::saves::confirm_game(&confirmed.saves(&paths::data_dir()).join(id.to_string()))?;
         }
         if confirmed != who {
             store.set_account(server, confirmed);

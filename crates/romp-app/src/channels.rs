@@ -1161,7 +1161,7 @@ async fn sync_target(
         target,
         &record,
         &local.content(),
-        run.store.unconfirmed(),
+        run.store.needs_answer(game),
     );
     if !decision.conflicts.is_empty() {
         return Ok(Some(conflict(
@@ -1270,6 +1270,7 @@ pub async fn resolve_channel(
     conflict: &ChannelConflict,
     keep: crate::saves::Keep,
 ) -> Result<Outcome, Error> {
+    crate::saves::settle_last_play(store, game)?;
     let run = Run {
         client,
         store,
@@ -1289,7 +1290,7 @@ pub async fn resolve_channel(
         &target,
         &record,
         &local.content(),
-        store.unconfirmed(),
+        store.needs_answer(game),
     );
     if conflict.channel_id != target.id
         || conflict.snapshot_id != target.current.as_ref().map(|c| c.id)
@@ -1330,7 +1331,7 @@ pub async fn resolve_channel(
                 None => Err(Error::Conflict),
             }
         }
-        crate::saves::Keep::Server if store.unconfirmed() => {
+        crate::saves::Keep::Server if store.needs_answer(game) => {
             let theirs = Decision {
                 take: joined(decision.take, decision.conflicts),
                 ..Decision::default()
@@ -1588,7 +1589,7 @@ pub async fn restore(
         &target,
         &record,
         &local.content(),
-        store.unconfirmed(),
+        store.needs_answer(game),
     );
     if !decision.conflicts.is_empty() {
         let here = local.content();

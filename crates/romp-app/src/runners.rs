@@ -156,17 +156,21 @@ pub fn choose(config: &Config, platform: &str, rom: Option<&Path>) -> Option<Cho
     if !NATIVE.contains(&platform) {
         return None;
     }
-    let manifest = find_manifest(rom?)?;
+    port(rom?).unwrap_or_else(|e| {
+        tracing::warn!("{e}");
+        None
+    })
+}
+
+pub fn port(rom: &Path) -> Result<Option<Choice>, String> {
+    let Some(manifest) = find_manifest(rom) else {
+        return Ok(None);
+    };
     let port = std::fs::read_to_string(&manifest)
         .map_err(|e| e.to_string())
         .and_then(|text| toml::from_str::<Port>(&text).map_err(|e| e.to_string()));
-    match port {
-        Ok(port) => Some(Choice::Port { manifest, port }),
-        Err(e) => {
-            tracing::warn!("{} is not used: {e}", manifest.display());
-            None
-        }
-    }
+    let port = port.map_err(|e| format!("Could not read {}: {e}", manifest.display()))?;
+    Ok(Some(Choice::Port { manifest, port }))
 }
 
 /// The `romp-port.toml` nearest the top of a game's folder, a few folders deep at most.
@@ -403,6 +407,13 @@ fn port_plan(manifest: &Path, port: &Port, vars: &Vars) -> Result<Plan, String> 
         .iter()
         .map(|save| {
             let rel = inside(save).ok_or_else(|| bad(save))?;
+            if rel.components().next().is_some_and(|p| {
+                p.as_os_str()
+                    .as_encoded_bytes()
+                    .eq_ignore_ascii_case(b".romp-player")
+            }) {
+                return Err(bad(save));
+            }
             Ok((rel.to_string_lossy().replace('\\', "/"), dir.join(rel)))
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -410,7 +421,7 @@ fn port_plan(manifest: &Path, port: &Port, vars: &Vars) -> Result<Plan, String> 
         emulator: emulator_name(&name),
         name,
         spawn,
-        saves: Folder::new(entries),
+        saves: Folder::port(dir, entries),
     })
 }
 
@@ -585,13 +596,16 @@ mod tests {
         assert_eq!(plan.spawn.program, game.join(exe));
         assert_eq!(
             plan.saves,
-            Folder::new(vec![
-                ("Save".into(), game.join("Save")),
-                (
-                    "shipofharkinian.json".into(),
-                    game.join("shipofharkinian.json")
-                ),
-            ])
+            Folder::port(
+                &game,
+                vec![
+                    ("Save".into(), game.join("Save")),
+                    (
+                        "shipofharkinian.json".into(),
+                        game.join("shipofharkinian.json")
+                    ),
+                ]
+            )
         );
     }
 

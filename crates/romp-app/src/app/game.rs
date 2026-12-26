@@ -769,7 +769,40 @@ impl Controller {
         }
     }
 
-    fn download_finished(
+    fn port_download(
+        &self,
+        detail: &GameDetail,
+        action: crate::saves::PortAction,
+    ) -> std::io::Result<Option<std::fs::File>> {
+        use crate::runners;
+        let Some(rom) = downloaded_path(detail) else {
+            return Ok(None);
+        };
+        if !runners::NATIVE.contains(&detail.platform_slug.as_str()) {
+            return Ok(None);
+        }
+        let Some(choice) = runners::port(&rom).map_err(std::io::Error::other)? else {
+            return Ok(None);
+        };
+        let dir = self.save_dir(detail.id);
+        let plan = runners::plan(
+            &choice,
+            &runners::Vars {
+                rom: &rom,
+                save_dir: &dir,
+                rom_id: detail.id,
+            },
+        )
+        .map_err(std::io::Error::other)?;
+        let Some(folder) = plan.saves else {
+            return Ok(None);
+        };
+        let store = self.shared.store.lock().unwrap();
+        let game = super::save_sync::outside_saves_for(&store, detail, &plan.emulator, folder, dir);
+        crate::saves::prepare_port(&store, &game, action)
+    }
+
+    pub(super) fn download_finished(
         &self,
         id: i64,
         result: Result<PathBuf, DownloadError>,
@@ -809,7 +842,14 @@ impl Controller {
                     .lock()
                     .unwrap()
                     .set_local_path(id, Some(&path.to_string_lossy()));
-                if missing.is_empty() {
+                let detail = self.shared.store.lock().unwrap().game(id);
+                let restore = detail
+                    .filter(|_| fetched)
+                    .map(|d| self.port_download(&d, crate::saves::PortAction::Download))
+                    .transpose();
+                if let Err(e) = restore {
+                    tr!("Could not restore the save. {e}", e)
+                } else if missing.is_empty() {
                     String::new()
                 } else {
                     bios::missing_message(&missing)
@@ -2126,7 +2166,21 @@ impl Controller {
             return;
         }
         if let Some(dir) = download_dir(&detail) {
-            let _ = std::fs::remove_dir_all(dir);
+            let _port = match self.port_download(&detail, crate::saves::PortAction::Pack) {
+                Ok(lock) => lock,
+                Err(e) => {
+                    return self.game_status(
+                        detail.id,
+                        tr!(
+                            "Kept the download because RomP couldn't pack the save. {e}",
+                            e
+                        ),
+                    )
+                }
+            };
+            if let Err(e) = std::fs::remove_dir_all(dir) {
+                return self.game_status(detail.id, tr!("Could not delete the download. {e}", e));
+            }
         }
         let _ = std::fs::remove_dir_all(super::patches::cache_dir(&self.server(), detail.id));
         let _ = std::fs::remove_dir_all(paths::unpacked_dir().join(detail.id.to_string()));

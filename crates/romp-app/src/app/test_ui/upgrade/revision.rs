@@ -9,7 +9,7 @@ pub(super) fn runner_save(c: &Controller, game: &GameSaves, bytes: &[u8]) {
     saves::end_play(game);
 }
 
-fn copies(dir: &Path) -> Vec<Vec<u8>> {
+pub(super) fn copies(dir: &Path) -> Vec<Vec<u8>> {
     let mut files = Vec::new();
     crate::azahar_saves::files_in(&dir.join("backup"), &mut files).unwrap();
     files
@@ -166,6 +166,7 @@ fn revision_5_confirming_another_game_retries_the_waiting_upload() {
     let old = old_saves(SERVER);
     pair(&c, Some(user(1, "Ann")));
     let game = first_game(old);
+    runner_save(&c, &game, b"waiting");
     c.shared.rt.block_on(async {
         let mock = MockServer::start().await;
         let client = Client::new(mock.uri().parse().unwrap());
@@ -186,7 +187,7 @@ fn revision_5_confirming_another_game_retries_the_waiting_upload() {
                 .unwrap(),
             Synced::Sram(SramOutcome::Conflict(_))
         ));
-        c.identify(SERVER, c.account().unwrap().player.unwrap(), Intent::Local)
+        c.identify(SERVER, c.account().unwrap().player.unwrap(), Some(2))
             .unwrap();
         assert!(c.shared.store.lock().unwrap().pending().contains(&1));
         assert_eq!(
@@ -342,4 +343,189 @@ fn revision_4_server_choice_rechecks_each_slot_and_keeps_local_only_states() {
         assert_eq!(std::fs::read(slot(2)).unwrap(),[12]);
         assert_eq!(std::fs::read(slot(3)).unwrap(),b"late");
     });
+}
+
+fn inherited(c: &Rc<Controller>) -> [GameSaves; 2] {
+    old_saves(SERVER);
+    pair(c, Some(user(1, "Ann")));
+    let games = [1, 2].map(|id| GameSaves {
+        rom_id: id,
+        ..first_game(c.save_dir(id))
+    });
+    for game in &games {
+        runner_save(c, game, format!("Ann {}", game.rom_id).as_bytes());
+    }
+    c.sign_out();
+    pair(c, Some(user(2, "Bo")));
+    games
+}
+
+fn claim_first(c: &Controller) -> std::io::Result<()> {
+    c.identify(SERVER, c.account().unwrap().player.unwrap(), Some(1))
+}
+
+#[test]
+fn revision_claim_keeps_both_games_permanently() {
+    let (c, _ui, _dir) = controller();
+    let games = inherited(&c);
+    claim_first(&c).unwrap();
+    for game in games {
+        runner_save(&c, &game, b"Bo");
+        for _ in 0..=saves::BACKUPS_KEPT {
+            saves::backup(&game.dir, "game.srm").unwrap();
+        }
+        assert!(copies(&game.dir).contains(&format!("Ann {}", game.rom_id).into_bytes()));
+    }
+}
+
+#[test]
+fn revision_claim_copy_error_prevents_ownership() {
+    let (c, _ui, _dir) = controller();
+    let games = inherited(&c);
+    let _busy = crate::accounts::lock(&games[1].dir.join("backup")).unwrap();
+    assert!(claim_first(&c).is_err());
+    assert!(c
+        .account()
+        .unwrap()
+        .copies(&paths::data_dir())
+        .iter()
+        .all(|p| !p.exists()));
+}
+
+fn without_upload(c: &Controller, game: &GameSaves) -> SramOutcome {
+    c.shared.rt.block_on(async {
+        let mock = MockServer::start().await;
+        let client = Client::new(mock.uri().parse().unwrap());
+        Mock::given(method("GET"))
+            .and(path("/api/saves"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(remote_save(b"wrong")))
+            .expect(0)
+            .mount(&mock)
+            .await;
+        saves::sync_sram(&client, &c.sync_store(), "dev", game)
+            .await
+            .unwrap()
+    })
+}
+
+#[test]
+fn revision_claim_requires_a_separate_answer_for_other_unsent_games() {
+    let (c, _ui, _dir) = controller();
+    let games = inherited(&c);
+    claim_first(&c).unwrap();
+    c.sign_out();
+    pair(&c, Some(user(2, "Renamed")));
+    assert!(matches!(
+        without_upload(&c, &games[1]),
+        SramOutcome::Conflict(_)
+    ));
+}
+
+pub(super) fn port(c: &Controller) -> (GameSaves, PathBuf) {
+    let root = paths::server_roms_dir(SERVER).join("ports/1/game");
+    write_at(
+        &root.join("romp-port.toml"),
+        b"exe='game.exe'\nsaves=['Save','settings.bin']",
+        SystemTime::now(),
+    );
+    std::fs::write(root.join("game.exe"), b"fixture").unwrap();
+    {
+        let mut store = c.shared.store.lock().unwrap();
+        store.replace_platforms(&[crate::romm::types::Platform {
+            id: 1,
+            slug: "ports".into(),
+            display_name: "Ports".into(),
+            rom_count: 1,
+            category: None,
+            abbreviation: String::new(),
+            alternative_names: Vec::new(),
+            first_release_year: None,
+        }]);
+        two_games(&mut store);
+        store.set_local_path(1, root.to_str());
+    }
+    c.open_game(1);
+    let game = c.outside_saves(&c.current_game().unwrap()).unwrap();
+    (game, root)
+}
+
+fn offline_play(c: &Controller, game: &GameSaves, root: &Path) {
+    c.set_offline(true);
+    saves::begin_play(&mut c.shared.store.lock().unwrap(), game).unwrap();
+    write_at(&root.join("Save/progress"), b"Ann", SystemTime::now());
+    std::fs::write(root.join("settings.bin"), b"settings").unwrap();
+    *c.playing.borrow_mut() = c.current_game();
+    *c.outside_saves.borrow_mut() = Some(game.clone());
+    c.external_closed("game", Some(0), vec![]);
+}
+
+#[test]
+fn revision_port_delete_and_download_restores_offline_progress() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (game, root) = port(&c);
+    offline_play(&c, &game, &root);
+    c.delete_game();
+    assert!(!root.exists());
+    assert!(game.sram_path().is_file());
+    port(&c);
+    c.download_finished(1, Ok(root.clone()), vec![], true);
+    assert_eq!(std::fs::read(root.join("Save/progress")).unwrap(), b"Ann");
+}
+
+#[test]
+fn revision_port_pack_failure_stops_delete() {
+    let (c, ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (game, root) = port(&c);
+    offline_play(&c, &game, &root);
+    if game.sram_path().is_file() {
+        std::fs::remove_file(game.sram_path()).unwrap();
+    }
+    std::fs::create_dir(game.sram_path()).unwrap();
+    c.delete_game();
+    assert!(root.join("Save/progress").exists());
+    assert!(ui.get_game_status().contains("save"));
+}
+
+#[test]
+fn revision_port_switch_packs_before_sync_and_removes_absent_entries() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (ann, root) = port(&c);
+    offline_play(&c, &ann, &root);
+    std::fs::write(root.join("Save/progress"), b"later").unwrap();
+    c.sign_out();
+    pair(&c, Some(user(2, "Bo")));
+    let (bo, _) = port(&c);
+    assert_eq!(without_upload(&c, &bo), SramOutcome::InSync);
+    assert!(!root.join("Save/progress").exists() && !root.join("settings.bin").exists());
+    assert!(saves::read_save(&bo).is_err());
+    saves::begin_play(&mut c.shared.store.lock().unwrap(), &bo).unwrap();
+    std::fs::write(root.join("settings.bin"), b"Bo").unwrap();
+    saves::end_play(&bo);
+    c.sign_out();
+    pair(&c, Some(user(1, "Ann")));
+    saves::begin_play(&mut c.shared.store.lock().unwrap(), &ann).unwrap();
+    assert_eq!(std::fs::read(root.join("Save/progress")).unwrap(), b"later");
+    assert_eq!(
+        std::fs::read(root.join("settings.bin")).unwrap(),
+        b"settings"
+    );
+}
+
+#[test]
+fn revision_port_from_main_asks_even_for_a_confirmed_folder() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (game, root) = port(&c);
+    write_at(&root.join("Save/progress"), b"old", SystemTime::now());
+    assert!(matches!(
+        without_upload(&c, &game),
+        SramOutcome::Conflict(_)
+    ));
 }
