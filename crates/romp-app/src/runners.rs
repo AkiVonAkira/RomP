@@ -401,6 +401,7 @@ fn port_plan(manifest: &Path, port: &Port, vars: &Vars) -> Result<Plan, String> 
     });
     // A save path from a downloaded game is only ever inside the game's folder: a sync
     // replaces what is there.
+    let mut declared: Vec<PathBuf> = Vec::new();
     let entries = port
         .saves
         .list()
@@ -414,7 +415,19 @@ fn port_plan(manifest: &Path, port: &Port, vars: &Vars) -> Result<Plan, String> 
             }) {
                 return Err(bad(save));
             }
-            Ok((rel.to_string_lossy().replace('\\', "/"), dir.join(rel)))
+            let name = rel.to_string_lossy().replace('\\', "/");
+            let key = PathBuf::from(name.to_lowercase());
+            if declared
+                .iter()
+                .any(|other| key.starts_with(other) || other.starts_with(&key))
+            {
+                return Err(tr::tr!(
+                    "Save paths in romp-port.toml overlap at {save}.",
+                    save
+                ));
+            }
+            declared.push(key);
+            Ok((name, dir.join(rel)))
         })
         .collect::<Result<Vec<_>, String>>()?;
     Ok(Plan {

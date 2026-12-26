@@ -327,10 +327,11 @@ pub fn extract<R: Read + Seek>(reader: R, name: &str, dir: &Path) -> Result<(), 
 /// Unpacks a downloaded archive into a folder beside it and removes the archive, returning
 /// what `find` picks in the unpacked folder. When it picks nothing the archive is kept and
 /// `nothing` says why.
-pub fn unpack_game(
+pub fn unpack_game<T>(
     archive: &Path,
     find: impl Fn(&Path) -> Option<PathBuf>,
     nothing: impl FnOnce() -> String,
+    before_publish: impl FnOnce(&Path) -> std::io::Result<T>,
     cancelled: impl Fn() -> bool,
 ) -> Result<PathBuf, crate::download::DownloadError> {
     use crate::download::DownloadError::{Cancelled, Unpack};
@@ -386,6 +387,7 @@ pub fn unpack_game(
     if cancelled() {
         return Err(Cancelled);
     }
+    let _guard = before_publish(&dir).map_err(io_error)?;
     stage.publish().map_err(io_error)?;
     let _ = std::fs::remove_file(archive);
     Ok(installed)

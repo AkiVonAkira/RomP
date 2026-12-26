@@ -39,7 +39,12 @@ pub fn prepare_port(
         .join("ports")
         .join(paths::server_name(who.server))
         .join(game.rom_id.to_string());
-    let guard = accounts::lock(&journal)?;
+    let guard = accounts::lock(&journal).map_err(|e| {
+        io::Error::other(format!(
+            "Can't lock the save. Close the game in other windows and try again. {e}"
+        ))
+    })?;
+    folder.check_paths()?;
     swap::recover(&journal)?;
     swap::recover(&game.dir)?;
     let marker = root.join(".romp-player");
@@ -56,7 +61,10 @@ pub fn prepare_port(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let previous = dir(last.unwrap_or(who));
+    let previous = dir(last.unwrap_or(SignIn {
+        player: who.owner,
+        ..who
+    }));
     if previous != game.dir {
         swap::recover(&previous)?;
     }

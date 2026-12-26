@@ -116,7 +116,8 @@ impl SignIn {
             Intent::Stored => !damaged && (self.player.is_none() || self.owner == Some(player)),
             Intent::Local(id, store) => {
                 if known.is_none() {
-                    crate::saves::before_claim(store, &self.saves(data), id)?;
+                    crate::saves::before_claim(store, &data.join("saves"), None)?;
+                    crate::saves::before_claim(store, &self.saves(data), Some(id))?;
                 }
                 true
             }

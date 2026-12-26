@@ -13,7 +13,7 @@ use crate::romm::client::Error;
 use crate::romm::types::ServerFile;
 use crate::rpcs3;
 use crate::session::Ending;
-use crate::store::GameDetail;
+use crate::store::{GameDetail, Store, SyncStore};
 use crate::xemu::{self, Xemu};
 use crate::{GameCard, Shot};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
@@ -50,19 +50,40 @@ pub(super) fn playable(platform_slug: &str) -> bool {
         )
 }
 
-type Unpack = fn(&Path, &dyn Fn() -> bool) -> Result<PathBuf, DownloadError>;
+type Unpack =
+    fn(&Path, &dyn Fn() -> bool, &SyncStore, &GameDetail) -> Result<PathBuf, DownloadError>;
 
 /// How a platform's downloaded archive is unpacked as it arrives, when it is.
 fn unpacker(platform_slug: &str) -> Option<Unpack> {
     if platform_slug == rpcs3::PLATFORM {
-        return Some(|archive, stop| rpcs3::unpack_game(archive, stop));
+        return Some(|archive, stop, _, _| rpcs3::unpack_game(archive, stop));
     }
     let config = crate::runners::Config::load(&paths::data_dir());
     crate::runners::unpacks(&config, platform_slug).then_some(unpack_folder as Unpack)
 }
 
-fn unpack_folder(archive: &Path, stop: &dyn Fn() -> bool) -> Result<PathBuf, DownloadError> {
-    crate::external::unpack_game(archive, |dir| Some(dir.to_path_buf()), String::new, stop)
+pub(super) fn unpack_folder(
+    archive: &Path,
+    stop: &dyn Fn() -> bool,
+    store: &SyncStore,
+    detail: &GameDetail,
+) -> Result<PathBuf, DownloadError> {
+    crate::external::unpack_game(
+        archive,
+        |dir| Some(dir.to_path_buf()),
+        String::new,
+        |dir| {
+            if !dir.try_exists()? {
+                return Ok(None);
+            }
+            store
+                .with(|store| {
+                    Controller::port_at(store, detail, dir, crate::saves::PortAction::Pack)
+                })
+                .map_err(std::io::Error::other)?
+        },
+        stop,
+    )
 }
 
 /// What started a download: the game page's button, or a game sent from RomM.
@@ -654,6 +675,7 @@ impl Controller {
         let cancel = Arc::new(AtomicBool::new(false));
         *self.downloading.borrow_mut() = Some((detail.id, cancel.clone(), origin.clone()));
         self.download_fraction.set(0.0);
+        let sync_store = self.sync_store();
         let looking = origin == Origin::Library;
         if !looking {
             self.game_status(detail.id, tr!("Downloading…"));
@@ -718,8 +740,14 @@ impl Controller {
                     library_session.on_ui(move |c| c.game_status(id, tr!("Unpacking…")));
                     let archive = path.clone();
                     let stop = cancel.clone();
+                    let game = detail.clone();
                     result = tokio::task::spawn_blocking(move || {
-                        unpack(&archive, &|| stop.load(Ordering::SeqCst))
+                        unpack(
+                            &archive,
+                            &|| stop.load(Ordering::SeqCst),
+                            &sync_store,
+                            &game,
+                        )
                     })
                     .await
                     .unwrap_or_else(|e| Err(DownloadError::Unpack(e.to_string())));
@@ -774,21 +802,33 @@ impl Controller {
         detail: &GameDetail,
         action: crate::saves::PortAction,
     ) -> std::io::Result<Option<crate::accounts::Lock>> {
-        use crate::runners;
         let Some(rom) = downloaded_path(detail) else {
             return Ok(None);
         };
+        Self::port_at(&self.shared.store.lock().unwrap(), detail, &rom, action)
+    }
+
+    fn port_at(
+        store: &Store,
+        detail: &GameDetail,
+        rom: &Path,
+        action: crate::saves::PortAction,
+    ) -> std::io::Result<Option<crate::accounts::Lock>> {
+        use crate::runners;
         if !runners::NATIVE.contains(&detail.platform_slug.as_str()) {
             return Ok(None);
         }
-        let Some(choice) = runners::port(&rom).map_err(std::io::Error::other)? else {
+        let Some(choice) = runners::port(rom).map_err(std::io::Error::other)? else {
             return Ok(None);
         };
-        let dir = self.save_dir(detail.id);
+        let who = store
+            .account()
+            .ok_or_else(|| std::io::Error::other("Sign in to use this save."))?;
+        let dir = who.saves(&paths::data_dir()).join(detail.id.to_string());
         let plan = runners::plan(
             &choice,
             &runners::Vars {
-                rom: &rom,
+                rom,
                 save_dir: &dir,
                 rom_id: detail.id,
             },
@@ -797,9 +837,8 @@ impl Controller {
         let Some(folder) = plan.saves else {
             return Ok(None);
         };
-        let store = self.shared.store.lock().unwrap();
-        let game = super::save_sync::outside_saves_for(&store, detail, &plan.emulator, folder, dir);
-        crate::saves::prepare_port(&store, &game, action)
+        let game = super::save_sync::outside_saves_for(store, detail, &plan.emulator, folder, dir);
+        crate::saves::prepare_port(store, &game, action)
     }
 
     pub(super) fn download_finished(
@@ -1431,6 +1470,9 @@ impl Controller {
                 .to_string()
         });
         self.game_closed(None, None, false, Ending::of_program(code), error);
+        if let Some(ui) = self.ui() {
+            ui.set_save_account_note(self.account_note(&self.server()).into());
+        }
     }
 
     fn refresh_version_controls(&self, id: i64) {
@@ -1722,7 +1764,7 @@ impl Controller {
         };
         let resume = || crate::saves::may_resume(&saves);
         let goes_on =
-            match ready.and_then(|()| resume().inspect_err(|_| crate::saves::end_play(&saves))) {
+            match ready.and_then(|_| resume().inspect_err(|_| crate::saves::end_play(&saves))) {
                 Ok(goes_on) => goes_on,
                 Err(e) => {
                     tracing::warn!("readying {}'s saves: {e}", detail.title);

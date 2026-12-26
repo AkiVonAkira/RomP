@@ -631,7 +631,7 @@ pub fn awaiting_answer(dir: &Path) -> bool {
     dir.join(CONFIRM).try_exists().unwrap_or(true)
 }
 
-pub fn before_claim(store: &Store, root: &Path, answered: i64) -> io::Result<()> {
+pub fn before_claim(store: &Store, root: &Path, answered: Option<i64>) -> io::Result<()> {
     let _held = hold();
     if !root.try_exists()? {
         return Ok(());
@@ -655,7 +655,7 @@ pub fn before_claim(store: &Store, root: &Path, answered: i64) -> io::Result<()>
             .get(&format!("protected:copy:{dir:?}"))
             .and_then(|start| start.parse::<usize>().ok())
             .is_some_and(|start| start < generation);
-        if id != answered && !played && generation != 0 {
+        if Some(id) != answered && !played && generation != 0 {
             replace_file(&dir.join(CONFIRM), b"")?;
         }
     }
@@ -716,9 +716,12 @@ impl SyncStore {
 /// Makes a game's saves ready for its emulator. A game must not start when this fails: its save
 /// may still be half replaced. Makes the folder the in-game save goes in too, as ARMSX2 won't
 /// make its memory card's: the game then finds no card inserted, and has nothing to save to.
-pub fn begin_play(store: &mut Store, game: &GameSaves) -> io::Result<()> {
+pub fn begin_play(
+    store: &mut Store,
+    game: &GameSaves,
+) -> io::Result<Option<crate::accounts::Lock>> {
+    let port = prepare_port(store, game, PortAction::Use)?;
     keep_cut_short(store, game)?;
-    let _port = prepare_port(store, game, PortAction::Use)?;
     before_change(store, &game.dir, Some(game))?;
     let _held = hold();
     crate::swap::recover(&game.dir)?;
@@ -728,7 +731,7 @@ pub fn begin_play(store: &mut Store, game: &GameSaves) -> io::Result<()> {
     if !crate::session::Ending::CutShort.trusts(game) {
         crate::swap::write(&game.dir.join(PLAYING), b"")?;
     }
-    Ok(())
+    Ok(port)
 }
 
 /// The emulator finished its saves, or never started.
@@ -757,8 +760,8 @@ pub fn keep_cut_short(store: &mut Store, game: &GameSaves) -> io::Result<()> {
 pub(crate) fn settle_last_play(store: &SyncStore, game: &GameSaves) -> Result<(), Error> {
     store
         .with(|store| {
-            keep_cut_short(store, game)?;
-            prepare_port(store, game, PortAction::Use).map(drop)
+            let _port = prepare_port(store, game, PortAction::Use)?;
+            keep_cut_short(store, game)
         })?
         .map_err(|e| Error::Refused(format!("could not prepare the last save: {e}")))
 }

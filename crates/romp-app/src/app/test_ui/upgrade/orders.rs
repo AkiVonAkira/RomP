@@ -9,10 +9,24 @@ fn second_process() {
     let Some(base) = std::env::var_os("ROMP_TEST_ORDERS") else {
         return;
     };
+    let db = Store::open_in_memory().unwrap();
+    let bo = Account::from_user(&user(2, "Bo")).unwrap();
     for line in std::io::stdin().lock().lines() {
-        let data = Path::new(&base).join(line.unwrap());
-        let bo = Account::from_user(&user(2, "Bo")).unwrap();
-        assert!(SignIn::pair(&data, SERVER, bo).is_err());
+        let line = line.unwrap();
+        if let Some(n) = line.strip_prefix("port ") {
+            let data = Path::new(&base).join(n);
+            paths::TEST_DATA.set(Some(data.clone()));
+            let who = SignIn::pair(&data, SERVER, bo).unwrap();
+            db.set_account(SERVER, who);
+            let root = paths::server_roms_dir(SERVER).join("ports/1/game");
+            let mut game = first_game(who.saves(&data).join("1"));
+            game.folder =
+                crate::title_saves::Folder::port(&root, vec![("Save".into(), root.join("Save"))]);
+            let result = saves::prepare_port(&db, &game, saves::PortAction::Use);
+            assert!(result.is_err_and(|e| e.to_string().contains("other windows")));
+        } else {
+            assert!(SignIn::pair(&Path::new(&base).join(line), SERVER, bo).is_err());
+        }
         println!("\nblocked");
         std::io::stdout().flush().unwrap();
     }
@@ -126,7 +140,7 @@ fn random_save_orders() {
             }
         }
     });
-    println!("{count} orders, {count} claims, {count} port deletions and downloads, {} original steps, {} crashes, {} full disks, {count} failed record writes, {} conflicts, {} uploads, {} double damage, {} refused tokens, {} offline uploads, {} unconfirmed runner writes",count*14,total[0],total[1],total[2],total[3],total[4],total[5],total[6],count*2);
+    println!("{count} orders, {count} claims with numeric saves, {count} second-window checks, {count} downloads after a crash, {count} port deletions and downloads, {} original steps, {} crashes, {} full disks, {count} failed record writes, {} conflicts, {} uploads, {} double damage, {} refused tokens, {} offline uploads, {} unconfirmed runner writes",count*14,total[0],total[1],total[2],total[3],total[4],total[5],total[6],count*2);
 }
 
 fn run_orders(start: usize, count: usize) -> [usize; 7] {
@@ -366,7 +380,10 @@ fn run_orders(start: usize, count: usize) -> [usize; 7] {
                 }
             }
             c.sign_out();
-            claim_and_switch(&c, &fixture, &mut next);
+            claim_and_switch(&c, &fixture, &mut next, || {
+                writeln!(second.stdin.as_mut().unwrap(), "port {n}").unwrap();
+                assert!(output.by_ref().any(|line| line.unwrap() == "blocked"));
+            });
             c.sign_out();
             std::fs::remove_dir_all(data).unwrap();
             if count - start >= 500 && (n + 1 - start).is_multiple_of(500) {
@@ -379,7 +396,12 @@ fn run_orders(start: usize, count: usize) -> [usize; 7] {
     total
 }
 
-fn claim_and_switch(c: &Rc<Controller>, client: &Client, next: &mut impl FnMut(usize) -> usize) {
+fn claim_and_switch(
+    c: &Rc<Controller>,
+    client: &Client,
+    next: &mut impl FnMut(usize) -> usize,
+    mut second_window: impl FnMut(),
+) {
     old_saves(SERVER);
     approve(c, client, 1, "Ann");
     let games = [1, 2].map(|id| GameSaves {
@@ -391,6 +413,12 @@ fn claim_and_switch(c: &Rc<Controller>, client: &Client, next: &mut impl FnMut(u
     }
     c.sign_out();
     approve(c, client, 2, "Bo");
+    let numeric = [3, next(256) as u8];
+    write_at(
+        &paths::data_dir().join("saves/3/game.srm"),
+        &numeric,
+        SystemTime::now(),
+    );
     let chosen = next(2);
     let claim = || {
         c.identify(
@@ -409,6 +437,9 @@ fn claim_and_switch(c: &Rc<Controller>, client: &Client, next: &mut impl FnMut(u
         claim().unwrap();
     }
     let sync = c.sync_store();
+    let old = c.save_dir(3);
+    assert!(saves::awaiting_answer(&old));
+    assert!(revision::copies(&old).contains(&numeric.to_vec()));
     for (i, game) in games.iter().enumerate() {
         assert_eq!(sync.needs_answer(game), i != chosen);
         revision::runner_save(c, game, &[2, game.rom_id as u8]);
@@ -416,6 +447,8 @@ fn claim_and_switch(c: &Rc<Controller>, client: &Client, next: &mut impl FnMut(u
     }
     let first = next(2);
     let delete = next(3);
+    let crash = (delete + 1 + next(3)) % 4;
+    let busy = next(4);
     let mut expected: [Option<Vec<u8>>; 2] = [None, None];
     let mut archives = [PathBuf::new(), PathBuf::new()];
     for step in 0..4 {
@@ -427,14 +460,23 @@ fn claim_and_switch(c: &Rc<Controller>, client: &Client, next: &mut impl FnMut(u
         let file = root.join("Save/progress");
         let start = || saves::begin_play(&mut c.shared.store.lock().unwrap(), &game);
         let (result, _) = fault::at(next(16), fault, start);
-        if result.is_err() {
-            start().unwrap();
-        }
+        let playing = result.unwrap_or_else(|_| start().unwrap());
         assert_eq!(std::fs::read(&file).ok(), expected[player]);
         let bytes = vec![player as u8, step as u8, next(256) as u8];
         write_at(&file, &bytes, SystemTime::now());
         expected[player] = Some(bytes);
-        saves::end_play(&game);
+        if step == busy {
+            second_window();
+        }
+        drop(playing);
+        if step == crash {
+            c.shared.store.lock().unwrap().set_local_path(1, None);
+            let downloaded = revision::redownload(c, &root).unwrap();
+            c.download_finished(1, Ok(downloaded), vec![], true);
+            assert_eq!(std::fs::read(&file).ok(), expected[player]);
+        } else {
+            saves::end_play(&game);
+        }
         if step == delete {
             c.delete_game();
             assert!(!root.exists());

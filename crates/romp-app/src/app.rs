@@ -926,19 +926,7 @@ impl Controller {
         self.close_installs();
         if let Some(ui) = self.ui() {
             ui.set_server_label(client.base().host_str().unwrap_or_default().into());
-            let note = self
-                .account()
-                .filter(|who| who.personal())
-                .and_then(|who| who.owner)
-                .map(|owner| {
-                    tr!(
-                        "You have a new save folder. Player {}’s saves are in saves/{}.",
-                        owner.id,
-                        paths::server_key(client.base().as_str())
-                    )
-                })
-                .unwrap_or_default();
-            ui.set_save_account_note(note.into());
+            ui.set_save_account_note(self.account_note(client.base().as_str()).into());
         }
         *self.client.borrow_mut() = Some(client.clone());
         self.channels.set(None);
@@ -1164,7 +1152,31 @@ impl Controller {
         }
     }
 
+    fn account_note(&self, server: &str) -> String {
+        self.account()
+            .filter(|who| who.personal())
+            .and_then(|who| who.owner)
+            .map(|owner| {
+                tr!(
+                    "You have a new save folder. Player {}’s saves are in saves/{}.",
+                    owner.id,
+                    paths::server_key(server)
+                )
+            })
+            .unwrap_or_default()
+    }
+
     fn sign_out(&self) {
+        if self.outside_saves.borrow().as_ref().is_some_and(|game| {
+            game.folder
+                .as_ref()
+                .is_some_and(|folder| folder.port.is_some())
+        }) {
+            if let Some(ui) = self.ui() {
+                ui.set_save_account_note(tr!("Close the game before signing out.").into());
+            }
+            return;
+        }
         self.close_installs();
         self.forget_game_page();
         self.stop_sync();
