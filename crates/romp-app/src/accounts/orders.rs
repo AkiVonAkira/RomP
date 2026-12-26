@@ -16,7 +16,7 @@ fn player(id: i64, name: &str) -> SignIn {
 }
 
 fn open(first: &Path, who: &SignIn) -> io::Result<PathBuf> {
-    let dir = enter(first, who)?.unwrap();
+    let dir = enter(first, who)?;
     let mut files = Vec::new();
     crate::azahar_saves::files_in(&dir, &mut files)?;
     for path in files
@@ -83,6 +83,7 @@ fn random_save_orders() {
         let data = base.path().join(n.to_string());
         let parent = data.join("saves");
         store.remove(JUDGED);
+        store.remove(FIRST_OWNER);
         let first = parent.join(paths::server_key("http://fixture/"));
         let mut written = Vec::new();
         if n % 3 == 0 {
@@ -91,6 +92,7 @@ fn random_save_orders() {
             written.push([1, 255]);
         }
         let mut who = Some(player(1, "Ann"));
+        let stored = if n % 2 == 0 { who.clone() } else { None };
         let mut online = true;
         let mut steps = [0, 1, 2, 3, 4, 5, 6, 6, 7, 8, 6, 0];
         for i in (1..steps.len()).rev() {
@@ -101,7 +103,7 @@ fn random_save_orders() {
             let user = who.clone().unwrap_or_else(|| player(1, "Ann"));
             match step {
                 0 => {
-                    judge_once(&store, &data);
+                    judge_once(&store, &data, stored.as_ref());
                     if let Some(sign_in) = &who {
                         open(&first, sign_in).unwrap();
                     }
@@ -114,7 +116,7 @@ fn random_save_orders() {
                     };
                     let after = next(13) as usize;
                     let result = fault::at(after, kind, || {
-                        judge_once(&store, &data);
+                        judge_once(&store, &data, stored.as_ref());
                         let dir = open(&first, &user)?.join("7");
                         remember(&dir, true)?;
                         let save = dir.join("game.srm");
@@ -125,6 +127,9 @@ fn random_save_orders() {
                         remember(&dir, false)
                     })
                     .0;
+                    if result.is_err() {
+                        LIVE.lock().unwrap().retain(|p, _| !p.starts_with(&data));
+                    }
                     interrupted[usize::from(step == 7)] += usize::from(result.is_err());
                 }
                 2 => {
@@ -160,8 +165,12 @@ fn random_save_orders() {
                     online = false;
                     let mut offline = user.clone();
                     offline.account = None;
-                    if let Some(dir) = enter(&first, &offline).unwrap() {
-                        assert!(!dir.join("7/game.srm").exists());
+                    let dir = enter(&first, &offline).unwrap();
+                    if let Ok(bytes) = std::fs::read(dir.join("7/game.srm")) {
+                        assert_eq!(
+                            bytes.first(),
+                            Some(&(user.account.as_ref().unwrap().id as u8))
+                        );
                     }
                 }
                 _ => unreachable!(),
@@ -170,7 +179,9 @@ fn random_save_orders() {
                 assert!(
                     enter(&first, &SignIn::new("http://fixture/", "offline", None))
                         .unwrap()
-                        .is_none_or(|d| !d.join("7/game.srm").exists())
+                        .join("7/game.srm")
+                        .try_exists()
+                        .is_ok_and(|exists| !exists)
                 );
             }
         }

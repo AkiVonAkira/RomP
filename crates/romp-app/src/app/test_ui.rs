@@ -1,3 +1,4 @@
+mod upgrade;
 use super::*;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
@@ -230,16 +231,14 @@ fn kept_apart(c: &Controller, ui: &AppWindow, old: &Path) {
 }
 
 #[test]
-fn an_offline_update_claim_and_undo_preserve_both_saves() {
+fn upgrade_manual_claim_and_confirmed_undo_preserve_both_saves() {
     let (c, ui, _dir) = controller();
     let old = old_saves(SERVER);
     let second = old.with_file_name("2");
     std::fs::create_dir_all(&second).unwrap();
     std::fs::write(second.join("game.srm"), b"second").unwrap();
-    old_settings(&c, true, Some("1"));
     c.start();
-    assert_ne!(c.save_dir(1), old);
-    c.signed_in(Ok(user(1, "ada")));
+    pair(&c, Some(user(1, "ada")));
     kept_apart(&c, &ui, &old);
     CONTROLLER.with(|controller| *controller.borrow_mut() = Some(c.clone()));
     c.wire(&ui);
@@ -258,6 +257,12 @@ fn an_offline_update_claim_and_undo_preserve_both_saves() {
     assert_eq!(std::fs::read(&file).unwrap(), b"old");
     std::fs::write(&file, b"more progress").unwrap();
     ui.invoke_claim_saves(true, true);
+    assert!(ui.get_dialog_open());
+    assert_eq!(std::fs::read(&file).unwrap(), b"more progress");
+    ui.invoke_dialog_cancelled();
+    assert_eq!(std::fs::read(&file).unwrap(), b"more progress");
+    ui.invoke_claim_saves(true, true);
+    ui.invoke_dialog_accepted("".into());
     assert_eq!(std::fs::read(&file).unwrap(), b"new");
     assert!(!c.save_dir(2).join("game.srm").exists());
     assert_eq!(
@@ -275,52 +280,7 @@ fn an_offline_update_claim_and_undo_preserve_both_saves() {
 }
 
 #[test]
-fn an_online_restart_checks_a_known_backup_before_it_assigns_the_game() {
-    use wiremock::{
-        matchers::{header, path, query_param},
-        Mock, MockServer, ResponseTemplate,
-    };
-    let (c, _ui, _dir) = controller();
-    let server = c.shared.rt.block_on(MockServer::start());
-    let url = format!("{}/", server.uri());
-    let old = old_saves(&url);
-    crate::saves::backup_bytes(&old, "game.srm", b"synced").unwrap();
-    c.shared.tokens.save(&url, "fixture").unwrap();
-    c.shared.store.lock().unwrap().set("server", &url);
-    c.start();
-    assert_ne!(c.save_dir(1), old);
-    let upload = serde_json::json!([{
-        "id":7,"rom_id":1,"user_id":1,"content_hash":crate::saves::md5_hex(b"synced")
-    }]);
-    c.shared.rt.block_on(
-        Mock::given(path("/api/saves"))
-            .and(query_param("rom_id", "1"))
-            .and(header("Authorization", "Bearer fixture"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(upload))
-            .mount(&server),
-    );
-    c.signed_in(Ok(user(1, "ada")));
-    drive(&c, |c| c.save_dir(1).join("game.srm").exists());
-    assert_eq!(
-        std::fs::read(c.save_dir(1).join("game.srm")).unwrap(),
-        b"old"
-    );
-    assert!(pending(&c).is_empty());
-    c.sign_out();
-    c.use_account(
-        &url,
-        "another",
-        Some(Account {
-            server: paths::server_key(&url),
-            id: 2,
-            name: "ada".into(),
-        }),
-    );
-    assert!(!c.save_dir(1).join("game.srm").exists());
-}
-
-#[test]
-fn after_an_update_while_signed_out_even_the_last_account_needs_proof() {
+fn after_an_update_while_signed_out_even_the_last_account_must_claim() {
     let (c, _ui, _dir) = controller();
     let old = old_saves(SERVER);
     old_settings(&c, false, Some("1"));
@@ -342,7 +302,7 @@ fn a_sign_in_romm_said_nothing_about_gets_no_old_saves_for_an_id_kept_from_anoth
     old_settings(&c, false, Some("1"));
     c.start();
     pair(&c, None);
-    assert!(!c.knows_saves());
+    assert!(c.knows_saves());
     c.signed_in(Ok(user(1, "bo")));
     kept_apart(&c, &ui, &old);
 }
@@ -354,7 +314,7 @@ fn a_restart_before_romm_said_who_signed_in_gives_no_old_saves_away() {
     c.start();
     pair(&c, None);
     c.start();
-    assert!(!c.knows_saves());
+    assert!(c.knows_saves());
     c.signed_in(Ok(user(2, "bo")));
     kept_apart(&c, &ui, &old);
 }
@@ -394,12 +354,16 @@ fn old_saves_stay_apart_after_a_sign_out_before_romm_said_whose_they_are() {
     old_settings(&c, true, Some("1"));
     for _ in 0..2 {
         c.start();
-        assert_ne!(c.save_dir(1), old, "offline");
+        assert_eq!(c.save_dir(1), old, "offline");
     }
     c.sign_out();
     for (id, name) in [(2, "bo"), (1, "ada")] {
         pair(&c, Some(user(id, name)));
-        kept_apart(&c, &ui, &old);
+        assert_ne!(c.save_dir(1), old);
+        assert_eq!(std::fs::read(old.join("game.srm")).unwrap(), b"old");
+        two_games(&mut c.shared.store.lock().unwrap());
+        c.open_game(1);
+        assert!(ui.get_recovery_text().is_empty());
         c.sign_out();
     }
 }
@@ -416,7 +380,7 @@ fn regression_notice_picture() {
     ui.set_game_title("Orchard Rally".into());
     ui.set_game_downloaded(true);
     ui.set_recovery_text(
-        "RomP can't tell who made these saves. They stay in saves/server-1/7 until you claim them."
+        "On this PC: 3 Dec 2025. On RomM: 1 Nov 2025. RomP can't tell who made the saves in saves/server-1/7."
             .into(),
     );
     ui.show().unwrap();
@@ -464,4 +428,136 @@ fn disk_full_stops_play_before_emulator_or_sync() {
         ui.get_game_status()
     );
     assert!(!c.preparing.get() && c.running.borrow().is_none() && c.syncs.borrow().is_empty());
+}
+
+#[test]
+fn upgrade_offline_play_and_reconnect() {
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+    let (c, ui, _dir) = controller();
+    let server = c.shared.rt.block_on(MockServer::start());
+    let url = format!("{}/", server.uri());
+    let old = old_saves(&url);
+    c.shared.tokens.save(&url, "fixture").unwrap();
+    c.shared.store.lock().unwrap().set("server", &url);
+    c.start();
+    assert!(c.knows_saves());
+    assert_eq!(c.save_dir(1), old);
+    c.shared
+        .rt
+        .block_on(async { tokio::time::sleep(Duration::from_millis(100)).await });
+    c.shared.rt.block_on(
+        Mock::given(path("/api/users/me"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id":1,"username":"ada"})),
+            )
+            .mount(&server),
+    );
+    c.sync_finished(c.sync_generation.get(), Ok(SyncReport::default()));
+    drive(&c, |c| c.account().unwrap().account.is_some());
+    c.open_game(1);
+    assert!(ui.get_recovery_text().is_empty());
+}
+
+#[test]
+fn upgrade_no_claim_for_a_stored_sign_in() {
+    let (c, ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    old_settings(&c, true, Some("1"));
+    c.start();
+    c.signed_in(Ok(user(1, "ada")));
+    c.open_game(1);
+    assert!(ui.get_recovery_text().is_empty());
+    assert_eq!(c.save_dir(1), old);
+}
+
+#[test]
+fn upgrade_show_both_dates_before_play() {
+    let (c, ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    let at = crate::sync::parse_iso("2025-12-03T00:00:00Z").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(old.join("game.srm"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(at as u64))
+        .unwrap();
+    c.start();
+    pair(&c, Some(user(1, "ada")));
+    {
+        let mut store = c.shared.store.lock().unwrap();
+        two_games(&mut store);
+        store.merge_last_played(&[(1, crate::sync::parse_iso("2025-11-01T00:00:00Z").unwrap())]);
+        store.mark_played(1, at);
+    }
+    c.open_game(1);
+    let text = ui.get_recovery_text();
+    assert!(
+        text.contains("On this PC: 3 Dec 2025") && text.contains("On RomM: 1 Nov 2025"),
+        "{text}"
+    );
+}
+
+#[test]
+fn upgrade_reconnect_asks_romm_for_identity() {
+    use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+    let (c, _ui, _dir) = controller();
+    let server = c.shared.rt.block_on(MockServer::start());
+    let url = format!("{}/", server.uri());
+    c.shared.tokens.save(&url, "fixture").unwrap();
+    c.use_account(&url, "fixture", None);
+    *c.client.borrow_mut() = Some(Client::new(url.parse().unwrap()).with_token("fixture".into()));
+    c.shared.rt.block_on(
+        Mock::given(path("/api/users/me"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"id":1,"username":"ada"})),
+            )
+            .expect(1)
+            .mount(&server),
+    );
+    c.set_offline(true);
+    c.sync_finished(c.sync_generation.get(), Ok(SyncReport::default()));
+    drive(&c, |c| c.account().unwrap().account.is_some());
+    assert_eq!(c.account().unwrap().account.unwrap().id, 1);
+}
+
+#[test]
+fn upgrade_confirm_undo_for_one_game() {
+    let (c, ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    c.start();
+    pair(&c, Some(user(1, "ada")));
+    kept_apart(&c, &ui, &old);
+    CONTROLLER.with(|controller| *controller.borrow_mut() = Some(c.clone()));
+    c.wire(&ui);
+    ui.invoke_claim_saves(false, false);
+    ui.invoke_claim_saves(true, false);
+    assert!(ui.get_dialog_open());
+    assert!(c.save_dir(1).join("game.srm").exists());
+    ui.invoke_dialog_accepted("".into());
+    assert!(!c.save_dir(1).join("game.srm").exists());
+    CONTROLLER.with(|controller| controller.borrow_mut().take());
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_one_link_does_not_stop_a_stored_sign_in() {
+    let (c, ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    let linked = old.with_file_name("2");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(old.join("game.srm"), linked.join("game.srm")).unwrap();
+    old_settings(&c, true, None);
+    c.start();
+    assert_eq!(c.save_dir(1), old);
+    c.open_game(1);
+    assert!(!c.choosing_save(&c.current_game().unwrap()));
+    c.open_game(2);
+    c.play_game();
+    assert!(
+        ui.get_game_status().contains("link"),
+        "{}",
+        ui.get_game_status()
+    );
 }

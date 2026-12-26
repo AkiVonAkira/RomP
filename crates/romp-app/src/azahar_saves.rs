@@ -209,7 +209,10 @@ pub(crate) fn pack_changed(
         return Ok(());
     }
     match zip_files(files)? {
-        Some(bytes) => crate::saves::replace_file(zip, &bytes),
+        Some(bytes) => {
+            crate::saves::replace_file(zip, &bytes)?;
+            crate::accounts::remember(zip, false)
+        }
         None => Ok(()),
     }
 }

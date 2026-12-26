@@ -43,7 +43,6 @@ pub(super) fn lichii_home(who: Option<&SignIn>) -> std::io::Result<lichii::Home>
     let first = paths::data_dir().join("lichii");
     who.map(|who| crate::accounts::enter(&first, who))
         .transpose()?
-        .flatten()
         .map(lichii::Home)
         .ok_or_else(|| std::io::Error::other(super::save_sync::unknown_account_text()))
 }

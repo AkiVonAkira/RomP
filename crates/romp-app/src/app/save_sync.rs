@@ -83,9 +83,8 @@ pub(super) fn from_channel(outcome: Outcome) -> Result<Synced, Error> {
     })
 }
 
-/// Why nothing starts while it isn't known whose the saves here are (see `accounts`).
 pub(super) fn unknown_account_text() -> String {
-    tr!("Connect to RomM once first, so your saves don't mix with another account's.")
+    tr!("RomP could not open your save folder. Check that you can write to it and that the disk has space.")
 }
 
 pub(super) fn unreadable_text() -> String {
@@ -803,6 +802,9 @@ impl Controller {
             let mut store = self.shared.store.lock().unwrap();
             if let Err(e) = saves::keep_cut_short(&mut store, game) {
                 tracing::warn!("keeping {}'s last whole save: {e}", game.title);
+            }
+            if ending == Ending::Hung && Ending::CutShort.trusts(game) {
+                saves::end_play(game);
             }
             saves::forget_synced(&mut store, game);
             store.remove_pending(game.rom_id);

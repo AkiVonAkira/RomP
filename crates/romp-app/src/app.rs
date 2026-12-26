@@ -126,7 +126,6 @@ struct Controller {
     account: RefCell<Option<SignIn>>,
     /// The folder of that account's saves; None when it isn't known whose the ones here are.
     save_root: RefCell<Option<PathBuf>>,
-    proof_task: RefCell<Option<AbortHandle>>,
     /// The sync begun for the game whose emulator is still finishing after its window closed.
     closing: Cell<Option<u64>>,
     shared: Shared,
@@ -310,7 +309,6 @@ fn new_controller(
         library_session: Cell::default(),
         account: RefCell::default(),
         save_root: RefCell::default(),
-        proof_task: RefCell::default(),
         closing: Cell::default(),
         shared,
         ui: ui.as_weak(),
@@ -612,7 +610,13 @@ impl Controller {
         use crate::accounts::recovery::Action;
         ui.on_claim_saves(|undo, all| {
             with_controller(|c| {
-                c.change_claim(if undo { Action::Undo } else { Action::Claim }, all);
+                if undo {
+                    if let Some(id) = c.current_game_id() {
+                        c.open_dialog(collections::DialogAction::UndoClaims { id, all });
+                    }
+                } else {
+                    c.change_claim(Action::Claim, all);
+                }
             });
         });
         ui.on_choose_older(|older| {
@@ -665,7 +669,14 @@ impl Controller {
     fn start(&self) {
         let server = self.shared.store.lock().unwrap().server();
         let token = server.as_deref().and_then(|s| self.shared.tokens.load(s));
-        crate::accounts::judge_once(&self.shared.store.lock().unwrap(), &paths::data_dir());
+        {
+            let store = self.shared.store.lock().unwrap();
+            let sign_in = server
+                .as_deref()
+                .zip(token.as_deref())
+                .map(|(s, t)| SignIn::new(s, t, store.account(t)));
+            crate::accounts::judge_once(&store, &paths::data_dir(), sign_in.as_ref());
+        }
         self.save_retry.start(TimerMode::Repeated, SAVE_RETRY, || {
             with_controller(|c| {
                 if !c.offline.get() {
@@ -782,10 +793,11 @@ impl Controller {
         let who = SignIn::new(server, token, who);
         let data = paths::data_dir();
         let enter = |first: &Path| {
-            crate::accounts::enter(first, &who).unwrap_or_else(|e| {
-                tracing::warn!("finding this account's folder: {e}");
-                None
-            })
+            crate::accounts::enter(first, &who)
+                .inspect_err(|e| {
+                    tracing::warn!("finding this account's folder: {e}");
+                })
+                .ok()
         };
         *self.save_root.borrow_mut() = enter(&paths::server_saves_dir(&data, server));
         let lichii = data.join("lichii");
@@ -991,6 +1003,10 @@ impl Controller {
         }
         self.show_whats_new_if_due();
         self.sync();
+        self.ask_identity(client);
+    }
+
+    fn ask_identity(&self, client: Client) {
         let library_session = self.library_session.get();
         self.shared.rt.spawn(async move {
             let me = client.me().await;
@@ -1032,7 +1048,6 @@ impl Controller {
             Ok(user) => {
                 if let Some(user_id) = user.id {
                     self.identified(user_id, &user.username);
-                    self.check_older_saves();
                     if let Some(detail) = self.current_game() {
                         self.says_saves_apart(&detail);
                     }
@@ -1123,9 +1138,6 @@ impl Controller {
     }
 
     fn stop_sync(&self) {
-        if let Some(task) = self.proof_task.take() {
-            task.abort();
-        }
         self.sync_cancel.borrow().store(true, Ordering::SeqCst);
         self.sync_generation.set(self.sync_generation.get() + 1);
         if let Some(ui) = self.ui() {
@@ -1532,6 +1544,11 @@ impl Controller {
         ui.set_syncing(false);
         match result {
             Ok(_) => {
+                if self.offline.get() || self.account().is_some_and(|who| who.account.is_none()) {
+                    if let Some(client) = self.client.borrow().clone() {
+                        self.ask_identity(client);
+                    }
+                }
                 self.set_offline(false);
                 ui.set_sync_status("".into());
                 self.sync_pending();
@@ -1555,6 +1572,9 @@ impl Controller {
         self.reload_games();
         if let Some(id) = self.current_game_id() {
             self.refresh_status_controls(id);
+            if let Some(detail) = self.current_game() {
+                self.says_saves_apart(&detail);
+            }
         }
     }
 }

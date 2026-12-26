@@ -81,7 +81,11 @@ impl Owner {
     /// How sure it is that the folder is this sign-in's, 0 when it is not.
     fn likeness(&self, who: &SignIn) -> u8 {
         match self {
-            Self::Account(account) => who.account.as_ref().map_or(0, |a| u8::from(account.is(a))),
+            Self::Account(account) => {
+                who.account
+                    .as_ref()
+                    .map_or(0, |a| if account.is(a) { 2 } else { 0 })
+            }
             Self::SignIn { server, sign_in } if (server, sign_in) == (&who.server, &who.mark) => 4,
             _ => 0,
         }
@@ -94,6 +98,15 @@ struct Stamp {
     modified: std::time::SystemTime,
 }
 
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> io::Result<Self> {
+        Ok(Self {
+            size: meta.len(),
+            modified: meta.modified()?,
+        })
+    }
+}
+
 type Files = std::collections::BTreeMap<PathBuf, Stamp>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,6 +117,8 @@ struct Marker {
     decision: recovery::Decision,
     #[serde(default)]
     files: Files,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    resume: std::collections::BTreeMap<String, u64>,
     #[serde(default)]
     playing: std::collections::BTreeSet<PathBuf>,
 }
@@ -138,6 +153,7 @@ impl Marker {
             owner,
             decision: Default::default(),
             files: Files::new(),
+            resume: Default::default(),
             playing: Default::default(),
         }
     }
@@ -151,20 +167,32 @@ fn owner(folder: &Path) -> io::Result<Option<Owner>> {
     Ok(marker(folder)?.map(|m| m.owner))
 }
 
-pub(crate) fn lock(dir: &Path) -> io::Result<std::fs::File> {
-    romp_proto::save_file::create_dirs(dir)?;
-    let file = std::fs::File::options()
+fn lock_file(dir: &Path, name: &str) -> io::Result<std::fs::File> {
+    std::fs::File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(dir.join(".romp-lock"))?;
+        .open(dir.join(name))
+}
+
+pub(crate) fn lock(dir: &Path) -> io::Result<std::fs::File> {
+    romp_proto::save_file::create_dirs(dir)?;
+    let file = lock_file(dir, ".romp-lock")?;
     file.lock()?;
     Ok(file)
 }
 
 fn inventory(root: &Path) -> io::Result<Files> {
-    fn visit(root: &Path, rel: &Path, out: &mut Files) -> io::Result<()> {
+    scan(root, false)
+}
+
+pub fn check_game(dir: &Path) -> io::Result<()> {
+    inventory(dir).map(|_| ())
+}
+
+fn scan(root: &Path, skip_links: bool) -> io::Result<Files> {
+    fn visit(root: &Path, rel: &Path, out: &mut Files, skip_links: bool) -> io::Result<()> {
         if rel.components().count() > 64 {
             return Err(io::Error::other("save folders go too deep"));
         }
@@ -177,26 +205,24 @@ fn inventory(root: &Path) -> io::Result<Files> {
             let path = rel.join(name);
             let meta = entry.metadata()?;
             if meta.is_dir() {
-                visit(root, &path, out)?;
+                visit(root, &path, out, skip_links)?;
             } else if meta.is_file() {
-                out.insert(
-                    path,
-                    Stamp {
-                        size: meta.len(),
-                        modified: meta.modified()?,
-                    },
-                );
-            } else {
-                return Err(io::Error::other(
-                    "a save folder contains a link or special file",
-                ));
+                out.insert(path, Stamp::of(&meta)?);
+            } else if !skip_links {
+                return Err(io::Error::other(format!(
+                    "{} is a link or special file",
+                    entry.path().display()
+                )));
             }
         }
         Ok(())
     }
     let mut files = Files::new();
     if root.try_exists()? {
-        visit(root, Path::new(""), &mut files)?;
+        if root.is_symlink() {
+            return Err(io::Error::other(format!("{} is a link", root.display())));
+        }
+        visit(root, Path::new(""), &mut files, skip_links)?;
     }
     Ok(files)
 }
@@ -224,32 +250,100 @@ pub fn apart(folder: &Path, who: &SignIn) -> bool {
 }
 
 const JUDGED: &str = "old_saves_judged";
+const FIRST_OWNER: &str = "old_saves_owner";
 
-pub fn judge_once(store: &Store, data: &Path) {
+fn first_owner(store: &Store, data: &Path, who: Option<&SignIn>) -> io::Result<Owner> {
+    if let Some(record) = store.get(FIRST_OWNER) {
+        return Ok(serde_json::from_str(&record)?);
+    }
+    let Some(who) = who else { return Ok(UNKNOWN) };
+    if data.join(".romp-shared").try_exists()?
+        || data.join("saves/.romp-shared").try_exists()?
+        || store.get("account").is_some() && who.account.is_none()
+        || who.account.as_ref().is_some_and(|a| {
+            store
+                .get("romm_user_id")
+                .is_some_and(|id| id != a.id.to_string())
+        })
+    {
+        return Ok(UNKNOWN);
+    }
+    for (parent, prefix, expected) in [
+        (data.join("saves"), "server-", who.server.as_str()),
+        (data.join("roms"), "server-", who.server.as_str()),
+        (data.to_owned(), "lichii", "lichii"),
+    ] {
+        for name in names(&parent)?
+            .into_iter()
+            .filter(|n| n.starts_with(prefix))
+        {
+            let path = parent.join(&name);
+            if path.is_dir()
+                && (name != expected || owner(&path)?.is_some_and(|o| o.likeness(who) == 0))
+            {
+                return Ok(UNKNOWN);
+            }
+        }
+    }
+    Ok(Owner::of(who))
+}
+
+pub fn judge_once(store: &Store, data: &Path, who: Option<&SignIn>) {
     if store.get(JUDGED).is_some() {
         return;
     }
     let judge = || -> io::Result<()> {
         let saves = data.join("saves");
-        for parent in [&saves, data] {
-            let _guard = lock(parent)?;
-            for name in names(parent)? {
-                let folder = parent.join(&name);
-                let candidate = if parent == data {
-                    name == "lichii"
-                } else {
-                    name.starts_with("server-") || name.parse::<i64>().is_ok()
-                };
-                if candidate && folder.is_dir() && owner(&folder)?.is_none() && used(&folder)? {
-                    write(&folder, &UNKNOWN)?;
+        let _data = lock(data)?;
+        let _saves = lock(&saves)?;
+        if store.get(JUDGED).is_some() {
+            return Ok(());
+        }
+        let maker = first_owner(store, data, who)?;
+        // A restart can see a different sign-in halfway through marking the folders.
+        store.set(FIRST_OWNER, &serde_json::to_string(&maker)?);
+        let server = match &maker {
+            Owner::SignIn { server, .. } | Owner::Account(Account { server, .. }) => Some(server),
+            Owner::Unknown { .. } => None,
+        };
+        let switch = data.join("lichii");
+        if switch.is_dir() && !switch.is_symlink() && owner(&switch)?.is_none() && used(&switch)? {
+            write(&switch, &maker)?;
+        }
+        for name in names(&saves)? {
+            let path = saves.join(&name);
+            if !path.is_dir() || path.is_symlink() || owner(&path)?.is_some() {
+                continue;
+            }
+            if name.starts_with("server-") && used(&path)? {
+                write(
+                    &path,
+                    if server == Some(&name) {
+                        &maker
+                    } else {
+                        &UNKNOWN
+                    },
+                )?;
+            } else if name.parse::<i64>().is_ok() {
+                if let Some(server) = server {
+                    let first = saves.join(server);
+                    if owner(&first)?.is_none() {
+                        write(&first, &maker)?;
+                    }
+                    let dest = first.join(&name);
+                    if owner(&first)?.as_ref() == Some(&maker) && !dest.try_exists()? {
+                        crate::swap::rename(&path, &dest)?;
+                        continue;
+                    }
                 }
+                write(&path, &UNKNOWN)?;
             }
         }
+        store.set(JUDGED, "1");
         Ok(())
     };
-    match judge() {
-        Ok(()) => store.set(JUDGED, "1"),
-        Err(e) => tracing::warn!("marking old saves: {e}"),
+    if let Err(e) = judge() {
+        tracing::warn!("marking old saves: {e}");
     }
 }
 
@@ -259,13 +353,11 @@ fn beside(first: &Path, ending: &str) -> PathBuf {
     first.with_file_name(name)
 }
 
-pub fn enter(first: &Path, who: &SignIn) -> io::Result<Option<PathBuf>> {
+pub fn enter(first: &Path, who: &SignIn) -> io::Result<PathBuf> {
     let parent = first.parent().unwrap_or(Path::new("."));
     let _guard = lock(parent)?;
     crate::swap::recover(parent)?;
-    let Some(path) = folder(first, who)? else {
-        return Ok(None);
-    };
+    let path = folder(first, who)?;
     let new = Owner::of(who);
     let before = marker(&path)?;
     if before.as_ref().is_none_or(|m| m.owner.likeness(who) == 0)
@@ -300,11 +392,13 @@ pub fn enter(first: &Path, who: &SignIn) -> io::Result<Option<PathBuf>> {
         }
     }
     current.files = files;
-    current.playing.clear();
+    if !current.playing.is_empty() && !active(&path)? {
+        current.playing.clear();
+    }
     if before.as_ref() != Some(&current) {
         current.save(&path)?;
     }
-    Ok(Some(path))
+    Ok(path)
 }
 
 fn tracked(root: &Path) -> io::Result<Files> {
@@ -314,12 +408,12 @@ fn tracked(root: &Path) -> io::Result<Files> {
     {
         let saves = crate::lichii::Home(root.into()).save_root();
         let rel = saves.strip_prefix(root).unwrap();
-        return Ok(inventory(&saves)?
+        return Ok(scan(&saves, true)?
             .into_iter()
             .map(|(p, s)| (rel.join(p), s))
             .collect());
     }
-    inventory(root)
+    scan(root, true)
 }
 
 fn shared_pc(parent: &Path, new: &Owner) -> io::Result<bool> {
@@ -354,76 +448,111 @@ fn unclaimed(first: &Path) -> io::Result<PathBuf> {
     unreachable!()
 }
 
-pub(crate) fn remember(dir: &Path, playing: bool) -> io::Result<()> {
-    let Some(root) = dir.ancestors().skip(1).find(|p| p.join(CLAIM).is_file()) else {
+// A lock outlives page visits but the OS drops it if RomP dies.
+static LIVE: std::sync::Mutex<std::collections::BTreeMap<PathBuf, std::fs::File>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn active(root: &Path) -> io::Result<bool> {
+    match lock_file(root, ".romp-active")?.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+pub(crate) fn remember(path: &Path, playing: bool) -> io::Result<()> {
+    let Some(root) = path.ancestors().skip(1).find(|p| p.join(CLAIM).is_file()) else {
         return Ok(());
     };
     let Some(parent) = root.parent() else {
         return Ok(());
     };
     let _guard = lock(parent)?;
-    let Some(mut mark) = marker(root)? else {
+    let Some(mut mark) = marker(root)?.filter(|m| m.owner != UNKNOWN) else {
         return Ok(());
     };
-    if mark.owner == UNKNOWN {
+    let rel = path.strip_prefix(root).unwrap();
+    if playing {
+        let lease = lock_file(root, ".romp-active")?;
+        lease.lock_shared()?;
+        mark.playing.insert(rel.into());
+        mark.save(root)?;
+        LIVE.lock().unwrap().insert(path.into(), lease);
         return Ok(());
     }
-    let rel = dir.strip_prefix(root).unwrap();
-    if playing {
-        mark.playing.insert(rel.into());
+    LIVE.lock().unwrap().remove(path);
+    mark.playing.remove(rel);
+    mark.files.retain(|p, _| !p.starts_with(rel));
+    if path.is_file() {
+        mark.files
+            .insert(rel.into(), Stamp::of(&path.symlink_metadata()?)?);
     } else {
-        mark.playing.remove(rel);
-        mark.files.retain(|p, _| !p.starts_with(rel));
-        for (file, stamp) in inventory(dir)? {
+        for (file, stamp) in inventory(path)? {
             mark.files.insert(rel.join(file), stamp);
         }
     }
     mark.save(root)
 }
 
-fn folder(first: &Path, who: &SignIn) -> io::Result<Option<PathBuf>> {
+fn folder(first: &Path, who: &SignIn) -> io::Result<PathBuf> {
     let start = format!(
         "{}-",
         first.file_name().unwrap_or_default().to_string_lossy()
     );
     let taken = owner(first)?;
-    let mut best = taken.as_ref().map_or(0, |owner| owner.likeness(who));
+    let best_for = |path: &Path, owner: &Owner| -> io::Result<u8> {
+        let score = owner.likeness(who);
+        if matches!(owner, Owner::SignIn { .. }) && score != 0 && !used(path)? {
+            Ok(1)
+        } else {
+            Ok(score)
+        }
+    };
+    let mut best = taken
+        .as_ref()
+        .map(|o| best_for(first, o))
+        .transpose()?
+        .unwrap_or(0);
     let mut found = first.to_path_buf();
-    let mut others = false;
+
     let around = first.parent().unwrap_or(Path::new("."));
     for name in names(around)?.iter().filter(|n| n.starts_with(&start)) {
         let path = around.join(name);
         let Some(theirs) = path.is_dir().then(|| owner(&path)).transpose()?.flatten() else {
             continue;
         };
-        others = true;
-        if theirs.likeness(who) > best {
-            best = theirs.likeness(who);
+
+        let score = best_for(&path, &theirs)?;
+        if score > best {
+            best = score;
             found = path;
         }
     }
+    if best <= 1 && matches!(taken, None | Some(Owner::Unknown { .. })) && !used(first)? {
+        return Ok(first.to_path_buf());
+    }
     if best > 0 {
-        return Ok(Some(found));
+        return Ok(found);
     }
-    let free = matches!(taken, None | Some(Owner::Unknown { .. })) && !used(first)?;
-    let Some(account) = &who.account else {
-        return Ok((free && !others).then(|| first.to_path_buf()));
-    };
-    if free {
-        return Ok(Some(first.to_path_buf()));
-    }
-    let own = format!("{}-{}", account.server, account.id);
+    let own = who.account.as_ref().map_or_else(
+        || format!("signin-{:08x}", who.mark),
+        |account| format!("{}-{}", account.server, account.id),
+    );
     let mut path = beside(first, &own);
     let mut n = 2;
     while path.exists() {
         path = beside(first, &format!("{own}-{n}"));
         n += 1;
     }
-    Ok(Some(path))
+    Ok(path)
 }
 
 fn write(folder: &Path, owner: &Owner) -> io::Result<()> {
-    Marker::new(owner.clone()).save(folder)
+    let mut m = Marker::new(owner.clone());
+    if *owner != UNKNOWN {
+        m.files = tracked(folder)?;
+    }
+    m.save(folder)
 }
 
 #[cfg(test)]
@@ -447,9 +576,7 @@ mod tests {
     }
 
     fn enter(first: &Path, who: &Account) -> PathBuf {
-        super::enter(first, &sign_in("t", Some(who)))
-            .unwrap()
-            .unwrap()
+        super::enter(first, &sign_in("t", Some(who))).unwrap()
     }
 
     #[test]
@@ -479,7 +606,7 @@ mod tests {
         }
         assert_eq!(std::fs::read(first.join("7/game.srm")).unwrap(), b"ada's");
         let none = super::enter(&first, &sign_in("t2", None)).unwrap();
-        assert_eq!(none, None, "anyone's");
+        assert!(!none.join("7").exists());
     }
 
     #[test]
@@ -488,14 +615,14 @@ mod tests {
         let first = data.path().join("server-1");
         let ada = who("server-1", 1, "ada");
         let unsaid = sign_in("t", None);
-        assert_eq!(super::enter(&first, &unsaid).unwrap(), Some(first.clone()));
+        assert_eq!(super::enter(&first, &unsaid).unwrap(), first.clone());
         std::fs::create_dir_all(first.join("7")).unwrap();
-        assert_eq!(super::enter(&first, &unsaid).unwrap(), Some(first.clone()));
+        assert_eq!(super::enter(&first, &unsaid).unwrap(), first.clone());
         let other = sign_in("t2", None);
-        assert_eq!(super::enter(&first, &other).unwrap(), None);
+        assert_ne!(super::enter(&first, &other).unwrap(), first.clone());
         assert!(apart(&first, &other) && !apart(&first, &unsaid));
         let elsewhere = super::enter(&first, &sign_in("t2", Some(&ada))).unwrap();
-        assert_ne!(elsewhere, Some(first.clone()));
+        assert_ne!(elsewhere, first.clone());
         assert_eq!(enter(&first, &ada), first);
         assert!(!apart(&first, &sign_in("t2", None)), "known by now");
     }
@@ -511,7 +638,7 @@ mod tests {
             }
             for account in [None, Some(&who("server-1", 1, "ada"))] {
                 let who = sign_in("t", account);
-                assert_ne!(super::enter(&first, &who).unwrap(), Some(first.clone()));
+                assert_ne!(super::enter(&first, &who).unwrap(), first.clone());
                 assert!(apart(&first, &who));
             }
         }
@@ -596,7 +723,7 @@ mod tests {
         }
 
         fn judge(&self) {
-            judge_once(&self.store, &self.data);
+            judge_once(&self.store, &self.data, None);
         }
     }
 
@@ -646,7 +773,7 @@ mod tests {
         let first = old.save(A);
         old.judge();
         let who = SignIn::new(A, "t", None);
-        assert_eq!(super::enter(&first, &who).unwrap(), None);
+        assert_ne!(super::enter(&first, &who).unwrap(), first.clone());
         assert!(apart(&first, &who));
     }
 
@@ -701,7 +828,7 @@ mod tests {
         let first = old.save(A);
         old.judge();
         let bo = SignIn::new(A, "bo", Some(who(&paths::server_key(A), 2, "Bo")));
-        assert_ne!(super::enter(&first, &bo).unwrap(), Some(first));
+        assert_ne!(super::enter(&first, &bo).unwrap(), first);
     }
 
     #[test]
@@ -717,5 +844,54 @@ mod tests {
         std::fs::write(first.join("7/game.srm"), b"Bo changed it").unwrap();
         let mine = enter(&first, &ann);
         assert!(!mine.join("7/game.srm").exists());
+    }
+
+    #[test]
+    fn upgrade_switch_reentry_during_play() {
+        let old = Old::new(None, None);
+        let first = old.data.join("lichii");
+        let ann = who("server-1", 1, "Ann");
+        enter(&first, &ann);
+        enter(&first, &who("server-1", 2, "Bo"));
+        let game = crate::lichii::Home(first.clone())
+            .save_root()
+            .join("profile/title");
+        remember(&game, true).unwrap();
+        enter(&first, &ann);
+        old.put(&game);
+        enter(&first, &ann);
+        assert!(game.join("game.srm").exists());
+    }
+
+    #[test]
+    fn upgrade_first_decision_survives_a_change_of_sign_in() {
+        use crate::swap::fault;
+        for kind in [fault::Kind::Crash, fault::Kind::DiskFull] {
+            for step in 0..8 {
+                let old = Old::new(Some(A), None);
+                let first = old.save(A);
+                let switch = old.data.join("lichii");
+                old.put(&switch.join("user"));
+                let ann = SignIn::new(A, "ann", None);
+                fault::at(step, kind, || judge_once(&old.store, &old.data, Some(&ann)));
+                let bo = SignIn::new(A, "bo", None);
+                judge_once(&old.store, &old.data, Some(&bo));
+                for path in [&first, &switch] {
+                    assert_eq!(owner(path).unwrap(), Some(Owner::of(&ann)));
+                    assert_ne!(super::enter(path, &bo).unwrap(), *path);
+                }
+                assert!(old.store.get(JUDGED).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn upgrade_shared_pc_never_assigns_an_old_folder_to_the_current_sign_in() {
+        let old = Old::new(Some(A), Some("1"));
+        let first = old.save(A);
+        let bo = SignIn::new(A, "bo", Some(who(&paths::server_key(A), 2, "Bo")));
+        judge_once(&old.store, &old.data, Some(&bo));
+        assert_eq!(owner(&first).unwrap(), Some(UNKNOWN));
+        assert_ne!(super::enter(&first, &bo).unwrap(), first);
     }
 }

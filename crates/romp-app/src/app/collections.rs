@@ -39,6 +39,10 @@ pub(super) enum DialogAction {
     Rename(String),
     Delete(String),
     DeleteState(u8),
+    UndoClaims {
+        id: i64,
+        all: bool,
+    },
     RestoreSnapshot {
         rom_id: i64,
         channel_id: String,
@@ -712,6 +716,11 @@ impl Controller {
                 tr!("Delete"),
                 true,
             ),
+            DialogAction::UndoClaims{all,..}=>(
+                if *all {tr!("Undo claims for all games?")}else{tr!("Undo this claim?")},
+                tr!("RomP will set the claimed saves aside and restore the saves you used before. Progress made since the claim stays on this PC. Claim again to get it back."),
+                false,String::new(),tr!("Undo"),true
+            ),
             DialogAction::RestoreSnapshot { .. } => (
                 tr!("Go back to this save?"),
                 tr!("What is here now is kept as a backup."),
@@ -770,6 +779,9 @@ impl Controller {
             DialogAction::Rename(key) if !name.is_empty() => self.rename(key, name),
             DialogAction::Delete(key) => self.delete(key),
             DialogAction::DeleteState(slot) => self.delete_state(slot),
+            DialogAction::UndoClaims { id, all } if self.current_game_id() == Some(id) => {
+                self.change_claim(crate::accounts::recovery::Action::Undo, all);
+            }
             DialogAction::RestoreSnapshot {
                 rom_id,
                 channel_id,

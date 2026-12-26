@@ -20,8 +20,10 @@ type Files = Vec<(PathBuf, Vec<u8>)>;
 pub enum New {
     Nothing,
     File(Vec<u8>),
+    Dated(Vec<u8>, std::time::SystemTime),
     /// Files by their path inside the folder.
     Folder(Files),
+    Copy(PathBuf, Vec<PathBuf>),
 }
 
 pub struct Target {
@@ -231,6 +233,15 @@ fn put(targets: &[Target], entries: &[Entry]) -> io::Result<()> {
         match &target.new {
             New::Nothing => {}
             New::File(bytes) => write(&entry.new, bytes)?,
+            New::Dated(bytes, at) => {
+                write(&entry.new, bytes)?;
+                set_time(&entry.new, *at)?;
+            }
+            New::Copy(root, files) => {
+                for name in files {
+                    copy(&root.join(name), &entry.new.join(name))?;
+                }
+            }
             New::Folder(files) => {
                 for (name, bytes) in files {
                     write(&entry.new.join(name), bytes)?;
@@ -312,6 +323,26 @@ pub fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = save_file::write(path, &bytes[..bytes.len() / 2]);
     })?;
     save_file::write(path, bytes)
+}
+
+pub fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    let bytes = std::fs::read(from)?;
+    write(to, &bytes)?;
+    if std::fs::read(to)? != bytes {
+        return Err(io::Error::other("the copy is not the same"));
+    }
+    copy_time(from, to)
+}
+
+pub fn copy_time(from: &Path, to: &Path) -> io::Result<()> {
+    let modified = std::fs::metadata(from)?.modified()?;
+    set_time(to, modified)
+}
+
+fn set_time(to: &Path, modified: std::time::SystemTime) -> io::Result<()> {
+    let file = std::fs::File::options().write(true).open(to)?;
+    file.set_modified(modified)?;
+    file.sync_all()
 }
 
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {

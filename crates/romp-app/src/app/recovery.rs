@@ -50,10 +50,13 @@ impl Controller {
                 home.ensure_profile(std::time::SystemTime::now())?;
                 if let Some(target) = home.saves_dir(&title) {
                     for source in sources {
-                        if let Some(item) =
-                            Recovery::new(&home.0, account, detail.id, source, target.clone())?
-                        {
-                            items.push(item);
+                        match Recovery::new(&home.0, account, detail.id, source, target.clone()) {
+                            Ok(Some(item)) => items.push(item),
+                            Ok(None) => (),
+                            Err(e) if only.is_none() => {
+                                tracing::warn!("skipping game {}: {e}", detail.id);
+                            }
+                            Err(e) => return Err(e),
                         }
                     }
                 }
@@ -64,13 +67,27 @@ impl Controller {
     }
 
     pub(super) fn choosing_save(&self, detail: &GameDetail) -> bool {
+        if let Err(e) = crate::accounts::check_game(&self.save_dir(detail.id)) {
+            self.game_status(detail.id, tr!("Could not check the saves. {e}", e));
+            return true;
+        }
         match self.recoveries(Some(detail)) {
             Ok(items) => items.iter().any(|r| r.decision == Decision::Choosing),
             Err(e) => {
-                self.game_status(detail.id, tr!("Could not check the older saves. {e}", e));
+                self.game_status(detail.id, tr!("Could not check the saves. {e}", e));
                 true
             }
         }
+    }
+
+    fn save_dates(&self, id: i64, local: Option<i64>) -> String {
+        let date = |ms: Option<i64>| {
+            ms.and_then(crate::details::release_date)
+                .unwrap_or_else(|| tr!("unknown"))
+        };
+        let local = date(local);
+        let remote = date(self.shared.store.lock().unwrap().romm_played(id));
+        tr!("On this PC: {local}. On RomM: {remote}.", local, remote)
     }
 
     pub(super) fn says_saves_apart(&self, detail: &GameDetail) {
@@ -87,11 +104,13 @@ impl Controller {
                 .flatten()
                 .find(|p| p.is_dir())
             {
+                let dates = self.save_dates(detail.id, recovery::modified(&kept).ok().flatten());
                 let folder = kept.display().to_string();
                 self.game_status(
                     detail.id,
                     tr!(
-                        "Older saves are set aside in {}. Connect to RomM to check who owns them.",
+                        "{dates} Saves are set aside in {folder}. Connect to RomM to claim them.",
+                        dates,
                         folder
                     ),
                 );
@@ -100,16 +119,15 @@ impl Controller {
         }
         let items = match self.recoveries(Some(detail)) {
             Ok(items) => items,
-            Err(e) => {
-                return self.game_status(detail.id, tr!("Could not check the older saves. {e}", e))
-            }
+            Err(e) => return self.game_status(detail.id, tr!("Could not check the saves. {e}", e)),
         };
         let Some(item) = items.first() else { return };
         let path = item.source.display().to_string();
+        let dates = self.save_dates(detail.id, item.modified().ok().flatten());
         let mut notice = match item.decision {
-            Decision::Unknown | Decision::Undone => tr!("RomP can't tell who made these saves. They stay in {} until you claim them.", path),
-            Decision::Choosing => tr!("This account already has saves for this game. Choose which to use. The older saves are in {}.", path),
-            _ => tr!("You claimed the older saves in {}. Undo keeps a copy of any new progress on this computer.", path)
+            Decision::Unknown | Decision::Undone => tr!("{dates} RomP can't tell who made the saves in {path}.",dates,path),
+            Decision::Choosing => tr!("{dates} This account already has saves for this game. The set-aside saves are in {path}.",dates,path),
+            _ => tr!("You claimed the saves in {}.", path)
         };
         if item.copies().is_dir() {
             let folder = item.copies().display().to_string();
@@ -169,44 +187,5 @@ impl Controller {
             store.reset_save_sync(item.id);
         }
         Ok(())
-    }
-
-    pub(super) fn check_older_saves(&self) {
-        let Some(client) = self.client.borrow().clone() else {
-            return;
-        };
-        let session = self.library_session.get();
-        let account = self.account();
-        let Ok(items) = self.recoveries(None) else {
-            return;
-        };
-        if let Some(task) = self.proof_task.take() {
-            task.abort();
-        }
-        let task = self.shared.rt.spawn(async move {
-            for item in items {
-                if !item.proven(&client).await {
-                    continue;
-                }
-                let expected = account.clone();
-                session.on_ui(move |c| {
-                    if c.account() != expected
-                        || c.running.borrow().is_some()
-                        || c.preparing.get()
-                        || c.syncs.borrow().syncing(item.id)
-                        || c.pending_launch.borrow().is_some()
-                    {
-                        return;
-                    }
-                    if let Err(e) = c.apply_claim(&item, Action::Claim) {
-                        tracing::warn!("checking older saves: {e}");
-                    }
-                    if let Some(detail) = c.current_game().filter(|d| d.id == item.id) {
-                        c.show_save_slots(&detail);
-                    }
-                });
-            }
-        });
-        *self.proof_task.borrow_mut() = Some(task.abort_handle());
     }
 }

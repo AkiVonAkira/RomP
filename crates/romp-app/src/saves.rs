@@ -82,7 +82,11 @@ pub fn backup_bytes(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf>
 pub fn backup(dir: &Path, file: &str) -> io::Result<Option<PathBuf>> {
     let name = file.rsplit('/').next().unwrap_or(file);
     match std::fs::read(dir.join(file)) {
-        Ok(bytes) => backup_bytes(dir, name, &bytes).map(Some),
+        Ok(bytes) => {
+            let path = backup_bytes(dir, name, &bytes)?;
+            crate::swap::copy_time(&dir.join(file), &path)?;
+            Ok(Some(path))
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -522,12 +526,7 @@ fn copy_saves(from: &Path, to: &Path) -> io::Result<()> {
                 copy(&path, &to.join(name), depth - 1)?;
                 continue;
             }
-            let bytes = std::fs::read(&path)?;
-            let copied = to.join(name);
-            crate::swap::write(&copied, &bytes)?;
-            if std::fs::read(&copied)? != bytes {
-                return Err(io::Error::other("the copy is not the same"));
-            }
+            crate::swap::copy(&path, &to.join(name))?;
         }
         Ok(())
     }
@@ -549,7 +548,7 @@ fn copy_saves(from: &Path, to: &Path) -> io::Result<()> {
         if std::fs::metadata(&path)?.is_dir() {
             copy(&path, &part.join(name), 32)?;
         } else {
-            crate::swap::write(&part.join(name), &std::fs::read(&path)?)?;
+            crate::swap::copy(&path, &part.join(name))?;
         }
     }
     crate::swap::rename(&part, to)
@@ -582,11 +581,10 @@ pub fn begin_play(store: &mut Store, game: &GameSaves) -> io::Result<()> {
     if let Some(folder) = game.sram_path().parent() {
         std::fs::create_dir_all(folder)?;
     }
-    remember_saves(game, true)?;
-    if crate::session::Ending::CutShort.trusts(game) {
-        return Ok(());
+    if !crate::session::Ending::CutShort.trusts(game) {
+        crate::swap::write(&game.dir.join(PLAYING), b"")?;
     }
-    crate::swap::write(&game.dir.join(PLAYING), b"")
+    remember_saves(game, true).inspect_err(|_| end_play(game))
 }
 
 /// The emulator finished its saves, or never started.
@@ -612,6 +610,7 @@ pub fn keep_cut_short(store: &mut Store, game: &GameSaves) -> io::Result<()> {
         backup(&game.dir, &game.save_file)?;
     }
     forget_synced(store, game);
+    remember_saves(game, false)?;
     crate::swap::remove(&game.dir.join(PLAYING))
 }
 
@@ -1254,7 +1253,10 @@ async fn download_into(
     let bytes = client
         .download_save(save.id, device_id, None, save.content_hash.as_deref())
         .await?;
-    let outcome = store.with(|_| install_download(game, &bytes, seen))??;
+    let modified = crate::sync::parse_iso(&save.updated_at)
+        .filter(|ms| *ms > 0)
+        .and_then(|ms| UNIX_EPOCH.checked_add(std::time::Duration::from_millis(ms as u64)));
+    let outcome = store.with(|_| install_at(game, &bytes, seen, modified))??;
     if !matches!(outcome, SramOutcome::Downloaded { .. }) {
         return Ok(outcome);
     }
@@ -1293,6 +1295,15 @@ pub fn install_download(
     bytes: &[u8],
     seen: Option<&[u8]>,
 ) -> Result<SramOutcome, Error> {
+    install_at(game, bytes, seen, None)
+}
+
+fn install_at(
+    game: &GameSaves,
+    bytes: &[u8],
+    seen: Option<&[u8]>,
+    modified: Option<SystemTime>,
+) -> Result<SramOutcome, Error> {
     if PSX_CARD_EMULATORS.contains(&game.save_emulator.as_str()) && bytes.len() != PS1_CARD_BYTES {
         tracing::warn!(
             "{}'s memory card on RomM is {} bytes, not a PlayStation card's {PS1_CARD_BYTES}",
@@ -1318,7 +1329,10 @@ pub fn install_download(
     let io_err = |e: io::Error| Error::Refused(format!("could not write the save: {e}"));
     let mut targets = vec![Target {
         path: game.sram_path(),
-        new: New::File(bytes.to_vec()),
+        new: match modified {
+            Some(t) => New::Dated(bytes.to_vec(), t),
+            None => New::File(bytes.to_vec()),
+        },
     }];
     if game.save_emulator == "azahar" {
         let files = crate::azahar_saves::read_zip(bytes).map_err(unusable)?;
@@ -1339,7 +1353,11 @@ pub fn install_download(
     }
     let states = game.states_dir();
     let backup_path = here
-        .map(|here| backup_bytes(&game.dir, game.save_name(), &here))
+        .map(|here| {
+            let path = backup_bytes(&game.dir, game.save_name(), &here)?;
+            crate::swap::copy_time(&game.sram_path(), &path)?;
+            Ok(path)
+        })
         .transpose()
         .map_err(io_err)?;
     if backup(&states, AUTO_STATE).map_err(io_err)?.is_some() {
@@ -2834,6 +2852,33 @@ mod tests {
         std::fs::write(path, body).unwrap();
     }
 
+    #[test]
+    fn upgrade_packed_zip_survives_shared_restart() {
+        use crate::accounts::{enter, Account, SignIn};
+        let dir = tempfile::tempdir().unwrap();
+        let server = "http://fixture/";
+        let first = dir.path().join(crate::paths::server_key(server));
+        let player = |id| {
+            SignIn::new(
+                server,
+                &format!("token-{id}"),
+                Some(Account {
+                    server: crate::paths::server_key(server),
+                    id,
+                    name: String::new(),
+                }),
+            )
+        };
+        enter(&first, &player(1)).unwrap();
+        enter(&first, &player(2)).unwrap();
+        let game = azahar_game(&first.join("7"));
+        begin_play(&mut Store::open_in_memory().unwrap(), &game).unwrap();
+        put(&game.dir, AZAHAR_SAVE, b"played");
+        end_play(&game);
+        let packed = read_save(&game).unwrap();
+        enter(&first, &player(1)).unwrap();
+        assert_eq!(std::fs::read(game.sram_path()).unwrap(), packed);
+    }
     fn azahar_zip(body: &[u8]) -> Vec<u8> {
         let from = tempfile::tempdir().unwrap();
         put(from.path(), AZAHAR_SAVE, body);

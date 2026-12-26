@@ -1,5 +1,4 @@
 use super::{inventory, lock, marker, names, owner, Account, Files, Marker, Owner, CLAIM, UNKNOWN};
-use crate::romm::client::Client;
 use crate::swap::{self, New, Target};
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -69,9 +68,11 @@ pub fn list(root: &Path, account: &Account, only: Option<i64>) -> io::Result<Vec
         };
         for id in ids {
             let source = dir.join(id.to_string());
-            if let Some(item) = Recovery::new(root, account, id, source, root.join(id.to_string()))?
-            {
-                list.push(item);
+            match Recovery::new(root, account, id, source, root.join(id.to_string())) {
+                Ok(Some(item)) => list.push(item),
+                Ok(None) => (),
+                Err(e) if only.is_none() => tracing::warn!("skipping game {id}: {e}"),
+                Err(e) => return Err(e),
             }
         }
     }
@@ -99,6 +100,17 @@ pub fn switch_sources(data: &Path, title: &str) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+pub fn modified(dir: &Path) -> io::Result<Option<i64>> {
+    let files = inventory(dir)?;
+    Ok(files
+        .iter()
+        .filter(|(p, s)| s.size > 0 && !p.starts_with("backup"))
+        .map(|(_, s)| s.modified)
+        .max()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64))
+}
+
 impl Recovery {
     pub fn new(
         root: &Path,
@@ -107,7 +119,10 @@ impl Recovery {
         source: PathBuf,
         target: PathBuf,
     ) -> io::Result<Option<Self>> {
-        if !source.is_dir() || source.is_symlink() || source == target {
+        if source.is_symlink() {
+            return Err(io::Error::other(format!("{} is a link", source.display())));
+        }
+        if !source.is_dir() || source == target {
             return Ok(None);
         }
         let mark = marker(&source)?.unwrap_or_else(|| Marker::new(UNKNOWN));
@@ -117,7 +132,7 @@ impl Recovery {
             return Ok(None);
         }
         let files = inventory(&source)?;
-        if files.is_empty() {
+        if files.values().all(|s| s.size == 0) {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -129,6 +144,21 @@ impl Recovery {
             account: account.clone(),
             files,
         }))
+    }
+
+    fn resume_key(&self) -> String {
+        format!("{}-{}", self.account.server, self.account.id)
+    }
+
+    fn candidate(&self, mark: &Marker) -> PathBuf {
+        mark.resume
+            .get(&self.resume_key())
+            .map_or_else(|| self.source.clone(), |n| self.archive(*n))
+    }
+
+    pub fn modified(&self) -> io::Result<Option<i64>> {
+        let mark = marker(&self.source)?.unwrap_or_else(|| Marker::new(UNKNOWN));
+        modified(&self.candidate(&mark))
     }
 
     pub fn copies(&self) -> PathBuf {
@@ -158,6 +188,7 @@ impl Recovery {
         {
             return Err(changed());
         }
+        let candidate = self.candidate(&mark);
         let mut targets = Vec::new();
         let mut archive = || -> io::Result<Option<u64>> {
             let Some(contents) = contents(&self.target)? else {
@@ -178,21 +209,27 @@ impl Recovery {
             (Action::Claim, Decision::Unknown | Decision::Undone)
                 if !inventory(&self.target)?.is_empty() =>
             {
-                Decision::Choosing
+                if identical(&candidate, &self.target)? {
+                    Decision::Kept
+                } else {
+                    Decision::Choosing
+                }
             }
             (Action::Claim, Decision::Unknown | Decision::Undone)
             | (Action::UseOlder, Decision::Choosing) => {
                 let previous = archive()?;
                 targets.push(Target {
                     path: self.target.clone(),
-                    new: contents(&self.source)?.ok_or_else(changed)?,
+                    new: contents(&candidate)?.ok_or_else(changed)?,
                 });
                 Decision::Using { previous }
             }
             (Action::KeepCurrent, Decision::Choosing) => Decision::Kept,
             (Action::Undo, decision) if decision.claimed() => {
                 if let Decision::Using { previous } = decision {
-                    archive()?;
+                    if let Some(n) = archive()? {
+                        mark.resume.insert(self.resume_key(), n);
+                    }
                     let new = match previous {
                         Some(n) => contents(&self.archive(n))?.ok_or_else(changed)?,
                         None => New::Nothing,
@@ -215,135 +252,40 @@ impl Recovery {
             .target
             .strip_prefix(&self.root)
             .map_err(|_| changed())?;
-        if targets.len() > 1 {
-            home.playing.insert(rel.into());
-            home.save(&self.root)?;
+        if let Some(target) = targets.iter().find(|t| t.path == self.target) {
+            home.files.retain(|p, _| !p.starts_with(rel));
+            if let New::Copy(from, _) = &target.new {
+                for (file, stamp) in inventory(from)? {
+                    home.files.insert(rel.join(file), stamp);
+                }
+            }
+            targets.push(Target {
+                path: self.root.join(CLAIM),
+                new: New::File(serde_json::to_vec(&home)?),
+            });
         }
         swap::replace(parent, &targets)?;
-        if home.playing.remove(rel) {
-            home.files.retain(|p, _| !p.starts_with(rel));
-            for (file, stamp) in inventory(&self.target)? {
-                home.files.insert(rel.join(file), stamp);
-            }
-            home.save(&self.root)?;
-        }
         Ok(mark.decision)
     }
+}
 
-    pub async fn proven(&self, client: &Client) -> bool {
-        if self.decision != Decision::Unknown
-            || self.account.server != crate::paths::server_key(client.base().as_str())
-        {
-            return false;
-        }
-        #[derive(Deserialize)]
-        struct Upload {
-            id: i64,
-            rom_id: i64,
-            user_id: Option<i64>,
-            content_hash: Option<String>,
-            file_size_bytes: Option<u64>,
-        }
-        let switch = self
-            .root
-            .file_name()
-            .is_some_and(|s| s.to_string_lossy().starts_with("lichii"));
-        let packed = if switch {
-            let mut entries = Vec::new();
-            for path in self.files.keys() {
-                let Some(name) = crate::azahar_saves::name_inside(
-                    self.source.parent().unwrap(),
-                    &self.source.join(path),
-                ) else {
-                    return false;
-                };
-                let Ok(bytes) = std::fs::read(self.source.join(path)) else {
-                    return false;
-                };
-                entries.push((name, bytes));
-            }
-            crate::azahar_saves::zip_files(&entries).ok().flatten()
-        } else {
-            None
-        };
-        for kind in ["saves", "states"] {
-            let states = kind == "states";
-            let candidates: Vec<_> = self
-                .files
-                .iter()
-                .filter(|(path, stamp)| {
-                    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                        return false;
-                    };
-                    let mut parts = path.iter();
-                    if parts.any(|part| part == "backup")
-                        && !parts
-                            .next()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|s| s == "desmume" || s.parse::<u128>().is_ok())
-                    {
-                        return false;
-                    }
-                    stamp.size > 0
-                        && if states {
-                            name.ends_with(".state")
-                        } else {
-                            [".srm", ".dsv", ".sav", ".ps2", ".pure.zip", "-saves.zip"]
-                                .iter()
-                                .any(|ext| name.ends_with(ext))
-                        }
-                })
-                .collect();
-            let zip = packed.as_deref().filter(|_| !states);
-            if candidates.is_empty() && zip.is_none() {
-                continue;
-            }
-            let url = format!("/api/{kind}");
-            let Ok(uploads) = client
-                .get_json::<Vec<Upload>>(&url, &[("rom_id", self.id.to_string())])
-                .await
-            else {
-                continue;
-            };
-            let mut downloads = Vec::new();
-            for upload in uploads
-                .into_iter()
-                .filter(|u| u.rom_id == self.id && u.user_id.is_none_or(|id| id == self.account.id))
-            {
-                if let Some(hash) = upload.content_hash.as_deref().filter(|h| !h.is_empty()) {
-                    if zip.is_some_and(|bytes| crate::saves::has_hash(bytes, hash))
-                        || candidates.iter().any(|(path, _)| {
-                            std::fs::read(self.source.join(path))
-                                .is_ok_and(|bytes| crate::saves::has_hash(&bytes, hash))
-                        })
-                    {
-                        return true;
-                    }
-                } else if zip.is_some()
-                    || candidates.iter().any(|(_, stamp)| {
-                        upload.file_size_bytes.is_none_or(|size| size == stamp.size)
-                    })
-                {
-                    downloads.push(upload.id);
-                }
-            }
-            for id in downloads {
-                let req = client.request(reqwest::Method::GET, &format!("{url}/{id}/content"));
-                if let Ok((bytes, _)) = client.save_bytes(req, None).await {
-                    if zip.is_some_and(|here| {
-                        crate::saves::content_hash(here) == crate::saves::content_hash(&bytes)
-                    }) || candidates.iter().any(|(path, stamp)| {
-                        stamp.size == bytes.len() as u64
-                            && std::fs::read(self.source.join(path))
-                                .is_ok_and(|local| local == bytes)
-                    }) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+fn identical(a: &Path, b: &Path) -> io::Result<bool> {
+    let saves = |dir: &Path| -> io::Result<Vec<PathBuf>> {
+        Ok(inventory(dir)?
+            .into_keys()
+            .filter(|p| !p.starts_with("backup"))
+            .collect())
+    };
+    let files = saves(a)?;
+    if files.is_empty() || files != saves(b)? {
+        return Ok(false);
     }
+    for path in files {
+        if std::fs::read(a.join(&path))? != std::fs::read(b.join(path))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn contents(dir: &Path) -> io::Result<Option<New>> {
@@ -361,9 +303,9 @@ fn contents(dir: &Path) -> io::Result<Option<New>> {
         if rel == Path::new(CLAIM) || rel == Path::new(".romp-lock") {
             continue;
         }
-        files.push((rel.to_path_buf(), std::fs::read(&path)?));
+        files.push(rel.to_path_buf());
     }
-    Ok((!files.is_empty()).then_some(New::Folder(files)))
+    Ok((!files.is_empty()).then_some(New::Copy(dir.into(), files)))
 }
 
 #[cfg(test)]
@@ -371,11 +313,6 @@ mod tests {
     use super::*;
     use crate::accounts::{enter, SignIn};
     use crate::swap::fault::{self, Kind};
-    use wiremock::{
-        matchers::{header, path, query_param, query_param_is_missing},
-        Mock, MockServer, ResponseTemplate,
-    };
-
     fn fixture(dir: &Path, url: &str) -> Recovery {
         let account = Account {
             server: crate::paths::server_key(url),
@@ -387,42 +324,8 @@ mod tests {
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("game.srm"), b"save").unwrap();
         let who = SignIn::new(url, "test", Some(account.clone()));
-        let root = enter(&first, &who).unwrap().unwrap();
+        let root = enter(&first, &who).unwrap();
         list(&root, &account, None).unwrap().pop().unwrap()
-    }
-
-    #[tokio::test]
-    async fn only_an_upload_for_this_user_and_game_is_proof_and_size_alone_is_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = MockServer::start().await;
-        let item = fixture(dir.path(), &server.uri());
-        let client = Client::new(server.uri().parse().unwrap()).with_token("test".into());
-        let hash = crate::saves::md5_hex(b"save");
-        for (body, expected) in [("else", false), ("save", true)] {
-            Mock::given(path("/api/saves"))
-                .and(query_param("rom_id", "3"))
-                .and(header("Authorization", "Bearer test"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
-                    {"id":1,"rom_id":2,"content_hash":hash},
-                    {"id":2,"rom_id":3,"user_id":9,"content_hash":hash},
-                    {"id":3,"rom_id":3,"user_id":7,"file_size_bytes":7},
-                    {"id":4,"rom_id":3,"user_id":7,"file_size_bytes":4}
-                ])))
-                .expect(1)
-                .mount(&server)
-                .await;
-            Mock::given(path("/api/saves/4/content"))
-                .and(header("Authorization", "Bearer test"))
-                .and(query_param_is_missing("optimistic"))
-                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
-                .expect(1)
-                .mount(&server)
-                .await;
-            assert_eq!(item.proven(&client).await, expected);
-            assert_eq!(server.received_requests().await.unwrap().len(), 2);
-            server.verify().await;
-            server.reset().await;
-        }
     }
 
     #[test]
@@ -441,9 +344,7 @@ mod tests {
                 }
                 let (_, hit) = fault::at(step, Kind::Crash, || item.apply(action));
                 let who = SignIn::new("http://fixture/", "test", Some(item.account.clone()));
-                let root = enter(&dir.path().join(&item.account.server), &who)
-                    .unwrap()
-                    .unwrap();
+                let root = enter(&dir.path().join(&item.account.server), &who).unwrap();
                 let again = list(&root, &item.account, None).unwrap().pop().unwrap();
                 assert_eq!(
                     std::fs::read(item.source.join("game.srm")).unwrap(),
@@ -466,5 +367,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn upgrade_identical_saves_need_no_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = fixture(dir.path(), "http://fixture/");
+        std::fs::create_dir_all(&item.target).unwrap();
+        std::fs::write(item.target.join("game.srm"), b"save").unwrap();
+        assert_eq!(item.apply(Action::Claim).unwrap(), Decision::Kept);
+    }
+
+    #[test]
+    fn upgrade_reclaim_latest_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = fixture(dir.path(), "http://fixture/");
+        item.decision = item.apply(Action::Claim).unwrap();
+        let file = item.target.join("game.srm");
+        std::fs::write(&file, b"new progress").unwrap();
+        item.decision = item.apply(Action::Undo).unwrap();
+        item.apply(Action::Claim).unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), b"new progress");
+    }
+
+    #[test]
+    fn upgrade_claim_preserves_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut item = fixture(dir.path(), "http://fixture/");
+        let date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1234567890);
+        std::fs::File::options()
+            .write(true)
+            .open(item.source.join("game.srm"))
+            .unwrap()
+            .set_modified(date)
+            .unwrap();
+        item.files = inventory(&item.source).unwrap();
+        item.apply(Action::Claim).unwrap();
+        assert_eq!(
+            std::fs::metadata(item.target.join("game.srm"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            date
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_link_affects_one_game_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let item = fixture(dir.path(), "http://fixture/");
+        let bad = item.source.with_file_name("4");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::os::unix::fs::symlink("elsewhere", bad.join("link")).unwrap();
+        assert_eq!(list(&item.root, &item.account, None).unwrap().len(), 1);
+        assert!(list(&item.root, &item.account, Some(4))
+            .unwrap_err()
+            .to_string()
+            .contains("link"));
+    }
+
+    #[test]
+    fn empty_files_do_not_count_as_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let account = Account {
+            server: "server-1".into(),
+            id: 1,
+            name: String::new(),
+        };
+        let old = dir.path().join("7");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("game.srm"), []).unwrap();
+        assert!(list(&dir.path().join("server-1"), &account, None)
+            .unwrap()
+            .is_empty());
     }
 }

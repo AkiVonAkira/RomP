@@ -155,6 +155,7 @@ const SHOWN: &str = "shown AS (
    FROM games GROUP BY card)";
 
 const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS romm_played (id INTEGER PRIMARY KEY, played INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS platforms (id INTEGER PRIMARY KEY, slug TEXT NOT NULL, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS games (
@@ -594,6 +595,9 @@ impl Store {
                 ],
             )
             .expect("upsert game");
+            if let Some(played) = r.last_played() {
+                Self::remember_remote_play(&tx, r.id, played);
+            }
             tx.execute("DELETE FROM siblings WHERE rom_id = ?1", [r.id])
                 .expect("clear siblings");
             for sibling in &r.sibling_roms {
@@ -1085,7 +1089,23 @@ impl Store {
     }
 
     pub fn mark_played(&mut self, id: i64, when: i64) {
-        self.merge_last_played(&[(id, when)]);
+        self.record_plays(&[(id, when)], false);
+    }
+
+    fn remember_remote_play(tx: &rusqlite::Transaction<'_>, id: i64, played: i64) {
+        tx.execute(
+            "INSERT OR REPLACE INTO romm_played VALUES (?1,?2)",
+            params![id, played],
+        )
+        .expect("remember RomM play date");
+    }
+
+    pub fn romm_played(&self, id: i64) -> Option<i64> {
+        self.conn
+            .query_row("SELECT played FROM romm_played WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .ok()
     }
 
     /// Takes RomM's statuses as the whole truth: games it didn't list have none.
@@ -1144,8 +1164,15 @@ impl Store {
     }
 
     pub fn merge_last_played(&mut self, plays: &[(i64, i64)]) {
+        self.record_plays(plays, true);
+    }
+
+    fn record_plays(&mut self, plays: &[(i64, i64)], remote: bool) {
         let tx = self.conn.transaction().expect("tx");
         for (id, when) in plays {
+            if remote {
+                Self::remember_remote_play(&tx, *id, *when);
+            }
             tx.execute(
                 "UPDATE games SET last_played = MAX(COALESCE(last_played, 0), ?2) WHERE id = ?1",
                 params![id, when],
@@ -1505,7 +1532,7 @@ impl Store {
         self.conn
             .execute_batch(
                 "BEGIN; DELETE FROM in_game_save_sync;
-                 DELETE FROM games; DELETE FROM platforms; DELETE FROM state_sync; DELETE FROM channel_sync; DELETE FROM pending_saves;
+                 DELETE FROM romm_played; DELETE FROM games; DELETE FROM platforms; DELETE FROM state_sync; DELETE FROM channel_sync; DELETE FROM pending_saves;
                  DELETE FROM play_sessions; DELETE FROM recommendations;
                  DELETE FROM pending_screenshots;
                  DELETE FROM collections; DELETE FROM collection_roms; DELETE FROM siblings;
