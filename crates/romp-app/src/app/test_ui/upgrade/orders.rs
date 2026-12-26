@@ -369,6 +369,9 @@ fn run_orders(start: usize, count: usize) -> [usize; 7] {
             claim_and_switch(&c, &fixture, &mut next);
             c.sign_out();
             std::fs::remove_dir_all(data).unwrap();
+            if count - start >= 500 && (n + 1 - start).is_multiple_of(500) {
+                println!("Orders {start}..{} passed", n + 1);
+            }
         }
     }
     drop(second.stdin.take());
