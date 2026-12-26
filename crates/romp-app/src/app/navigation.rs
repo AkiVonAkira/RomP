@@ -184,7 +184,7 @@ impl Controller {
         if let (Some(ui), Some(i)) = (self.ui(), index) {
             let lib = self.library.borrow();
             let row = i / lib.columns.max(1);
-            if let Some((top, bottom)) = crate::grid::row_span(&lib.shelves, row) {
+            if let Some((top, bottom)) = crate::grid::row_span(&lib.shelf_heights(), row) {
                 ui.set_grid_focus_top(top);
                 ui.set_grid_focus_bottom(bottom);
             }

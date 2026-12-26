@@ -99,63 +99,35 @@ pub fn category(name: &str) -> String {
     }
 }
 
-const DVD_CASE: f32 = 0.71;
+/// The room a cover has on a card, and on its game's page.
+pub const CARD_COVER: (f32, f32) = (172.0, 230.0);
+/// The room on the widest card, when a row's cards share what's left of the window's width.
+pub const WIDEST_CARD_COVER: (f32, f32) = (220.0, 220.0 * 230.0 / 172.0);
+pub const PAGE_COVER: (f32, f32) = (260.0, 347.0);
 
-const BOX_SHAPES: [(&[&str], f32); 12] = [
-    (&["gb", "gbc", "sgb", "gba", "dc", "pico"], 1.0),
-    (&["snes"], 1.38),
-    (&["n64"], 1.37),
-    (
-        &[
-            "psx",
-            "neo-geo-cd",
-            "amiga-cd32",
-            "commodore-cdtv",
-            "atari-jaguar-cd",
-        ],
-        1.16,
-    ),
-    (&["nds", "3ds"], 1.11),
-    (&["virtualboy"], 1.12),
-    (&["sfam"], 0.55),
-    (&["psp"], 0.58),
-    (&["saturn"], 0.65),
-    (&["wonderswan", "wonderswan-color"], 0.69),
-    (
-        &[
-            "nes",
-            "famicom",
-            "gamegear",
-            "atari2600",
-            "atari5200",
-            "atari7800",
-            "arcade",
-            "fbneo",
-            "fba",
-            "mame",
-            "mame-advmame",
-            "naomi",
-            "naomi2",
-            "naomigd",
-            "atomiswave",
-        ],
-        0.73,
-    ),
-    (&["lynx", "dos"], 0.8),
-];
-
-pub fn box_aspect(platform_slug: &str) -> f32 {
-    BOX_SHAPES
-        .iter()
-        .find(|(slugs, _)| slugs.contains(&platform_slug))
-        .map_or(DVD_CASE, |(_, aspect)| *aspect)
+/// How covers stand on the shelves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverShapes {
+    /// Every one a poster of the same size.
+    Posters,
+    /// Each in the shape of its own picture.
+    Own,
 }
 
-pub const CARD_WIDTH: f32 = 172.0;
-pub const SHELF_HEIGHT: f32 = 230.0;
+impl CoverShapes {
+    /// The width over the height of a cover's place, `own` being its picture's once known.
+    pub fn aspect(self, own: Option<f32>) -> f32 {
+        const POSTER: f32 = CARD_COVER.0 / CARD_COVER.1;
+        match self {
+            Self::Posters => POSTER,
+            Self::Own => own.unwrap_or(POSTER),
+        }
+    }
+}
 
 pub fn box_height(aspect: f32) -> f32 {
-    (CARD_WIDTH.min(SHELF_HEIGHT * aspect) / aspect).round()
+    let (width, height) = CARD_COVER;
+    (width.min(height * aspect) / aspect).round()
 }
 
 pub fn shelf_height(aspects: impl IntoIterator<Item = f32>) -> f32 {
@@ -163,7 +135,7 @@ pub fn shelf_height(aspects: impl IntoIterator<Item = f32>) -> f32 {
         .into_iter()
         .map(box_height)
         .reduce(f32::max)
-        .unwrap_or(SHELF_HEIGHT)
+        .unwrap_or(CARD_COVER.1)
 }
 
 pub fn subtitle(detail: &GameDetail) -> String {
@@ -253,18 +225,19 @@ mod tests {
     }
 
     #[test]
-    fn boxes_take_the_shape_of_each_consoles_packaging() {
-        for slug in ["gb", "gbc", "gba", "dc"] {
-            assert_eq!(box_aspect(slug), 1.0, "{slug}");
+    fn posters_line_up_and_boxes_keep_their_own_shape() {
+        let covers = [None, Some(1.0), Some(1.11), Some(0.61)];
+        let shelf = |shapes: CoverShapes| shelf_height(covers.map(|own| shapes.aspect(own)));
+        for own in covers {
+            assert_eq!(box_height(CoverShapes::Posters.aspect(own)), 230.0);
         }
-        assert_eq!(box_aspect("snes"), 1.38);
-        assert_eq!(box_aspect("n64"), 1.37);
-        assert_eq!(box_aspect("nds"), 1.11);
-        assert_eq!(box_aspect("sfam"), 0.55);
-        assert_eq!(box_aspect("psp"), 0.58);
-        assert_eq!(box_aspect("nes"), 0.73);
-        assert_eq!(box_aspect("ps2"), 0.71);
-        assert_eq!(box_aspect("unknown-console"), 0.71);
+        assert_eq!(shelf(CoverShapes::Posters), 230.0);
+        assert_eq!(CoverShapes::Own.aspect(Some(1.11)), 1.11);
+        assert_eq!(
+            shelf_height([1.0, 1.11].map(|a| CoverShapes::Own.aspect(Some(a)))),
+            172.0
+        );
+        assert_eq!(shelf(CoverShapes::Own), 230.0);
     }
 
     fn detail(meta: RomMetadata) -> GameDetail {

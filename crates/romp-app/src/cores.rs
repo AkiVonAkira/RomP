@@ -1520,11 +1520,6 @@ mod tests {
                 "{slug} console"
             );
             assert_eq!(
-                crate::details::box_aspect(slug),
-                crate::details::box_aspect(other),
-                "{slug} box"
-            );
-            assert_eq!(
                 crate::looks::default_choice(slug),
                 crate::looks::default_choice(other),
                 "{slug} look"
@@ -1557,11 +1552,6 @@ mod tests {
                 crate::looks::default_choice(slug),
                 crate::looks::default_choice("arcade"),
                 "{slug} look"
-            );
-            assert_eq!(
-                crate::details::box_aspect(slug),
-                crate::details::box_aspect("arcade"),
-                "{slug} box"
             );
         }
     }

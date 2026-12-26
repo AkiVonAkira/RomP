@@ -20,7 +20,7 @@ export struct KeyHint { keys: string, action: string }
 export struct PadKey { text: string, shape: string }
 export struct PadHint { keys: [PadKey], action: string }
 export struct RemapRow { name: string, binding: string, waiting: bool, photo-x: int, photo-y: int, hit-size: int, shoulder: bool }
-export struct GameCard { id: int, title: string, platform: string, cover: image, has-cover: bool, downloaded: bool, in-library: bool, focused: bool, favorite: bool, versions: int, aspect: float }
+export struct GameCard { id: int, title: string, platform: string, cover: image, backdrop: image, has-cover: bool, no-cover: bool, icon: image, has-icon: bool, tint: color, downloaded: bool, in-library: bool, focused: bool, favorite: bool, versions: int, aspect: float }
 export struct GameRow { cards: [GameCard], shelf: float }
 export struct Fact { label: string, value: string }
 export struct SteamRow { title: string, description: string, rarity: string, hidden: bool, icon: image }
@@ -796,12 +796,75 @@ component SectionHeader inherits Rectangle {
     }
 }
 
+// A game's cover, always whole. In a frame of another shape it stands on a blurred, darkened copy
+// of itself. A game with none shows its title and its console's icon on the console's colour.
+component CoverArt inherits Rectangle {
+    in property <image> cover;
+    in property <image> backdrop;
+    in property <bool> has-cover;
+    in property <bool> no-cover;
+    in property <string> title;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <color> tint;
+    in property <length> title-size: Theme.font-subtitle;
+    property <float> aspect: self.cover.height > 0 ? self.cover.width / self.cover.height : 1;
+    property <length> fit-width: min(self.width, self.height * self.aspect);
+    property <length> fit-height: min(self.height, self.width / self.aspect);
+    // Room of a pixel or so is only rounding: the cover takes it.
+    property <bool> fills: self.width - self.fit-width < 2px && self.height - self.fit-height < 2px;
+    clip: true;
+    background: Theme.surface-muted;
+    if root.has-cover && !root.fills: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.backdrop;
+        image-fit: ImageFit.fill;
+    }
+    if root.has-cover && !root.fills: Rectangle { background: Theme.scrim; }
+    if root.has-cover: Image {
+        // On whole pixels, so none is smeared over two.
+        x: round((parent.width - self.width) / 2 / 1phx) * 1phx;
+        y: round((parent.height - self.height) / 2 / 1phx) * 1phx;
+        width: root.fills ? parent.width : root.fit-width;
+        height: root.fills ? parent.height : root.fit-height;
+        source: root.cover;
+        image-fit: ImageFit.fill;
+    }
+    if !root.has-cover && root.no-cover: Rectangle {
+        background: @linear-gradient(180deg, root.tint.transparentize(0.45) 0%, root.tint.transparentize(0.85) 100%);
+        VerticalLayout {
+            alignment: center;
+            padding: root.width * 0.08;
+            spacing: root.width * 0.08;
+            if root.has-icon: Image {
+                height: root.width * 0.34;
+                source: root.icon;
+                image-fit: ImageFit.contain;
+            }
+            Text {
+                text: root.title;
+                font-size: root.title-size;
+                font-weight: 700;
+                color: Theme.text-strong;
+                wrap: word-wrap;
+                overflow: elide;
+                max-height: root.height * 0.45;
+                horizontal-alignment: center;
+            }
+        }
+    }
+}
+
 component Card inherits Rectangle {
     in property <GameCard> game;
+    /// How high its row's covers stand when they're 172px wide.
     in property <length> shelf: 230px;
+    in property <length> cover-width: 172px;
+    property <float> grown: root.cover-width / 172px;
     callback clicked();
-    width: 172px;
-    height: root.shelf + 60px;
+    width: root.cover-width;
+    height: covers.height + 60px;
     accessible-role: button;
     accessible-label: root.game.title;
     accessible-description: root.game.platform + (root.game.downloaded ? ", " + @tr("downloaded") : "") + (root.game.favorite ? ", " + @tr("favorite") : "");
@@ -811,33 +874,24 @@ component Card inherits Rectangle {
     VerticalLayout {
         alignment: start;
         spacing: 6px;
-        Rectangle {
-            height: root.shelf;
-            property <float> aspect: root.game.aspect > 0 ? root.game.aspect : 0.71;
-            property <length> box-width: min(self.width, 230px * self.aspect);
-            Rectangle {
+        covers := Rectangle {
+            height: round(root.shelf * root.grown / 1px) * 1px;
+            property <float> aspect: root.game.aspect > 0 ? root.game.aspect : 0.75;
+            property <length> box-width: min(self.width, 230px * root.grown * self.aspect);
+            CoverArt {
                 width: parent.box-width;
                 height: parent.box-width / parent.aspect;
-                x: (parent.width - self.width) / 2;
-                y: parent.height - self.height;
+                x: round((parent.width - self.width) / 2 / 1phx) * 1phx;
+                y: round((parent.height - self.height) / 1phx) * 1phx;
                 border-radius: 8px;
-                clip: true;
-                background: Theme.surface-muted;
-                if root.game.has-cover: Image {
-                    source: root.game.cover;
-                    width: parent.width;
-                    height: parent.height;
-                    image-fit: cover;
-                }
-                if !root.game.has-cover: Text {
-                    text: root.game.title;
-                    color: Theme.text-muted;
-                    wrap: word-wrap;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    width: parent.width - 16px;
-                    x: 8px;
-                }
+                cover: root.game.cover;
+                backdrop: root.game.backdrop;
+                has-cover: root.game.has-cover;
+                no-cover: root.game.no-cover;
+                title: root.game.title;
+                icon: root.game.icon;
+                has-icon: root.game.has-icon;
+                tint: root.game.tint;
                 if root.game.favorite: Rectangle {
                     x: Locale.rtl ? parent.width - self.width - 8px : 8px;
                     y: 8px;
@@ -992,7 +1046,7 @@ component Library inherits Rectangle {
     callback rename-collection(string);
     callback delete-collection(string);
     callback search-edited(string);
-    callback columns-changed(int);
+    callback grid-changed(int, float);
     callback row-shown(int);
     callback refresh();
     callback surprise-me();
@@ -1513,9 +1567,13 @@ component Library inherits Rectangle {
                     }
                     grid := Rectangle {
                         vertical-stretch: 1;
-                        property <int> columns: max(1, floor((self.width - 24px) / 188px));
-                        changed columns => { root.columns-changed(self.columns); }
-                        init => { root.columns-changed(self.columns); }
+                        // The scroll bar's side is kept free, and the cards share the rest.
+                        property <length> room: self.width - 16px;
+                        property <int> columns: max(1, floor((self.room + 16px) / 188px));
+                        property <length> card-width: clamp(floor((self.room - (self.columns - 1) * 16px) / self.columns / 1px) * 1px, 172px, 220px);
+                        changed columns => { root.grid-changed(self.columns, self.card-width / 1px); }
+                        changed card-width => { root.grid-changed(self.columns, self.card-width / 1px); }
+                        init => { root.grid-changed(self.columns, self.card-width / 1px); }
                         if root.rows.length == 0: VerticalLayout {
                             alignment: center;
                             spacing: 12px;
@@ -1533,13 +1591,17 @@ component Library inherits Rectangle {
                         games := ListView {
                             for row[i] in root.rows: HorizontalLayout {
                                 property <int> index: i;
-                                padding: 8px;
+                                padding-top: 8px;
+                                padding-bottom: 8px;
+                                padding-left: 0px;
+                                padding-right: Locale.rtl ? 16px : 0px;
                                 spacing: 16px;
                                 alignment: Locale.rtl ? LayoutAlignment.end : LayoutAlignment.start;
                                 init => { root.row-shown(i); }
                                 changed index => { root.row-shown(self.index); }
                                 for game in row.cards: Card {
                                     game: game;
+                                    cover-width: grid.card-width;
                                     shelf: row.shelf * 1px;
                                     clicked => { root.open-game(game.id); }
                                 }
@@ -1784,8 +1846,13 @@ component GamePage inherits FocusScope {
     in property <[GameCard]> similar;
     in property <float> similar-shelf: 230;
     in property <image> cover;
-    in property <float> cover-aspect: 0.71;
+    in property <image> backdrop;
+    in property <float> cover-aspect: 0.75;
     in property <bool> has-cover;
+    in property <bool> no-cover;
+    in property <image> icon;
+    in property <bool> has-icon;
+    in property <color> tint;
     in property <bool> downloaded;
     in property <bool> in-library;
     in property <bool> busy;
@@ -1869,7 +1936,7 @@ component GamePage inherits FocusScope {
                 Image {
                     width: parent.width;
                     height: parent.height;
-                    source: root.banner-from-shot ? root.shots[0].image : root.cover;
+                    source: root.banner-from-shot ? root.shots[0].image : root.backdrop;
                     image-fit: ImageFit.cover;
                     opacity: root.banner-from-shot ? 0.55 : 0.3;
                 }
@@ -1888,13 +1955,19 @@ component GamePage inherits FocusScope {
                     spacing: 28px;
                     if !Locale.rtl: VerticalLayout {
                         alignment: start;
-                        Rectangle {
+                        CoverArt {
                             width: min(260px, 347px * root.cover-aspect);
                             height: self.width / root.cover-aspect;
                             border-radius: 10px;
-                            clip: true;
-                            background: Theme.surface-muted;
-                            if root.has-cover: Image { source: root.cover; width: parent.width; height: parent.height; image-fit: ImageFit.cover; }
+                            cover: root.cover;
+                            backdrop: root.backdrop;
+                            has-cover: root.has-cover;
+                            no-cover: root.no-cover;
+                            title: root.title;
+                            title-size: Theme.font-title;
+                            icon: root.icon;
+                            has-icon: root.has-icon;
+                            tint: root.tint;
                         }
                     }
                     VerticalLayout {
@@ -2086,13 +2159,19 @@ component GamePage inherits FocusScope {
                     }
                     if Locale.rtl: VerticalLayout {
                         alignment: start;
-                        Rectangle {
+                        CoverArt {
                             width: min(260px, 347px * root.cover-aspect);
                             height: self.width / root.cover-aspect;
                             border-radius: 10px;
-                            clip: true;
-                            background: Theme.surface-muted;
-                            if root.has-cover: Image { source: root.cover; width: parent.width; height: parent.height; image-fit: ImageFit.cover; }
+                            cover: root.cover;
+                            backdrop: root.backdrop;
+                            has-cover: root.has-cover;
+                            no-cover: root.no-cover;
+                            title: root.title;
+                            title-size: Theme.font-title;
+                            icon: root.icon;
+                            has-icon: root.has-icon;
+                            tint: root.tint;
                         }
                     }
                 }
@@ -2497,6 +2576,7 @@ component SettingsPage inherits FocusScope {
     in-out property <int> language;
     in-out property <int> appearance;
     in-out property <int> console-order;
+    in-out property <int> cover-look;
     callback prefs-changed();
     in-out property <bool> nintendo-labels;
     in-out property <bool> stick-dpad;
@@ -2662,6 +2742,17 @@ component SettingsPage inherits FocusScope {
                                     width: 160px;
                                     model: [@tr("By name"), @tr("Oldest first"), @tr("Newest first")];
                                     current-index <=> root.console-order;
+                                    selected => { root.prefs-changed(); }
+                                }
+                            }
+                            SettingRow {
+                                divider: true;
+                                label: @tr("Covers");
+                                detail: @tr("Posters all have the same size. Real boxes keep the shape each game was sold in.");
+                                ComboBox {
+                                    width: 160px;
+                                    model: [@tr("Posters"), @tr("Real boxes")];
+                                    current-index <=> root.cover-look;
                                     selected => { root.prefs-changed(); }
                                 }
                             }
@@ -3685,6 +3776,9 @@ export component AppWindow inherits Window {
     min-width: 520px;
     min-height: 400px;
 
+    property <length> pixel: 1phx;
+    changed pixel => { root.scale-changed(); }
+    callback scale-changed();
     in-out property <int> screen;
     in property <bool> first-run;
     property <bool> in-library: root.screen >= 2 && root.screen <= 4;
@@ -3792,6 +3886,7 @@ export component AppWindow inherits Window {
     in-out property <int> pref-language;
     in-out property <int> pref-appearance;
     in-out property <int> pref-console-order;
+    in-out property <int> pref-cover-look;
     callback prefs-changed();
     in-out property <bool> pref-nintendo-labels;
     in-out property <bool> pref-stick-dpad;
@@ -3834,7 +3929,7 @@ export component AppWindow inherits Window {
     callback search-edited(string);
     in-out property <string> platform-filter;
     callback platform-filter-edited(string);
-    callback columns-changed(int);
+    callback grid-changed(int, float);
     callback row-shown(int);
     callback refresh();
     callback surprise-me();
@@ -3873,8 +3968,13 @@ export component AppWindow inherits Window {
     in property <[GameCard]> game-similar;
     in property <float> game-similar-shelf: 230;
     in property <image> game-cover;
-    in property <float> game-cover-aspect: 0.71;
+    in property <image> game-backdrop;
+    in property <float> game-cover-aspect: 0.75;
     in property <bool> has-game-cover;
+    in property <bool> no-game-cover;
+    in property <image> game-icon;
+    in property <bool> game-has-icon;
+    in property <color> game-tint;
     in property <bool> game-downloaded;
     in property <bool> game-in-library;
     in property <bool> game-busy;
@@ -4064,7 +4164,7 @@ export component AppWindow inherits Window {
         rename-collection(key) => { root.rename-collection(key); }
         delete-collection(key) => { root.delete-collection(key); }
         search-edited(text) => { root.search-edited(text); }
-        columns-changed(n) => { root.columns-changed(n); }
+        grid-changed(columns, width) => { root.grid-changed(columns, width); }
         row-shown(i) => { root.row-shown(i); }
         refresh => { root.refresh(); }
         surprise-me => { root.surprise-me(); }
@@ -4166,6 +4266,11 @@ export component AppWindow inherits Window {
             cover: root.game-cover;
             cover-aspect: root.game-cover-aspect;
             has-cover: root.has-game-cover;
+            backdrop: root.game-backdrop;
+            no-cover: root.no-game-cover;
+            icon: root.game-icon;
+            has-icon: root.game-has-icon;
+            tint: root.game-tint;
             downloaded: root.game-downloaded;
             in-library: root.game-in-library;
             busy: root.game-busy;
@@ -4249,6 +4354,7 @@ export component AppWindow inherits Window {
             language <=> root.pref-language;
             appearance <=> root.pref-appearance;
             console-order <=> root.pref-console-order;
+            cover-look <=> root.pref-cover-look;
             prefs-changed => { root.prefs-changed(); }
             nintendo-labels <=> root.pref-nintendo-labels;
             stick-dpad <=> root.pref-stick-dpad;

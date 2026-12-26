@@ -1,5 +1,6 @@
 mod achievements;
 mod activity;
+mod card_covers;
 mod collections;
 mod game;
 mod history;
@@ -20,7 +21,8 @@ mod whats_new;
 use crate::cores::Cores;
 use crate::covers::Covers;
 use crate::credentials::{FileSecrets, Keychain, SignIns, TokenStore, WithFileFallback};
-use crate::grid::{row_count, row_range, CoverSlots, RecentRows, RECENT_ROWS};
+use crate::details::CARD_COVER;
+use crate::grid::{row_count, row_range, CoverSlots, RecentRows, COVER_MEMORY, RECENT_ROWS};
 use crate::restore::{LastView, Observed, Placement, Sidebar, SIDEBAR_KEY, VIEW_KEY, WINDOW_KEY};
 use crate::romm::client::{check_version, server_candidates, Client, Error, Hello};
 use crate::romm::pairing::{PollStep, Poller};
@@ -29,22 +31,20 @@ use crate::store::{GameFilter, GameItem, SortOrder, Store};
 use crate::sync::{sync_library, SyncReport, PAGE_SIZE};
 use crate::{identity, paths, qr, AppWindow, GameCard, GameRow};
 use slint::{
-    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode,
-    VecModel, Weak,
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel,
+    Weak,
 };
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
-use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
 use tr::tr;
 
-const PARALLEL_DOWNLOADS: usize = 6;
 const OFFLINE_RETRY: Duration = Duration::from_secs(60);
 const SAVE_RETRY: Duration = Duration::from_secs(5 * 60);
 const RESTORE_SCROLL_FOR: Duration = Duration::from_secs(3);
@@ -63,7 +63,6 @@ struct Shared {
     tokens: Arc<dyn TokenStore>,
     ra_tokens: Arc<dyn TokenStore>,
     covers: Arc<Covers>,
-    downloads: Arc<Semaphore>,
     cores: Arc<Cores>,
     http: reqwest::Client,
 }
@@ -73,6 +72,9 @@ struct Library {
     columns: usize,
     games: Vec<GameItem>,
     rows: Rc<VecModel<GameRow>>,
+    /// How wide a card is, and with it the room for its cover.
+    card_width: f32,
+    /// How high each row's covers stand on cards of the usual width.
     shelves: Vec<f32>,
     covers: CoverSlots,
     loading: HashSet<i64>,
@@ -87,12 +89,29 @@ impl Default for Library {
             columns: 1,
             games: Vec::new(),
             rows: Rc::new(VecModel::default()),
+            card_width: CARD_COVER.0,
             shelves: Vec::new(),
-            covers: CoverSlots::with_default_capacity(),
+            covers: CoverSlots::new(COVER_MEMORY),
             loading: HashSet::new(),
             recent: RecentRows::new(RECENT_ROWS),
             wanted: Arc::default(),
         }
+    }
+}
+
+impl Library {
+    fn shelf_heights(&self) -> Vec<f32> {
+        let grown = self.card_width / CARD_COVER.0;
+        self.shelves.iter().map(|s| (s * grown).round()).collect()
+    }
+
+    /// The row a game is in, and its place there on screen.
+    fn place(&self, index: usize) -> (usize, usize) {
+        let columns = self.columns.max(1);
+        let row = index / columns;
+        let row_len = row_range(row, self.games.len(), columns).len();
+        let column = crate::grid::shown_column(index % columns, row_len, crate::i18n::rtl());
+        (row, column)
     }
 }
 
@@ -154,6 +173,8 @@ struct Controller {
     choosing_pico8: Cell<bool>,
     downloaded_choice: Cell<bool>,
     icon_requests: RefCell<HashSet<String>>,
+    badges: RefCell<HashMap<String, card_covers::Badge>>,
+    sharpen_timer: Timer,
     running: RefCell<Option<crate::play::RunningGame>>,
     session: RefCell<Option<activity::Session>>,
     notifications: RefCell<Vec<crate::romm::types::RemoteNotification>>,
@@ -234,7 +255,6 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
         tokens: sign_ins.romm(),
         ra_tokens: sign_ins.retro_achievements(),
         covers: Arc::new(Covers::new(paths::covers_dir())),
-        downloads: Arc::new(Semaphore::new(PARALLEL_DOWNLOADS)),
         cores: Arc::new(Cores::new(paths::cores_dir())),
         http: reqwest::Client::builder()
             .user_agent(concat!("Romp/", env!("CARGO_PKG_VERSION")))
@@ -299,6 +319,8 @@ pub fn run() -> anyhow::Result<Option<std::path::PathBuf>> {
         choosing_pico8: Cell::new(false),
         downloaded_choice: Cell::new(false),
         icon_requests: RefCell::default(),
+        badges: RefCell::default(),
+        sharpen_timer: Timer::default(),
         running: RefCell::new(None),
         session: RefCell::new(None),
         notifications: RefCell::default(),
@@ -534,7 +556,8 @@ impl Controller {
                 }
             });
         });
-        ui.on_columns_changed(|n| with_controller(|c| c.set_columns(n)));
+        ui.on_grid_changed(|n, width| with_controller(|c| c.set_grid(n, width)));
+        ui.on_scale_changed(|| with_controller(|c| c.scale_changed()));
         ui.on_row_shown(|i| with_controller(|c| c.row_shown(i.max(0) as usize)));
         ui.on_refresh(|| with_controller(|c| c.sync()));
         ui.on_surprise_me(|| with_controller(|c| c.surprise()));
@@ -1054,10 +1077,10 @@ impl Controller {
         self.reload_games();
     }
 
-    fn set_columns(&self, columns: i32) {
+    fn set_grid(&self, columns: i32, card_width: f32) {
         let columns = columns.max(1) as usize;
         if self.library.borrow().columns == columns {
-            return;
+            return self.set_card_width(card_width);
         }
         let pending = self
             .pending_top
@@ -1065,17 +1088,43 @@ impl Controller {
             .filter(|(_, until)| Instant::now() < *until)
             .map(|(id, _)| id);
         let anchor = pending.or_else(|| self.top_visible_game());
-        self.library.borrow_mut().columns = columns;
+        {
+            let mut lib = self.library.borrow_mut();
+            lib.columns = columns;
+            lib.card_width = card_width;
+        }
         self.rebuild_rows();
         if let Some(id) = anchor {
             self.scroll_to_game(id);
         }
     }
 
+    /// The cards grew or shrank with the window: the rows stay, and so does the place in them.
+    fn set_card_width(&self, card_width: f32) {
+        let Some(ui) = self.ui() else { return };
+        let before = self.library.borrow().shelf_heights();
+        if self.library.borrow().card_width == card_width {
+            return;
+        }
+        self.library.borrow_mut().card_width = card_width;
+        let offset = -ui.get_grid_scroll();
+        let after = self.library.borrow().shelf_heights();
+        let row = crate::grid::row_at(&before, offset);
+        let spans = |row| {
+            let was = crate::grid::row_span(&before, row)?;
+            Some((was, crate::grid::row_span(&after, row)?))
+        };
+        if let Some(((was, was_end), (now, now_end))) = row.and_then(spans) {
+            let part = (offset - was) / (was_end - was);
+            ui.set_grid_scroll(-(now + part * (now_end - now)));
+        }
+        self.sharpen_soon();
+    }
+
     fn top_visible_game(&self) -> Option<i64> {
         let ui = self.ui()?;
         let lib = self.library.borrow();
-        let row = crate::grid::row_at(&lib.shelves, -ui.get_grid_scroll())?;
+        let row = crate::grid::row_at(&lib.shelf_heights(), -ui.get_grid_scroll())?;
         lib.games.get(row * lib.columns.max(1)).map(|g| g.id)
     }
 
@@ -1085,7 +1134,8 @@ impl Controller {
         let Some(index) = lib.games.iter().position(|g| g.id == id) else {
             return;
         };
-        if let Some((top, _)) = crate::grid::row_span(&lib.shelves, index / lib.columns.max(1)) {
+        let row = index / lib.columns.max(1);
+        if let Some((top, _)) = crate::grid::row_span(&lib.shelf_heights(), row) {
             ui.set_grid_scroll(-top);
         }
     }
@@ -1104,7 +1154,10 @@ impl Controller {
                 fetched |= covers.ensure_icon(&client, &slug).await.is_ok();
             }
             if fetched {
-                on_ui(|c| c.reload_sidebar());
+                on_ui(|c| {
+                    c.reload_sidebar();
+                    c.refresh_badges();
+                });
             }
         });
     }
@@ -1144,6 +1197,7 @@ impl Controller {
             (Some(folder), Some(path)) => crate::library::contains(folder, Path::new(path)),
             _ => false,
         };
+        let shapes = self.prefs.get().cover_shapes();
         let rows: Vec<GameRow> = (0..row_count(total, lib.columns))
             .map(|r| {
                 let range = row_range(r, total, lib.columns);
@@ -1151,18 +1205,23 @@ impl Controller {
                 let mut cards: Vec<GameCard> = lib.games[range]
                     .iter()
                     .enumerate()
-                    .map(|(j, g)| GameCard {
-                        id: g.id as i32,
-                        title: g.title.clone().into(),
-                        platform: g.platform.clone().into(),
-                        cover: Image::default(),
-                        has_cover: false,
-                        downloaded: g.downloaded && (open || !inside(g.local_path.as_deref())),
-                        in_library: open && inside(g.local_path.as_deref()),
-                        focused: focus == Some(start + j),
-                        favorite: g.favorite,
-                        versions: g.versions as i32,
-                        aspect: crate::details::box_aspect(&g.platform_slug),
+                    .map(|(j, g)| {
+                        let mut card = GameCard {
+                            id: g.id as i32,
+                            title: g.title.clone().into(),
+                            platform: g.platform.clone().into(),
+                            downloaded: g.downloaded && (open || !inside(g.local_path.as_deref())),
+                            in_library: open && inside(g.local_path.as_deref()),
+                            focused: focus == Some(start + j),
+                            favorite: g.favorite,
+                            versions: g.versions as i32,
+                            aspect: shapes.aspect(self.shared.covers.aspect(g.id)),
+                            ..GameCard::default()
+                        };
+                        if card_covers::item_source(g).is_none() {
+                            self.badge(&g.platform_slug).stand_in(&mut card);
+                        }
+                        card
                     })
                     .collect();
                 if crate::i18n::rtl() {
@@ -1178,118 +1237,14 @@ impl Controller {
         lib.rows.set_vec(rows);
     }
 
-    fn row_shown(&self, row: usize) {
-        let (games, wanted) = {
-            let mut lib = self.library.borrow_mut();
-            let total = lib.games.len();
-            lib.recent.push(row);
-            let visible: HashSet<i64> = lib
-                .recent
-                .rows()
-                .flat_map(|r| {
-                    lib.games[row_range(r, total, lib.columns)]
-                        .iter()
-                        .map(|g| g.id)
-                })
-                .collect();
-            *lib.wanted.lock().unwrap() = visible;
-            let games: Vec<(i64, String)> = lib.games[row_range(row, total, lib.columns)]
-                .iter()
-                .filter_map(|g| Some((g.id, g.cover.clone()?)))
-                .collect();
-            (games, lib.wanted.clone())
-        };
-        let Some(client) = self.client.borrow().clone() else {
-            return;
-        };
-        for (id, cover) in games {
-            let cached = self.shared.covers.path_for(id, &cover);
-            if cached.exists() {
-                self.show_cover(id, &cached);
-                continue;
-            }
-            if !self.library.borrow_mut().loading.insert(id) {
-                continue;
-            }
-            let covers = self.shared.covers.clone();
-            let downloads = self.shared.downloads.clone();
-            let wanted = wanted.clone();
-            let client = client.clone();
-            self.shared.rt.spawn(async move {
-                let _permit = downloads.acquire_owned().await;
-                let result = if wanted.lock().unwrap().contains(&id) {
-                    covers.ensure(&client, id, &cover).await.map(Some)
-                } else {
-                    Ok(None)
-                };
-                on_ui(move |c| {
-                    c.library.borrow_mut().loading.remove(&id);
-                    match result {
-                        Ok(Some(path)) => c.show_cover(id, &path),
-                        Ok(None) => {}
-                        Err(e) => tracing::debug!("cover {id}: {e}"),
-                    }
-                });
-            });
-        }
-    }
-
     fn position_of(&self, id: i64) -> Option<(usize, usize)> {
         let lib = self.library.borrow();
         let index = lib.games.iter().position(|g| g.id == id)?;
-        let columns = lib.columns.max(1);
-        let row = index / columns;
-        let row_len = crate::grid::row_range(row, lib.games.len(), columns).len();
-        let column = crate::grid::shown_column(index % columns, row_len, crate::i18n::rtl());
-        Some((row, column))
-    }
-
-    fn set_card_cover(&self, id: i64, image: Option<Image>) {
-        let Some((row, col)) = self.position_of(id) else {
-            return;
-        };
-        let rows = self.library.borrow().rows.clone();
-        let Some(row_data) = rows.row_data(row) else {
-            return;
-        };
-        let Some(mut card) = row_data.cards.row_data(col) else {
-            return;
-        };
-        card.has_cover = image.is_some();
-        card.cover = image.unwrap_or_default();
-        row_data.cards.set_row_data(col, card);
+        Some(lib.place(index))
     }
 
     fn set_card_focused(&self, id: i64, focused: bool) {
-        let Some((row, col)) = self.position_of(id) else {
-            return;
-        };
-        let rows = self.library.borrow().rows.clone();
-        let Some(row_data) = rows.row_data(row) else {
-            return;
-        };
-        let Some(mut card) = row_data.cards.row_data(col) else {
-            return;
-        };
-        card.focused = focused;
-        row_data.cards.set_row_data(col, card);
-    }
-
-    fn show_cover(&self, id: i64, path: &Path) {
-        {
-            let lib = self.library.borrow();
-            if lib.covers.contains(id) || !lib.wanted.lock().unwrap().contains(&id) {
-                return;
-            }
-        }
-        let Ok(image) = Image::load_from_path(path) else {
-            return;
-        };
-        self.set_card_cover(id, Some(image));
-        let evicted = self.library.borrow_mut().covers.touch(id);
-        for old in evicted {
-            self.set_card_cover(old, None);
-        }
+        self.change_game_card(id, |card| card.focused = focused);
     }
 
     fn sync(&self) {
@@ -1343,6 +1298,7 @@ impl Controller {
             Ok(_) => {
                 self.set_offline(false);
                 ui.set_sync_status("".into());
+                self.prune_covers();
                 self.sync_pending();
                 self.upload_play_sessions();
                 self.upload_screenshots();

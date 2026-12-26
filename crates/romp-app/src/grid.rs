@@ -1,7 +1,9 @@
+use crate::covers::Room;
 use std::collections::VecDeque;
 use std::ops::Range;
 
-pub const DEFAULT_COVER_CAPACITY: usize = 150;
+/// Room for the pixels of loaded covers: more than fills a 5K screen at any scale.
+pub const COVER_MEMORY: usize = 48 << 20;
 pub const RECENT_ROWS: usize = 16;
 
 pub fn row_count(items: usize, columns: usize) -> usize {
@@ -42,41 +44,63 @@ pub fn row_at(shelves: &[f32], offset: f32) -> Option<usize> {
     shelves.len().checked_sub(1)
 }
 
+/// The covers in memory, the longest unseen first, kept under a number of bytes.
 pub struct CoverSlots {
     capacity: usize,
-    order: VecDeque<i64>,
+    used: usize,
+    order: VecDeque<Slot>,
+}
+
+struct Slot {
+    game_id: i64,
+    bytes: usize,
+    /// The room the cover was sized for.
+    room: Room,
 }
 
 impl CoverSlots {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            used: 0,
             order: VecDeque::new(),
         }
     }
 
-    pub fn with_default_capacity() -> Self {
-        Self::new(DEFAULT_COVER_CAPACITY)
-    }
-
-    pub fn touch(&mut self, game_id: i64) -> Vec<i64> {
-        if let Some(pos) = self.order.iter().position(|&id| id == game_id) {
-            self.order.remove(pos);
+    pub fn put(&mut self, game_id: i64, bytes: usize, room: Room) -> Vec<i64> {
+        if let Some(pos) = self.order.iter().position(|s| s.game_id == game_id) {
+            self.used -= self.order.remove(pos).map_or(0, |s| s.bytes);
         }
-        self.order.push_back(game_id);
+        self.order.push_back(Slot {
+            game_id,
+            bytes,
+            room,
+        });
+        self.used += bytes;
         let mut evicted = Vec::new();
-        while self.order.len() > self.capacity {
-            evicted.extend(self.order.pop_front());
+        while self.used > self.capacity && self.order.len() > 1 {
+            if let Some(slot) = self.order.pop_front() {
+                self.used -= slot.bytes;
+                evicted.push(slot.game_id);
+            }
         }
         evicted
     }
 
-    pub fn contains(&self, game_id: i64) -> bool {
-        self.order.contains(&game_id)
+    /// Marks a cover as just seen; `false` when it isn't loaded, or was for another room.
+    pub fn touch(&mut self, game_id: i64, room: Room) -> bool {
+        let Some(pos) = self.order.iter().position(|s| s.game_id == game_id) else {
+            return false;
+        };
+        let fits = self.order[pos].room == room;
+        let slot = self.order.remove(pos);
+        self.order.extend(slot);
+        fits
     }
 
     pub fn clear(&mut self) {
         self.order.clear();
+        self.used = 0;
     }
 }
 
@@ -153,13 +177,22 @@ mod tests {
     }
 
     #[test]
-    fn cover_slots_evict_oldest() {
-        let mut s = CoverSlots::new(2);
-        assert!(s.touch(1).is_empty());
-        assert!(s.touch(2).is_empty());
-        assert!(s.touch(1).is_empty());
-        assert_eq!(s.touch(3), vec![2]);
-        assert!(s.contains(1) && s.contains(3) && !s.contains(2));
+    fn cover_slots_let_go_of_the_longest_unseen() {
+        let mut s = CoverSlots::new(100);
+        let room = Room::new((172.0, 230.0), 1.0);
+        let wider = Room::new((190.0, 254.0), 1.0);
+        assert!(s.put(1, 40, room).is_empty());
+        assert!(s.put(2, 40, room).is_empty());
+        assert!(s.touch(1, room));
+        assert_eq!(s.put(3, 40, room), vec![2]);
+        assert!(!s.touch(2, room));
+        assert!(!s.touch(3, wider), "loaded, but for a narrower card");
+        assert!(s.put(3, 20, wider).is_empty(), "takes the old one's place");
+        assert!(s.touch(3, wider));
+        assert!(s.put(4, 40, room).is_empty());
+        let evicted = s.put(5, 500, room);
+        assert_eq!(evicted, vec![1, 3, 4], "one that's too large still shows");
+        assert!(s.touch(5, room));
     }
 
     #[test]
