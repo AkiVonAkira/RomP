@@ -425,13 +425,11 @@ fn revision_claim_requires_a_separate_answer_for_other_unsent_games() {
     ));
 }
 
+const MANIFEST: &[u8] = b"exe='game.exe'\nsaves=['Save','settings.bin']";
+
 pub(super) fn port(c: &Controller) -> (GameSaves, PathBuf) {
     let root = paths::server_roms_dir(SERVER).join("ports/1/game");
-    write_at(
-        &root.join("romp-port.toml"),
-        b"exe='game.exe'\nsaves=['Save','settings.bin']",
-        SystemTime::now(),
-    );
+    write_at(&root.join("romp-port.toml"), MANIFEST, SystemTime::now());
     std::fs::write(root.join("game.exe"), b"fixture").unwrap();
     {
         let mut store = c.shared.store.lock().unwrap();
@@ -478,7 +476,7 @@ fn revision_port_delete_and_download_restores_offline_progress() {
 }
 
 #[test]
-fn revision_port_pack_failure_stops_delete() {
+fn revision_port_pack_failure_keeps_the_download_aside_on_delete() {
     let (c, ui, _dir) = controller();
     pair(&c, Some(user(1, "Ann")));
     let (game, root) = port(&c);
@@ -487,8 +485,10 @@ fn revision_port_pack_failure_stops_delete() {
         std::fs::remove_file(game.sram_path()).unwrap();
     }
     std::fs::create_dir(game.sram_path()).unwrap();
+    std::fs::write(root.join("Save/progress"), b"unsent").unwrap();
     c.delete_game();
-    assert!(root.join("Save/progress").exists());
+    assert!(!root.exists());
+    recovered_progress();
     assert!(ui.get_game_status().contains("save"));
 }
 
@@ -558,16 +558,22 @@ pub(super) fn redownload(
     c: &Controller,
     root: &Path,
 ) -> Result<PathBuf, crate::download::DownloadError> {
+    install_port(c, root, &[])
+}
+
+fn install_port(
+    c: &Controller,
+    root: &Path,
+    defaults: &[(String, Vec<u8>)],
+) -> Result<PathBuf, crate::download::DownloadError> {
+    std::fs::create_dir_all(root.parent().unwrap()).unwrap();
     let archive = root.with_extension("zip");
-    let bytes = crate::azahar_saves::zip_files(&[
-        (
-            "romp-port.toml".into(),
-            std::fs::read(root.join("romp-port.toml")).unwrap(),
-        ),
+    let mut files = vec![
+        ("romp-port.toml".into(), MANIFEST.to_vec()),
         ("game.exe".into(), b"new".to_vec()),
-    ])
-    .unwrap()
-    .unwrap();
+    ];
+    files.extend_from_slice(defaults);
+    let bytes = crate::azahar_saves::zip_files(&files).unwrap().unwrap();
     std::fs::write(&archive, bytes).unwrap();
     let detail = c.shared.store.lock().unwrap().game(1).unwrap();
     crate::app::game::unpack_folder(&archive, &|| false, &c.sync_store(), &detail)
@@ -601,12 +607,14 @@ fn neon_2_publish_packs_the_last_players_save_without_a_local_path() {
 }
 
 #[test]
-fn neon_2_publish_stops_on_a_pack_failure() {
+fn neon_2_publish_keeps_the_download_aside_on_a_pack_failure() {
     let (c, _ui, _dir) = controller();
     let (ann, root) = crashed(&c);
     std::fs::create_dir(ann.sram_path()).unwrap();
-    assert!(redownload(&c, &root).is_err());
-    assert_eq!(std::fs::read(root.join("Save/progress")).unwrap(), b"Ann");
+    std::fs::write(root.join("Save/progress"), b"unsent").unwrap();
+    assert_eq!(redownload(&c, &root).unwrap(), root);
+    assert!(!root.join("Save/progress").exists());
+    recovered_progress();
 }
 
 #[test]
@@ -703,4 +711,160 @@ fn neon_6_a_port_cannot_list_the_same_save_twice_or_inside_another() {
             "{list}"
         );
     }
+}
+
+fn defaults_after_delete(first: i64, next: i64) {
+    let (c, _ui, _dir) = controller();
+    let player = |n| user(n, if n == 1 { "Ann" } else { "Bo" });
+    pair(&c, Some(player(1)));
+    if first != 1 {
+        c.sign_out();
+        pair(&c, Some(player(first)));
+    }
+    let (game, root) = port(&c);
+    offline_play(&c, &game, &root);
+    c.delete_game();
+    let original = std::fs::read(game.sram_path()).unwrap();
+    if first != next {
+        c.sign_out();
+        pair(&c, Some(player(next)));
+        port(&c);
+    }
+    let defaults = [("Save/default.cfg".to_string(), b"default".to_vec())];
+    let installed = install_port(&c, &root, &defaults).unwrap();
+    c.download_finished(1, Ok(installed), vec![], true);
+    assert_eq!(std::fs::read(game.sram_path()).unwrap(), original);
+    assert!(root.join(".romp-player").is_file());
+    if first != next {
+        let other = c.outside_saves(&c.current_game().unwrap()).unwrap();
+        assert!(!other.sram_path().exists());
+        assert_eq!(
+            std::fs::read(root.join("Save/default.cfg")).unwrap(),
+            b"default"
+        );
+        assert!(!root.join("Save/progress").exists());
+        c.sign_out();
+        pair(&c, Some(player(first)));
+        saves::begin_play(&mut c.shared.store.lock().unwrap(), &game).unwrap();
+    }
+    assert_eq!(std::fs::read(root.join("Save/progress")).unwrap(), b"Ann");
+    assert!(!root.join("Save/default.cfg").exists());
+}
+
+#[test]
+fn port_download_owner_then_guest() {
+    defaults_after_delete(1, 2);
+}
+
+#[test]
+fn port_download_guest_then_owner() {
+    defaults_after_delete(2, 1);
+}
+
+#[test]
+fn port_download_same_player() {
+    defaults_after_delete(1, 1);
+}
+
+fn recovered_progress() {
+    let mut files = vec![];
+    crate::azahar_saves::files_in(&paths::roms_dir().join("recovered-ports"), &mut files).unwrap();
+    assert!(files
+        .iter()
+        .any(|f| f.ends_with("Save/progress") && std::fs::read(f).unwrap() == b"unsent"));
+}
+
+fn broken_install(replace: bool, overlap: bool) {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (game, root) = port(&c);
+    offline_play(&c, &game, &root);
+    std::fs::write(root.join("Save/progress"), b"unsent").unwrap();
+    if overlap {
+        std::fs::write(
+            root.join("romp-port.toml"),
+            b"exe='game.exe'\nsaves=['Save','Save/progress']",
+        )
+        .unwrap();
+    } else {
+        std::fs::remove_file(root.join("game.exe")).unwrap();
+    }
+    if replace {
+        assert_eq!(redownload(&c, &root).unwrap(), root);
+        assert_eq!(std::fs::read(root.join("game.exe")).unwrap(), b"new");
+    } else {
+        c.delete_game();
+        assert!(!root.exists());
+    }
+    if overlap {
+        recovered_progress();
+    } else {
+        let files = game
+            .folder
+            .as_ref()
+            .unwrap()
+            .read_zip(&std::fs::read(game.sram_path()).unwrap())
+            .unwrap();
+        assert!(files.contains(&("Save/progress".to_string(), b"unsent".to_vec())));
+    }
+}
+
+#[test]
+fn port_download_missing_exe_delete() {
+    broken_install(false, false);
+}
+
+#[test]
+fn port_download_missing_exe_replace() {
+    broken_install(true, false);
+}
+
+#[test]
+fn port_download_overlapping_saves_delete() {
+    broken_install(false, true);
+}
+
+#[test]
+fn port_download_overlapping_saves_replace() {
+    broken_install(true, true);
+}
+
+#[test]
+fn port_download_other_os_still_packs_the_save() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (game, root) = port(&c);
+    offline_play(&c, &game, &root);
+    std::fs::write(root.join("Save/progress"), b"unsent").unwrap();
+    std::fs::write(
+        root.join("romp-port.toml"),
+        b"name='game'\nexe={}\nsaves=['Save','settings.bin']",
+    )
+    .unwrap();
+    c.delete_game();
+    assert!(!root.exists());
+    let files = game
+        .folder
+        .as_ref()
+        .unwrap()
+        .read_zip(&std::fs::read(game.sram_path()).unwrap())
+        .unwrap();
+    assert!(files.contains(&("Save/progress".to_string(), b"unsent".to_vec())));
+}
+
+#[test]
+fn port_download_failed_move_preserves_the_original() {
+    let (c, _ui, _dir) = controller();
+    pair(&c, Some(user(1, "Ann")));
+    let (game, root) = port(&c);
+    offline_play(&c, &game, &root);
+    std::fs::write(
+        root.join("romp-port.toml"),
+        b"exe='game.exe'\nsaves=['Save','Save/progress']",
+    )
+    .unwrap();
+    std::fs::write(paths::roms_dir().join("recovered-ports"), b"blocked").unwrap();
+    assert!(redownload(&c, &root).is_err());
+    c.delete_game();
+    assert_eq!(std::fs::read(root.join("Save/progress")).unwrap(), b"Ann");
 }

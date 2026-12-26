@@ -15,7 +15,7 @@ use crate::romm::client::Error;
 use crate::romm::types::ServerFile;
 use crate::rpcs3;
 use crate::session::Ending;
-use crate::store::{GameDetail, Store, SyncStore};
+use crate::store::{GameDetail, SyncStore};
 use crate::xemu::{self, Xemu};
 use crate::{GameCard, Shot};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
@@ -104,11 +104,7 @@ pub(super) fn unpack_folder(
             if !dir.try_exists()? {
                 return Ok(None);
             }
-            store
-                .with(|store| {
-                    Controller::port_at(store, detail, dir, crate::saves::PortAction::Pack)
-                })
-                .map_err(std::io::Error::other)?
+            Controller::port_at(store, detail, dir, Some(dir))
         },
         stop,
     )
@@ -832,6 +828,7 @@ impl Controller {
                     let archive = path.clone();
                     let stop = cancel.clone();
                     let game = detail.clone();
+                    let sync_store = sync_store.clone();
                     result = tokio::task::spawn_blocking(move || {
                         unpack(
                             &archive,
@@ -869,7 +866,18 @@ impl Controller {
                     }
                 };
             }
-            library_session.on_ui(move |c| c.download_finished(id, result, missing, fetched));
+            library_session.on_ui(move |c| {
+                c.download_finished(id, result, missing, fetched);
+                if let Some(note) = sync_store.told() {
+                    let status = c
+                        .game_statuses
+                        .borrow()
+                        .get(&id)
+                        .cloned()
+                        .unwrap_or_default();
+                    c.game_status(id, format!("{note} {status}"));
+                }
+            });
         });
     }
 
@@ -888,48 +896,55 @@ impl Controller {
         }
     }
 
-    fn port_download(
-        &self,
-        detail: &GameDetail,
-        action: crate::saves::PortAction,
-    ) -> std::io::Result<Option<crate::accounts::Lock>> {
-        let Some(rom) = downloaded_path(detail) else {
-            return Ok(None);
-        };
-        Self::port_at(&self.shared.store.lock().unwrap(), detail, &rom, action)
-    }
-
     fn port_at(
-        store: &Store,
+        sync: &SyncStore,
         detail: &GameDetail,
         rom: &Path,
-        action: crate::saves::PortAction,
-    ) -> std::io::Result<Option<crate::accounts::Lock>> {
-        use crate::runners;
-        if !runners::NATIVE.contains(&detail.platform_slug.as_str()) {
-            return Ok(None);
-        }
-        let Some(choice) = runners::port(rom).map_err(std::io::Error::other)? else {
-            return Ok(None);
+        removing: Option<&Path>,
+    ) -> std::io::Result<Option<crate::saves::PortLock>> {
+        use crate::{
+            runners,
+            saves::{PortAction, PortLock},
         };
-        let who = store
-            .account()
-            .ok_or_else(|| std::io::Error::other("Sign in to use this save."))?;
-        let dir = who.saves(&paths::data_dir()).join(detail.id.to_string());
-        let plan = runners::plan(
-            &choice,
-            &runners::Vars {
-                rom,
-                save_dir: &dir,
-                rom_id: detail.id,
-            },
-        )
-        .map_err(std::io::Error::other)?;
-        let Some(folder) = plan.saves else {
-            return Ok(None);
-        };
-        let game = super::save_sync::outside_saves_for(store, detail, &plan.emulator, folder, dir);
-        crate::saves::prepare_port(store, &game, action)
+        use std::io::Error;
+        sync.with(|store| {
+            if !runners::NATIVE.contains(&detail.platform_slug.as_str()) {
+                return Ok(None);
+            }
+            let lock = PortLock::new(store, detail.id)?;
+            let prepare = || {
+                let Some(runners::Choice::Port { manifest, port }) =
+                    runners::port(rom).map_err(Error::other)?
+                else {
+                    return Ok(());
+                };
+                let (emulator, saves) =
+                    runners::port_saves(&manifest, &port).map_err(Error::other)?;
+                let Some(folder) = saves else { return Ok(()) };
+                let dir = lock.save_dir();
+                let game =
+                    super::save_sync::outside_saves_for(store, detail, &emulator, folder, dir);
+                lock.prepare(
+                    &game,
+                    if removing.is_some() {
+                        PortAction::Pack
+                    } else {
+                        PortAction::Download
+                    },
+                )
+            };
+            if let Err(e) = prepare() {
+                let Some(old) = removing else { return Err(e) };
+                let path = lock.set_aside(old)?.display().to_string();
+                tracing::warn!("kept the download in {path}: {e}");
+                sync.tell(tr!(
+                    "RomP couldn't pack the save. The old download is in {path}.",
+                    path
+                ));
+            }
+            Ok(Some(lock))
+        })
+        .map_err(Error::other)?
     }
 
     pub(super) fn download_finished(
@@ -975,7 +990,7 @@ impl Controller {
                 let detail = self.shared.store.lock().unwrap().game(id);
                 let restore = detail
                     .filter(|_| fetched)
-                    .map(|d| self.port_download(&d, crate::saves::PortAction::Download))
+                    .map(|d| Self::port_at(&self.sync_store(), &d, &path, None))
                     .transpose();
                 if let Err(e) = restore {
                     tr!("Could not restore the save. {e}", e)
@@ -2298,8 +2313,11 @@ impl Controller {
         if self.plays_from_library(&detail) {
             return;
         }
+        let sync = self.sync_store();
+        let mut status = String::new();
         if let Some(dir) = download_dir(&detail) {
-            let _port = match self.port_download(&detail, crate::saves::PortAction::Pack) {
+            let rom = downloaded_path(&detail).unwrap_or_else(|| dir.clone());
+            let _port = match Self::port_at(&sync, &detail, &rom, Some(&dir)) {
                 Ok(lock) => lock,
                 Err(e) => {
                     return self.game_status(
@@ -2311,7 +2329,9 @@ impl Controller {
                     )
                 }
             };
-            if let Err(e) = std::fs::remove_dir_all(dir) {
+            if let Some(note) = sync.told() {
+                status = note;
+            } else if let Err(e) = std::fs::remove_dir_all(dir) {
                 return self.game_status(detail.id, tr!("Could not delete the download. {e}", e));
             }
         }
@@ -2323,7 +2343,7 @@ impl Controller {
             .lock()
             .unwrap()
             .set_local_path(detail.id, None);
-        self.game_status(detail.id, String::new());
+        self.game_status(detail.id, status);
         self.refresh_game_page(true);
         self.look_in_library();
     }

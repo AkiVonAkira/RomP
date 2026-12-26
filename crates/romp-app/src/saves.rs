@@ -2,7 +2,7 @@ mod port;
 use crate::romm::client::{Client, Error, SaveFile, SaveUpload};
 use crate::store::{InGameSaveRecord, StateRecord, Store, SyncStore};
 use crate::swap::{New, Target};
-pub use port::{prepare_port, PortAction};
+pub(crate) use port::{prepare_port, PortAction, PortLock};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
