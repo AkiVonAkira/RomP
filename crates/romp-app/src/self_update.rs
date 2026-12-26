@@ -421,6 +421,12 @@ fn is_locked(staging: &Path) -> bool {
 /// Undoes an update that was cut short before its RomP was in place, as this version finds out
 /// when it starts. Returns the version that didn't make it.
 pub fn recover(install: &Install) -> Option<String> {
+    read_pending(install.place())?;
+    let lock = std::fs::File::create(install.place().join(STAGING).join(UNDER_WAY)).ok()?;
+    if matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+        return None;
+    }
+    // Read again now that nobody else can end it.
     let pending = read_pending(install.place()).filter(|p| p.from == VERSION)?;
     if let Err(e) = roll_back(install.place(), &pending) {
         tracing::error!("undoing the update to RomP {}: {e}", pending.to);
@@ -1117,6 +1123,8 @@ mod tests {
         let lock = std::fs::File::create(dir.path().join(STAGING).join(UNDER_WAY)).unwrap();
         lock.lock().unwrap();
         assert!(under_way(&install));
+        assert_eq!(recover(&install), None);
+        assert!(read_pending(dir.path()).is_some());
         pending.from = "0.25.1-kayzel.1".into();
         write_pending(&dir.path().join(STAGING), &pending).unwrap();
         assert!(!under_way(&install), "this is the new version");
