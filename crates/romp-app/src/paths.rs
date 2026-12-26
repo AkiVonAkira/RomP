@@ -129,34 +129,6 @@ pub fn server_saves_dir(data: &std::path::Path, server: &str) -> PathBuf {
     data.join("saves").join(server_key(server))
 }
 
-/// Whether saves of a server other than this one are here, or that can't be told.
-pub fn other_servers_saves(data: &std::path::Path, server: &str) -> bool {
-    let key = server_key(server);
-    match std::fs::read_dir(data.join("saves")) {
-        Ok(entries) => entries.into_iter().any(|entry| {
-            entry.map_or(true, |entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                name.starts_with("server-") && !name.starts_with(&key)
-            })
-        }),
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-    }
-}
-
-/// A game's folder in its account's saves. Saves from before RomP told servers apart are the
-/// first account's.
-pub fn game_save_dir(first: &std::path::Path, account: &std::path::Path, rom_id: i64) -> PathBuf {
-    let dir = account.join(rom_id.to_string());
-    let legacy = first.with_file_name(rom_id.to_string());
-    if account == first && !dir.exists() && legacy.is_dir() {
-        if let Some(parent) = dir.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::rename(&legacy, &dir);
-    }
-    dir
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,27 +192,5 @@ mod tests {
         assert_eq!(key, server_key("http://romm.tvpc.home"));
         assert!(key.starts_with("server-") && key.len() == "server-".len() + 8);
         assert_ne!(key, server_key("http://other/"));
-    }
-
-    #[test]
-    fn legacy_saves_move_into_the_server_folder() {
-        let data = tempfile::tempdir().unwrap();
-        let legacy = data.path().join("saves/7");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("game.srm"), b"s").unwrap();
-        let first = server_saves_dir(data.path(), "http://a/");
-        let second = first.with_file_name("server-a-2");
-        assert_eq!(game_save_dir(&first, &second, 7), second.join("7"));
-        assert!(legacy.exists(), "not the second account's");
-        let dir = game_save_dir(&first, &first, 7);
-        assert_eq!(
-            dir,
-            data.path()
-                .join("saves")
-                .join(server_key("http://a/"))
-                .join("7")
-        );
-        assert_eq!(std::fs::read(dir.join("game.srm")).unwrap(), b"s");
-        assert!(!legacy.exists());
     }
 }

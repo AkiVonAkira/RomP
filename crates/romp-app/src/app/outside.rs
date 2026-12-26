@@ -3,7 +3,7 @@
 use super::game::{downloaded_path, fetching_status};
 use super::save_sync::{outside_saves_for, sync_before_play, Launch, Start};
 use super::{with_controller, Controller};
-use crate::accounts::Account;
+use crate::accounts::SignIn;
 use crate::bios;
 use crate::external::Spawn;
 use crate::lichii;
@@ -39,15 +39,28 @@ pub(super) struct OutsideStart {
 }
 
 /// Lichii's folder for whoever is signed in, as it keeps the saves of all its games in one.
-fn lichii_home(who: Option<&Account>) -> std::io::Result<lichii::Home> {
+pub(super) fn lichii_home(who: Option<&SignIn>) -> std::io::Result<lichii::Home> {
     let first = paths::data_dir().join("lichii");
-    crate::accounts::enter(&first, who, crate::accounts::Past::Unknown)?
+    who.map(|who| crate::accounts::enter(&first, who))
+        .transpose()?
+        .flatten()
         .map(lichii::Home)
         .ok_or_else(|| std::io::Error::other(super::save_sync::unknown_account_text()))
 }
 
+/// The saves of a Switch game that are kept without RomP knowing whose they are.
+pub(super) fn lichii_saves_apart(detail: &GameDetail, who: &SignIn) -> Option<PathBuf> {
+    let first = paths::data_dir().join("lichii");
+    if !lichii::plays(&detail.platform_slug) || !crate::accounts::apart(&first, who) {
+        return None;
+    }
+    let rom = downloaded_path(detail)?;
+    let title = lichii::title_id(&rom.file_name()?.to_string_lossy())?;
+    lichii::Home(first).saves_dir(&title)
+}
+
 fn save_folder(
-    who: Option<&Account>,
+    who: Option<&SignIn>,
     outside: &Outside,
     rom: &Path,
     save_dir: &Path,
@@ -83,7 +96,7 @@ async fn fetch_switch_system(client: &Client, detail: &GameDetail) {
 
 async fn prepare_lichii(
     library_session: super::LibrarySession,
-    who: Option<&Account>,
+    who: Option<&SignIn>,
     http: &reqwest::Client,
     offline: bool,
     detail: &GameDetail,

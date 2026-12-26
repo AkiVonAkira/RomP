@@ -20,7 +20,7 @@ mod test_ui;
 mod updates;
 mod whats_new;
 
-use crate::accounts::{Account, Past};
+use crate::accounts::{Account, SignIn};
 use crate::cores::Cores;
 use crate::covers::Covers;
 use crate::credentials::{FileSecrets, Keychain, SignIns, TokenStore, WithFileFallback};
@@ -122,11 +122,9 @@ impl LibrarySession {
 
 struct Controller {
     library_session: Cell<LibrarySession>,
-    account: RefCell<Option<Account>>,
+    account: RefCell<Option<SignIn>>,
     /// The folder of that account's saves; None when it isn't known whose the ones here are.
     save_root: RefCell<Option<PathBuf>>,
-    /// Saves an older version of RomP left and that name no account RomP knows of.
-    saves_apart: RefCell<Option<PathBuf>>,
     /// The sync begun for the game whose emulator is still finishing after its window closed.
     closing: Cell<Option<u64>>,
     shared: Shared,
@@ -310,7 +308,6 @@ fn new_controller(
         library_session: Cell::default(),
         account: RefCell::default(),
         save_root: RefCell::default(),
-        saves_apart: RefCell::default(),
         closing: Cell::default(),
         shared,
         ui: ui.as_weak(),
@@ -645,6 +642,14 @@ impl Controller {
     }
 
     fn start(&self) {
+        let server = self.shared.store.lock().unwrap().server();
+        let token = server.as_deref().and_then(|s| self.shared.tokens.load(s));
+        crate::accounts::judge_once(
+            &self.shared.store.lock().unwrap(),
+            &paths::data_dir(),
+            server.as_deref(),
+            token.as_deref(),
+        );
         self.save_retry.start(TimerMode::Repeated, SAVE_RETRY, || {
             with_controller(|c| {
                 if !c.offline.get() {
@@ -660,19 +665,10 @@ impl Controller {
         }
         self.check_for_updates();
         self.start_notifications();
-        let server = self.shared.store.lock().unwrap().server();
-        let token = server.as_deref().and_then(|s| self.shared.tokens.load(s));
         match (server.as_deref().map(url::Url::parse), token) {
             (Some(Ok(base)), Some(token)) => {
-                // After an update from a version that kept the id alone, that id made the saves.
-                let first = paths::server_saves_dir(&paths::data_dir(), base.as_str());
                 let who = self.shared.store.lock().unwrap().account(&token);
-                let who = who.or_else(|| {
-                    crate::accounts::is_unnamed(&first)
-                        .then(|| self.last_account(base.as_str()))
-                        .flatten()
-                });
-                self.use_account(base.as_str(), who, Past::Same);
+                self.use_account(base.as_str(), &token, who);
                 self.enter_library(Client::new(base).with_token(token));
             }
             _ => {
@@ -765,64 +761,42 @@ impl Controller {
         };
     }
 
-    /// The saves of whoever is signed in from now on. `past` is about saves an older version of
-    /// RomP left, which name no one.
-    fn use_account(&self, server: &str, who: Option<Account>, past: Past) {
+    /// The saves of whoever is signed in from now on.
+    fn use_account(&self, server: &str, token: &str, who: Option<Account>) {
+        let who = SignIn::new(server, token, who);
         let data = paths::data_dir();
-        let first = paths::server_saves_dir(&data, server);
-        let folder = crate::accounts::enter(&first, who.as_ref(), past).unwrap_or_else(|e| {
-            tracing::warn!("finding this account's saves: {e}");
-            None
-        });
-        // Lichii's saves were every account's until now, and go the same way.
+        let enter = |first: &Path| {
+            crate::accounts::enter(first, &who).unwrap_or_else(|e| {
+                tracing::warn!("finding this account's folder: {e}");
+                None
+            })
+        };
+        *self.save_root.borrow_mut() = enter(&paths::server_saves_dir(&data, server));
         let lichii = data.join("lichii");
         if lichii.is_dir() {
-            if let Err(e) = crate::accounts::enter(&lichii, who.as_ref(), past) {
-                tracing::warn!("keeping Lichii's saves for their account: {e}");
-            }
+            enter(&lichii);
         }
-        let apart = crate::accounts::left_apart(&first, folder.as_deref());
-        *self.saves_apart.borrow_mut() = apart.then_some(first);
-        *self.save_root.borrow_mut() = folder;
-        *self.account.borrow_mut() = who;
-    }
-
-    /// The account that was signed in last, if that was on this server. An older version of RomP
-    /// kept its id but not its server, so with saves of another server here it isn't certain.
-    fn last_account(&self, server: &str) -> Option<Account> {
-        let store = self.shared.store.lock().unwrap();
-        let key = paths::server_key(server);
-        let there = store
-            .server()
-            .map(|server| paths::server_key(&server))
-            .or_else(|| store.get("romm_user_server"));
-        let here = match there {
-            Some(there) => there == key,
-            None => !paths::other_servers_saves(&paths::data_dir(), server),
-        };
-        here.then(|| store.get("romm_user_id")?.parse().ok())
-            .flatten()
-            .map(|id| Account {
-                id,
-                name: String::new(),
-                server: key,
-            })
+        *self.account.borrow_mut() = Some(who);
     }
 
     /// Tells on a game's page about saves of it that RomP doesn't use, as it can't tell whose
     /// they are.
-    fn says_saves_apart(&self, rom_id: i64) {
-        let Some(first) = self.saves_apart.borrow().clone() else {
+    fn says_saves_apart(&self, detail: &crate::store::GameDetail) {
+        let Some(who) = self.account() else {
             return;
         };
-        let id = rom_id.to_string();
-        let kept = [first.join(&id), first.with_file_name(&id)];
-        let Some(kept) = kept.into_iter().find(|dir| dir.is_dir()) else {
+        let first = paths::server_saves_dir(&paths::data_dir(), &self.server());
+        let id = detail.id.to_string();
+        let old = crate::accounts::apart(&first, &who).then(|| first.join(&id));
+        let older = Some(first.with_file_name(&id));
+        let switch = outside::lichii_saves_apart(detail, &who);
+        let mut kept = [old, older, switch].into_iter().flatten();
+        let Some(kept) = kept.find(|dir| dir.is_dir()) else {
             return;
         };
-        if !self.game_statuses.borrow().contains_key(&rom_id) {
+        if !self.game_statuses.borrow().contains_key(&detail.id) {
             let folder = kept.display().to_string();
-            self.game_status(rom_id, tr!("RomP doesn't know which account made the older saves of this game, so it doesn't use or sync them. They are kept in {}.", folder));
+            self.game_status(detail.id, tr!("RomP doesn't know which account made the older saves of this game, so it doesn't use or sync them. They are kept in {}.", folder));
         }
     }
 
@@ -844,18 +818,12 @@ impl Controller {
             id,
             name: name.into(),
         };
-        if self.account.borrow().as_ref() == Some(&who) && self.save_root.borrow().is_some() {
+        let known = self.account().and_then(|sign_in| sign_in.account);
+        if known.as_ref() == Some(&who) && self.save_root.borrow().is_some() {
             return;
         }
         let before = self.save_root.borrow().clone();
-        // Without a folder until now, the sign-in is a new one, and the saves may be another's.
-        let last = self.last_account(&server);
-        let past = match &last {
-            _ if before.is_some() => Past::Same,
-            Some(last) => Past::Known(last),
-            None => Past::Unknown,
-        };
-        self.use_account(&server, Some(who.clone()), past);
+        self.use_account(&server, &token, Some(who.clone()));
         let now = self.save_root.borrow().clone();
         let first = now.as_deref() == Some(&*paths::server_saves_dir(&paths::data_dir(), &server));
         let mut store = self.shared.store.lock().unwrap();
@@ -868,7 +836,7 @@ impl Controller {
         }
     }
 
-    pub(crate) fn account(&self) -> Option<Account> {
+    pub(crate) fn account(&self) -> Option<SignIn> {
         self.account.borrow().clone()
     }
 
@@ -880,7 +848,7 @@ impl Controller {
         let account = account
             .clone()
             .unwrap_or_else(|| first.with_file_name("unknown-account"));
-        paths::game_save_dir(&first, &account, rom_id)
+        account.join(rom_id.to_string())
     }
 
     pub(crate) fn knows_saves(&self) -> bool {
@@ -911,9 +879,7 @@ impl Controller {
                         name: user.username,
                     })
                 });
-                let last = self.last_account(&server);
-                let past = last.as_ref().map_or(Past::Unknown, Past::Known);
-                self.use_account(&server, who.clone(), past);
+                self.use_account(&server, &token, who.clone());
                 let first = self.save_root.borrow().as_deref()
                     == Some(&*paths::server_saves_dir(&paths::data_dir(), &server));
                 {
@@ -1076,9 +1042,6 @@ impl Controller {
                         .lock()
                         .unwrap()
                         .set("romm_user_id", &user_id.to_string());
-                    let server = paths::server_key(&self.server());
-                    let store = self.shared.store.lock().unwrap();
-                    store.set("romm_user_server", &server);
                 }
                 if let Some(ra) = user.ra_username.as_deref().filter(|n| !n.is_empty()) {
                     self.shared
@@ -1229,7 +1192,6 @@ impl Controller {
         }
         self.account.take();
         self.save_root.take();
-        self.saves_apart.take();
         self.library.borrow_mut().games.clear();
         self.rebuild_rows();
         self.reload_sidebar();

@@ -170,102 +170,167 @@ pub(super) fn signed_in_as_ada(c: &Controller, server: &str) {
         id: 1,
         name: "ada".into(),
     };
-    c.use_account(server, Some(ada), Past::Same);
+    c.use_account(server, "token", Some(ada));
 }
 
 /// Saves as RomP 0.25 left them, which say nowhere whose they are.
 fn old_saves(server: &str) -> PathBuf {
     let game = paths::server_saves_dir(&paths::data_dir(), server).join("1");
     std::fs::create_dir_all(&game).unwrap();
-    std::fs::write(game.join(crate::saves::SRAM_FILE), b"ada's").unwrap();
+    std::fs::write(game.join(crate::saves::SRAM_FILE), b"old").unwrap();
     game
 }
 
-fn pair(c: &Rc<Controller>, server: &str, user: Option<serde_json::Value>) {
-    let client = Client::new(server.parse().unwrap());
-    c.pairing.borrow_mut().client = Some(client);
+/// Settings as RomP 0.25 left them.
+fn old_settings(c: &Controller, signed_in: bool, id: Option<&str>) {
+    if signed_in {
+        c.shared.tokens.save(SERVER, "old token").unwrap();
+        c.shared.store.lock().unwrap().set("server", SERVER);
+    }
+    if let Some(id) = id {
+        c.shared.store.lock().unwrap().set("romm_user_id", id);
+    }
+}
+
+fn user(id: i64, name: &str) -> User {
+    serde_json::from_value(serde_json::json!({"id": id, "username": name})).unwrap()
+}
+
+/// A sign-in to `SERVER`, which gives each one a token of its own.
+fn pair(c: &Rc<Controller>, user: Option<User>) {
+    static TOKENS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let token = TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    c.pairing.borrow_mut().client = Some(Client::new(SERVER.parse().unwrap()));
     let approved = PollOutcome::Approved {
-        token: "token".into(),
+        token: format!("token {token}"),
         scopes: vec!["devices.write".into()],
     };
-    c.pairing_finished(approved, user.map(|u| serde_json::from_value(u).unwrap()));
+    c.pairing_finished(approved, user);
 }
 
 const SERVER: &str = "http://localhost:9/";
 
-#[test]
-fn pairing_as_someone_else_after_an_update_never_sends_the_old_saves() {
-    let (c, _ui, _dir) = controller();
-    let old = old_saves(SERVER);
-    c.shared.store.lock().unwrap().set("romm_user_id", "1");
-    pair(
-        &c,
-        SERVER,
-        Some(serde_json::json!({"id": 2, "username": "bo"})),
-    );
-    assert_ne!(c.save_dir(1), old);
-    assert_eq!(c.shared.store.lock().unwrap().pending(), Vec::<i64>::new());
-    c.sign_out();
-    pair(
-        &c,
-        SERVER,
-        Some(serde_json::json!({"id": 1, "username": "ada"})),
-    );
-    assert_eq!(c.save_dir(1), old);
-    assert_eq!(c.shared.store.lock().unwrap().pending(), [1]);
+fn pending(c: &Controller) -> Vec<i64> {
+    c.shared.store.lock().unwrap().pending()
 }
 
-#[test]
-fn old_saves_no_one_can_be_named_for_stay_and_the_games_page_says_so() {
-    let (c, ui, _dir) = controller();
-    let old = old_saves(SERVER);
-    pair(&c, SERVER, None);
-    assert!(!c.knows_saves(), "RomM hasn't said who this is");
-    assert_eq!(c.shared.store.lock().unwrap().pending(), Vec::<i64>::new());
-    let me = serde_json::json!({"id": 2, "username": "bo"});
-    c.signed_in(Ok(serde_json::from_value(me).unwrap()));
-    assert!(c.knows_saves());
+/// The saves are where they were, none of them waits to be sent, and the game's page says so.
+fn kept_apart(c: &Controller, ui: &AppWindow, old: &Path) {
     assert_ne!(c.save_dir(1), old);
-    assert_eq!(c.shared.store.lock().unwrap().pending(), Vec::<i64>::new());
+    assert_eq!(pending(c), Vec::<i64>::new());
+    assert_eq!(
+        std::fs::read(old.join(crate::saves::SRAM_FILE)).unwrap(),
+        b"old"
+    );
     two_games(&mut c.shared.store.lock().unwrap());
+    c.game_status(1, String::new());
     c.open_game(1);
     let status = ui.get_game_status();
     assert!(status.contains(&*old.to_string_lossy()), "{status}");
-    assert_eq!(
-        std::fs::read(old.join(crate::saves::SRAM_FILE)).unwrap(),
-        b"ada's"
-    );
 }
 
 #[test]
-fn an_update_keeps_the_saves_of_whoever_stays_signed_in_also_offline() {
+fn an_ordinary_update_keeps_every_save_and_sends_none_again() {
     let (c, _ui, _dir) = controller();
     let old = old_saves(SERVER);
-    c.shared.tokens.save(SERVER, "token").unwrap();
-    {
-        let store = c.shared.store.lock().unwrap();
-        store.set("server", SERVER);
-        store.set("romm_user_id", "1");
+    old_settings(&c, true, Some("1"));
+    for _ in 0..2 {
+        c.start();
+        assert_eq!(c.save_dir(1), old);
+        c.signed_in(Ok(user(1, "ada")));
+        assert_eq!(c.save_dir(1), old);
+        assert_eq!(pending(&c), Vec::<i64>::new());
     }
-    c.start();
-    assert_eq!(c.save_dir(1), old);
     c.sign_out();
-    pair(
-        &c,
-        SERVER,
-        Some(serde_json::json!({"id": 2, "username": "bo"})),
-    );
+    pair(&c, Some(user(2, "bo")));
     assert_ne!(c.save_dir(1), old);
+    c.sign_out();
+    pair(&c, Some(user(1, "ada")));
+    assert_eq!(c.save_dir(1), old);
+    assert_eq!(pending(&c), [1]);
 }
 
 #[test]
-fn an_id_kept_without_its_server_names_no_one_where_two_servers_saves_are() {
+fn after_an_update_while_signed_out_only_the_last_account_gets_the_saves() {
+    let (c, _ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    old_settings(&c, false, Some("1"));
+    c.start();
+    pair(&c, Some(user(2, "bo")));
+    assert_ne!(c.save_dir(1), old);
+    assert_eq!(pending(&c), Vec::<i64>::new());
+    c.sign_out();
+    pair(&c, Some(user(1, "ada")));
+    assert_eq!(c.save_dir(1), old);
+    assert_eq!(pending(&c), [1]);
+}
+
+#[test]
+fn a_sign_in_romm_said_nothing_about_gets_no_old_saves_for_an_id_kept_from_another() {
+    let (c, ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    old_saves("http://other/");
+    old_settings(&c, false, Some("1"));
+    c.start();
+    pair(&c, None);
+    assert!(!c.knows_saves());
+    c.signed_in(Ok(user(1, "bo")));
+    kept_apart(&c, &ui, &old);
+}
+
+#[test]
+fn a_restart_before_romm_said_who_signed_in_gives_no_old_saves_away() {
+    let (c, ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    c.start();
+    pair(&c, None);
+    c.start();
+    assert!(!c.knows_saves());
+    c.signed_in(Ok(user(2, "bo")));
+    kept_apart(&c, &ui, &old);
+}
+
+#[test]
+fn old_saves_no_one_can_be_named_for_stay_so_however_often_someone_signs_in() {
+    let (c, ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    c.start();
+    for (id, name) in [(2, "bo"), (2, "bo"), (1, "ada")] {
+        pair(&c, Some(user(id, name)));
+        c.signed_in(Ok(user(id, name)));
+        kept_apart(&c, &ui, &old);
+        c.sign_out();
+    }
+}
+
+#[test]
+fn switch_saves_go_to_no_one_where_two_servers_saves_are() {
     let (c, _ui, _dir) = controller();
     let old = old_saves(SERVER);
     old_saves("http://other/");
-    c.shared.store.lock().unwrap().set("romm_user_id", "1");
-    let me = serde_json::json!({"id": 1, "username": "bo"});
-    pair(&c, SERVER, Some(me));
-    assert_ne!(c.save_dir(1), old);
-    assert_eq!(c.shared.store.lock().unwrap().pending(), Vec::<i64>::new());
+    let switch = paths::data_dir().join("lichii");
+    std::fs::create_dir_all(switch.join("user")).unwrap();
+    old_settings(&c, true, Some("1"));
+    c.start();
+    c.signed_in(Ok(user(1, "ada")));
+    assert_eq!(c.save_dir(1), old);
+    let home = outside::lichii_home(c.account().as_ref()).unwrap();
+    assert_ne!(home.0, switch);
+}
+
+#[test]
+fn old_saves_stay_apart_after_a_sign_out_before_romm_said_whose_they_are() {
+    let (c, ui, _dir) = controller();
+    let old = old_saves(SERVER);
+    old_settings(&c, true, Some("1"));
+    for _ in 0..2 {
+        c.start();
+        assert_eq!(c.save_dir(1), old, "offline");
+    }
+    c.sign_out();
+    for (id, name) in [(2, "bo"), (1, "ada")] {
+        pair(&c, Some(user(id, name)));
+        kept_apart(&c, &ui, &old);
+        c.sign_out();
+    }
 }

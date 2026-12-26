@@ -226,9 +226,12 @@ impl Home {
         Ok(profile_dir(uuid))
     }
 
+    pub fn saves_dir(&self, title_id: &str) -> Option<PathBuf> {
+        Some(self.user().join(SAVES).join(self.profile()?).join(title_id))
+    }
+
     pub fn save_folder(&self, title_id: &str) -> Option<Folder> {
-        let dir = self.user().join(SAVES).join(self.profile()?).join(title_id);
-        Folder::new(vec![(title_id.to_string(), dir)])
+        Folder::new(vec![(title_id.to_string(), self.saves_dir(title_id)?)])
     }
 
     pub fn configure(&self, title_id: Option<&str>, content: &[PathBuf]) -> io::Result<()> {

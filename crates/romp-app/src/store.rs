@@ -208,7 +208,7 @@ fn non_empty(s: &Option<String>) -> Option<&str> {
 const OTHER_SERVER: &str = "other_account_server";
 
 /// Tells a token from the one before it without keeping it.
-fn token_mark(token: &str) -> u32 {
+pub fn token_mark(token: &str) -> u32 {
     crate::paths::fnv1a(token.as_bytes()) as u32
 }
 
