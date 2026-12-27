@@ -206,12 +206,22 @@ impl StateManager {
 
     fn memory_appeared(&mut self, region: &mut [u8]) {
         self.awaits_memory = false;
-        if let Err(e) = self.load_sram(region, self.layout) {
+        let loaded = self.load_sram(region, self.layout);
+        if let Err(e) = &loaded {
             warn!("the game started without its save, which can't be read: {e}");
             self.unread = true;
+        }
+        // Unless a save went in, the game may have written this memory already, and none of it is
+        // on the disk yet.
+        if loaded.is_err()
+            || self
+                .last_saved_sram
+                .as_ref()
+                .is_some_and(|s| s.file_len == 0)
+        {
             self.last_saved_sram = Some(Sram {
                 layout: self.layout,
-                baseline: region.to_vec(),
+                baseline: Vec::new(),
                 file_len: 0,
             });
         }
@@ -629,8 +639,10 @@ mod tests {
     fn late_save_memory_can_create_a_save_and_gets_the_one_that_is_there() {
         let dir = tempfile::tempdir().unwrap();
         let mut saves = StateManager::new(dir.path(), dir.path());
-        saves.memory_appeared(&mut [0; 4]);
+        // The game's first save is what makes its memory show.
+        saves.memory_appeared(&mut [7; 4]);
         assert!(saves.flush_region(&[7; 4]));
+        assert!(!saves.flush_region(&[7; 4]));
         let mut saves = StateManager::new(dir.path(), dir.path());
         let mut ram = [0; 4];
         saves.memory_appeared(&mut ram);
