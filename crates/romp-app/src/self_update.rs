@@ -656,6 +656,19 @@ fn is_whole(place: &Path, pending: &Pending) -> bool {
         .all(|file| sum(&place.join(&file.name)).is_ok_and(|sum| sum == file.sha256))
 }
 
+/// Ends an update once the version it named has had its window open, so that the old files can go.
+/// Nothing else may do that. Fails when a file of the update is gone by now, or another one.
+fn accept(place: &Path, pending: &Pending) -> Result<(), String> {
+    if !is_whole(place, pending) {
+        return Err("a file of the update is missing or another one".into());
+    }
+    // One that stays is ended the next time that version opens.
+    if let Err(e) = crate::swap::remove(&place.join(STAGING).join(PENDING)) {
+        tracing::warn!("finishing the update: {e}");
+    }
+    Ok(())
+}
+
 /// Says how to put the old files back by hand, as docs/releasing.md does, when an update that has
 /// to be undone isn't.
 pub fn say_stuck(place: &Path) {
@@ -705,11 +718,8 @@ fn started_as(place: &Path, me: &str) -> std::io::Result<()> {
     if pending.to != me || pending.phase == Phase::Undoing {
         return Ok(());
     }
-    if !is_whole(place, &pending) {
-        tracing::warn!("a file of the update is missing or another one; the next start undoes it");
-        return Ok(());
-    }
-    crate::swap::remove(&staging.join(PENDING))
+    // The next start undoes one that isn't accepted, as this RomP runs.
+    accept(place, &pending).map_err(std::io::Error::other)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -850,10 +860,11 @@ enum Finished {
     Nothing,
 }
 
-fn finish_as(
+/// `open` starts the RomP of the update, waits until it is up and returns what closes it.
+fn finish_as<C: FnOnce()>(
     place: &Path,
     me: &str,
-    open: impl FnOnce(&str) -> Result<(), String>,
+    open: impl FnOnce(&str) -> Result<C, String>,
 ) -> std::io::Result<Finished> {
     let staging = place.join(STAGING);
     let lock = Lock(std::fs::File::create(staging.join(UNDER_WAY))?);
@@ -870,15 +881,10 @@ fn finish_as(
         crate::swap::remove(&staging.join(OPENED))?;
         let updated = swap(place, &mut pending)
             .map_err(|e| e.to_string())
-            .and_then(|()| open(&pending.to));
+            .and_then(|()| open(&pending.to))
+            .and_then(|close| accept(place, &pending).inspect_err(|_| close()));
         match updated {
-            Ok(()) => {
-                // The new RomP ends the update itself the next time it opens.
-                if let Err(e) = crate::swap::remove(&staging.join(PENDING)) {
-                    tracing::warn!("finishing the update: {e}");
-                }
-                return Ok(Finished::Updated);
-            }
+            Ok(()) => return Ok(Finished::Updated),
             Err(e) => tracing::error!("updating to RomP {}: {e}", pending.to),
         }
     }
@@ -887,16 +893,20 @@ fn finish_as(
 }
 
 /// Waits for the updated RomP to open and to say it is version `to`. However long it takes to
-/// open, it isn't stopped or replaced while it runs, unless it is another version.
-fn open_updated(program: &Path, staging: &Path, to: &str) -> Result<(), String> {
+/// open, it isn't stopped or replaced while it runs, unless it is another version. Returns what
+/// stops it.
+fn open_updated(program: &Path, staging: &Path, to: &str) -> Result<impl FnOnce(), String> {
     let mut child = start(program, None).map_err(|e| e.to_string())?;
+    let close = |mut child: Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     loop {
         let stopped = !matches!(child.try_wait(), Ok(None));
         match std::fs::read_to_string(staging.join(OPENED)) {
-            Ok(version) if version == to => return Ok(()),
+            Ok(version) if version == to => return Ok(move || close(child)),
             Ok(version) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                close(child);
                 return Err(format!("it is RomP {version}"));
             }
             Err(_) if stopped => return Err("it stopped before it opened".into()),
@@ -1309,7 +1319,7 @@ mod tests {
             }
             started_as(place, new).map_err(|e| e.to_string())?;
             match std::fs::read_to_string(place.join(STAGING).join(OPENED)) {
-                Ok(version) if version == to => Ok(()),
+                Ok(version) if version == to => Ok(|| {}),
                 other => Err(format!("{other:?}")),
             }
         })
@@ -1686,9 +1696,29 @@ mod tests {
         let (dir, _) = replaced();
         let place = dir.path();
         std::fs::remove_file(place.join("romp-runner.exe")).unwrap();
-        started_as(place, TO).unwrap();
+        assert!(started_as(place, TO).is_err());
         assert!(!clean(&place.join(STAGING)));
         start_romp(place, TO);
+        assert_eq!(files(place), files(old.path()));
+    }
+
+    #[test]
+    fn a_file_that_goes_missing_while_the_new_version_opens_undoes_the_update() {
+        let (old, ..) = windows();
+        let (dir, ..) = prepared();
+        let place = dir.path();
+        let closed = std::cell::Cell::new(false);
+        let finished = finish_as(place, VERSION, |_| {
+            assert_eq!(can_start(place), "new");
+            std::fs::remove_file(place.join("romp-runner.exe")).unwrap();
+            started_as(place, TO).unwrap();
+            Ok(|| {
+                assert_eq!(can_start(place), "new", "it still runs");
+                closed.set(true);
+            })
+        });
+        assert_eq!(finished.unwrap(), Finished::Undone(TO.into()));
+        assert!(closed.get());
         assert_eq!(files(place), files(old.path()));
     }
 
@@ -1876,6 +1906,26 @@ mod tests {
             "echo \"old $*\" > \"$here/ran\"",
             "echo $$ > \"$here/pid\"; cd \"$here/.romp-update\"; \
              printf 0.30.0-kayzel.9 > o; mv o opened; exec sleep 30",
+        );
+        hand_over(update).unwrap();
+        assert_eq!(
+            wait_for(&dir.path().join("ran")),
+            format!("old --update-failed {TO}\n")
+        );
+        let pid = wait_for(&dir.path().join("pid"));
+        assert!(
+            !Path::new("/proc").join(pid.trim()).exists(),
+            "it still runs"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_version_whose_file_changes_before_it_opens_is_closed() {
+        let (dir, update) = updated(
+            "echo \"old $*\" > \"$here/ran\"",
+            "echo >> \"$here/RomP.AppImage\"; echo $$ > \"$here/pid\"; cd \"$here/.romp-update\"; \
+             printf 0.31.0-kayzel.1 > o; mv o opened; exec sleep 30",
         );
         hand_over(update).unwrap();
         assert_eq!(
