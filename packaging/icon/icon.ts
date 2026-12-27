@@ -5,7 +5,7 @@
 // sizes has its own map or is a map at twice its size.
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { crc32, deflateSync, inflateSync } from "node:zlib";
+import { crc32, deflateSync } from "node:zlib";
 
 type Color = [number, number, number];
 const TILE: Color = [0x1f, 0x55, 0x61];
@@ -150,17 +150,20 @@ const chunk = (type: string, data: Buffer) => {
 	return out;
 };
 const SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-const png = ({ size, rgba }: Picture) => {
+/** The pixels as a PNG holds them before they are packed: a zero before each row. */
+export const lines = ({ size, rgba }: Picture) => {
+	const out = Buffer.alloc(size * (size * 4 + 1));
+	for (let y = 0; y < size; y++) rgba.copy(out, y * (size * 4 + 1) + 1, y * size * 4, (y + 1) * size * 4);
+	return out;
+};
+const png = (size: number, packed: Buffer) => {
 	const head = Buffer.alloc(13);
 	head.writeUInt32BE(size, 0);
 	head.writeUInt32BE(size, 4);
 	head.set([8, 6, 0, 0, 0], 8);
-	const lines = Buffer.alloc(size * (size * 4 + 1));
-	for (let y = 0; y < size; y++) rgba.copy(lines, y * (size * 4 + 1) + 1, y * size * 4, (y + 1) * size * 4);
-	return Buffer.concat([SIGNATURE, chunk("IHDR", head), chunk("IDAT", deflateSync(lines, { level: 9 })), chunk("IEND", Buffer.alloc(0))]);
+	return Buffer.concat([SIGNATURE, chunk("IHDR", head), chunk("IDAT", packed), chunk("IEND", Buffer.alloc(0))]);
 };
-const ico = (pictures: Picture[]) => {
-	const images = pictures.map(png);
+const ico = (pictures: Picture[], images: Buffer[]) => {
 	const head = Buffer.alloc(6 + 16 * images.length);
 	head.writeUInt16LE(1, 2);
 	head.writeUInt16LE(images.length, 4);
@@ -175,21 +178,6 @@ const ico = (pictures: Picture[]) => {
 	return Buffer.concat([head, ...images]);
 };
 
-/** The picture in a PNG that `png` wrote. */
-export const readPng = (file: Buffer): Picture => {
-	const size = file.readUInt32BE(16);
-	const lines = inflateSync(file.subarray(41, 41 + file.readUInt32BE(33)));
-	const rgba = Buffer.alloc(size * size * 4);
-	for (let y = 0; y < size; y++) lines.copy(rgba, y * size * 4, y * (size * 4 + 1) + 1, (y + 1) * (size * 4 + 1));
-	return { size, rgba };
-};
-/** The pictures in an ICO that `ico` wrote. */
-export const readIco = (file: Buffer): Picture[] =>
-	Array.from({ length: file.readUInt16LE(4) }, (_, i) => {
-		const at = file.readUInt32LE(6 + 16 * i + 12);
-		return readPng(file.subarray(at, at + file.readUInt32LE(6 + 16 * i + 8)));
-	});
-
 export const REPO = join(import.meta.dir, "../..");
 /** Every icon file and what it shows. macOS leaves room around a tile, and its corners are rounder. */
 export const FILES: Record<string, Picture[]> = {
@@ -199,10 +187,16 @@ export const FILES: Record<string, Picture[]> = {
 	"crates/romp-app/ui/icons/app-icon.png": [draw(32, 16)],
 	"packaging/linux/romp.png": [draw(32, 8)],
 };
+/** The file `name`, around the packed pixels of each of its pictures. */
+export const encode = (name: string, packed: Buffer[]) => {
+	const pictures = FILES[name]!;
+	const images = pictures.map(({ size }, i) => png(size, packed[i]!));
+	return name.endsWith(".ico") ? ico(pictures, images) : images[0]!;
+};
 
 if (import.meta.main)
 	for (const [name, pictures] of Object.entries(FILES)) {
-		const file = name.endsWith(".ico") ? ico(pictures) : png(pictures[0]!);
+		const file = encode(name, pictures.map((picture) => deflateSync(lines(picture), { level: 9 })));
 		writeFileSync(join(REPO, name), file);
-		console.log(`${name}: ${pictures.map((p) => p.size).join(", ")} px, ${file.length} bytes`);
+		console.log(`${name}: ${file.length} bytes`);
 	}

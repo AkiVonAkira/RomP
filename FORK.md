@@ -80,7 +80,7 @@ In this order, from the repo root on Linux. All must pass.
 3. `cargo clippy --workspace --all-targets --locked --config 'build.warnings="deny"' -- -D warnings`
 4. The same with `--target x86_64-pc-windows-gnu` after `clippy`, and the MinGW variables that `packaging/windows/release.ts` sets
 5. `TMPDIR=/tmp ROMP_SAVE_ORDERS=5000 cargo test --workspace --locked --no-fail-fast`. It ends with 0 failed and 1 ignored, `live_server_sync`, which needs a real RomM server. That was 1,394 passed when this was written.
-6. `bun test packaging`, 6 passed. Then `bun packaging/windows/release.ts`. It ends with the ZIP's size and SHA-256. It is also the only check that the release programs link; a debug `romp-runner` does not link with MinGW, which has no `msvcrtd`.
+6. `bun test packaging`, 10 passed. Then `bun packaging/windows/release.ts`. It ends with the ZIP's size and SHA-256. It is also the only check that the release programs link; a debug `romp-runner` does not link with MinGW, which has no `msvcrtd`.
 7. Start the ZIP on Windows, play a game, quit, and look at its save.
 
 Known flakes: none. A failed test is a failure until the same test fails on the commit before the merge too. Keep `TMPDIR=/tmp` in check 5; the 5,000 save orders need it.
