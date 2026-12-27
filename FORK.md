@@ -55,7 +55,7 @@ Limit: on Linux and macOS a port's process tree is its process group. A child th
 | A failed update check is silent at the start and one line on Check now. | `app/updates.rs` | `check_now_says_one_line_and_starting_says_nothing` |
 | One script builds the Windows ZIP. It publishes only the ZIP whose hash follows `--publish`, from a commit GitHub has, under a version the server does not have. | `packaging/windows/release.ts`, [docs/releasing.md](docs/releasing.md) | `packaging/windows/release.test.ts`, and the ZIP build under Release |
 | The Windows build works from Linux with MinGW. | `[target.x86_64-pc-windows-gnu]` in `.cargo/config.toml` | `bun packaging/windows/release.ts` must link both programs. |
-| The AppImage carries no upstream update address, and no message tells anyone to run `brew upgrade`. | `Makefile`, `.github/workflows/build.yml`, `app/updates.rs` | `git grep -nE 'gh-releases-zsync\|brew upgrade romp' -- Makefile .github '*.rs' '*.slint'` finds nothing. |
+| The AppImage carries no upstream update address, and no message tells anyone to run `brew upgrade`. | `Makefile`, `.github/workflows/build.yml`, `app/updates.rs` | none: `git grep -nE 'gh-releases-zsync\|brew upgrade romp' -- Makefile .github '*.rs' '*.slint'` finds nothing. |
 
 ## Where upstream changed the same thing
 
@@ -71,7 +71,7 @@ Limit: on Linux and macOS a port's process tree is its process group. A child th
 
 ## Checks before every release
 
-Run these in order on Linux. Fleet's `adopted.json` has the commands. Set `CARGO_INCREMENTAL=0` for Cargo and run one build at a time.
+Run these in order on Linux. Set `CARGO_INCREMENTAL=0` for Cargo and run one build at a time.
 
 1. `make fmt-check file-sizes` checks Rust formatting and the 5 MiB file limit.
 2. `make translations-check` regenerates both templates with `slint-tr-extractor` 1.18.1 and `xtr` 0.1.11 and checks for changes.

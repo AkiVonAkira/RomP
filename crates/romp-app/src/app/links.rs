@@ -84,6 +84,10 @@ pub(super) fn configure_link_app(
 
 impl Controller {
     pub(super) fn reopen(&self, game: Option<i64>) {
+        // A restart into an update is committed, and coming back would cancel the quit it waits for.
+        if self.restart_into.borrow().is_some() {
+            return;
+        }
         let Some(ui) = self.ui() else { return };
         resume_window(&ui, &self.quitting, self.running.borrow().is_some());
         let Some(id) = game else { return };
