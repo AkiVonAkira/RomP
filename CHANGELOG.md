@@ -10,6 +10,10 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 - RomP has a new icon: the runner is large, on a teal tile, and drawn for each size, so he is easy to see on the taskbar. The white square and the bubble are gone.
 
+### Fixed
+
+- Windows shows RomP's icon and name also while RomP isn't running: on a pinned or a Start menu shortcut and in File Explorer.
+
 ## [0.25.1-kayzel.3]
 
 ### Added

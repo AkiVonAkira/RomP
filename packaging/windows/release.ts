@@ -54,6 +54,9 @@ async function build() {
 
 	const built = join(process.env.CARGO_TARGET_DIR ?? join(root, "target"), TARGET, "release");
 	for (const exe of ["romp.exe", "romp-runner.exe"]) copyFileSync(join(built, exe), join(folder, exe));
+	// 14 is a group of icons. Without one, Windows shows a blank program wherever RomP isn't running.
+	const parts = await $`objdump -p ${join(folder, "romp.exe")}`.text();
+	if (!/Entry: ID: 0x0*e\b/.test(parts)) throw Error("romp.exe has no icon in it: see crates/romp-app/build.rs");
 	for (const file of ["README.md", "LICENSE"]) copyFileSync(join(root, file), join(folder, file));
 	cpSync(join(root, "crates/romp-app/shaders"), join(folder, "shaders"), { recursive: true });
 	await addRuntime(folder);
