@@ -1,10 +1,8 @@
-# Kayzel's fork of RomP
+# Kayzel's changes to RomP
 
-This is [RompEmu/RomP](https://github.com/RompEmu/RomP) with the changes below; `main` here carries them, and upstream is `RompEmu/RomP` `main`.
+This is [RompEmu/RomP](https://github.com/RompEmu/RomP) with the changes below. `main` carries them. The last upstream commit is `5fbaab15d4318116dc47fa5da21e71cc10bec0ee`, past `v0.25.0`. Sync future releases, skipping tags already in our history.
 
-This file is for whoever merges upstream into the fork. The last upstream commit in it is `5fbaab1`.
-
-## What must survive a merge
+## What must survive a sync
 
 Paths without a folder are in `crates/romp-app/src/`. Each row names the tests that fail when the change is lost. Keep the test when the code around it moves.
 
@@ -41,6 +39,7 @@ Paths without a folder are in `crates/romp-app/src/`. Each row names the tests t
 | A port's saves change with the player, and its files stay locked while it plays. | `saves/port.rs`: `PortLock`, `prepare_port` | `neon_4_another_window_cannot_switch_or_delete_a_live_port`, `port_download_owner_then_guest`, `revision_port_switch_packs_before_sync_and_removes_absent_entries` |
 | A port is over when its whole process tree is. When Windows can't put it in a job, it does not start. When the system stops saying what runs, the save stays locked and unsynced until RomP restarts, and the page says so. An emulator is over when its own process is, whatever it leaves running. | `external.rs`: `launch_tree` and `wait_for_all` for ports, `launch` for emulators; `external_lost` in `app/game.rs` | `a_program_is_not_over_while_the_system_cannot_say`, `a_port_romp_lost_track_of_keeps_its_save_locked_until_romp_quits`, `a_port_that_cannot_be_put_in_a_job_does_not_run` (Windows only), `launch_waits_for_child_after_parent_exits`, `emulator_launch_does_not_wait_for_outliving_child`, `launch_does_not_hang_when_detached_grandchild_keeps_stderr` |
 | Buttons wrap in narrow windows, hints are readable in the light theme, and a withdrawn install does not hide the next one. | `ui/app.slint`, `app/installs.rs` | `game_actions_wrap_above_the_status`, `light_theme_hints_have_light_ink_on_the_dark_bar`, `withdrawn_cards_follow_the_queue`, `withdrawing_a_queued_install_keeps_the_previous_result` |
+| The runner on a teal tile appears on the desktop and in the user guide. | Run `bun packaging/icon/icon.ts` to draw the app icons, `docs/site/public/favicon.png` and `docs/site/src/assets/logo.png`. | `packaging/icon/icon.test.ts` checks each file. The ZIP build checks the icon in `romp.exe`. |
 
 Limit: on Linux and macOS a port's process tree is its process group. A child that starts its own group or session (`setsid`, a daemon) is not waited for, and its later writes to the save are not synced. Windows has no such gap, because a job holds every child.
 
@@ -52,65 +51,61 @@ Limit: on Linux and macOS a port's process tree is its process group. A child th
 | A download is checked by size and SHA-256, and by the names, number and size of the files in it, before anything is replaced. | `updates.rs`: `MAX_FEED`, `MAX_FILE`; `self_update.rs`: `download`, `prepare`, `unpack`; `packaging/windows/files.txt` | `a_changed_short_long_or_failed_download_leaves_nothing`, `a_feed_or_a_file_that_is_too_large_is_refused`, `an_answer_that_never_ends_is_given_up_on`, `a_zip_with_a_name_that_is_not_romps_is_refused_whole`, `a_zip_that_unpacks_to_too_much_is_refused` |
 | `romp.exe` and its libraries are there at every step of an update. All old files are in `.romp-update/old` before the first is replaced, and nothing changes them after that. They go only once the version the feed named has had its window open; any other version puts them back. A file that is not the update's, or is missing, undoes the update. An undo that can't finish opens no RomP, says where the old files are, and is tried again at the next start. If the new `romp.exe` can't start at all and nothing undid it, copy `.romp-update/old` over RomP's folder by hand: [docs/releasing.md](docs/releasing.md#what-happens-on-the-computer) has the steps. | `self_update.rs`: `Phase`, `swap`, `undo`, `accept`, `settle`, `say_stuck`, `started`, `finish`, `hand_over`, `give_way`; `finish_update` and `settle` in `main.rs` | `two_kills_at_any_step_leave_all_old_or_all_new_files` and the two after it, `the_backup_shares_no_file_with_the_romp_that_runs`, `a_second_helper_leaves_the_backup_of_the_first_one`, `a_staged_file_that_goes_missing_undoes_the_update`, `an_undo_that_cannot_finish_is_tried_again_and_says_where_the_old_files_are`, `a_start_decides_by_phase_lock_version_files_and_whether_it_can_write` (the table of every start), `a_new_version_that_misses_a_file_does_not_end_the_update`, `a_file_that_goes_missing_while_the_new_version_opens_undoes_the_update`, `a_new_version_whose_file_changes_before_it_opens_is_closed`, `only_the_version_the_update_named_ends_it`, `a_wrong_version_gives_way_to_the_old_one`, `a_new_version_that_stops_before_it_opens_gives_way_to_the_old_one`, `a_new_version_that_is_another_one_gives_way_to_the_old_one`, `a_romp_that_starts_leaves_an_update_that_is_under_way_alone`, `another_window_leaves_a_download_alone` |
 | RomP never updates or cleans up when its data folder and `.romp-update` are inside one another, also through links. | `self_update.rs`: `installed`, `is_apart`, `are_apart` | `no_update_where_the_data_and_the_update_folder_are_inside_one_another`, `links_do_not_hide_that_the_data_is_in_the_update_folder` |
+| When an update is available, both the library bar and General settings offer **Update**. Close the game first. | `UpdateActions` in `ui/app.slint`, `app/updates.rs` | `settings_can_install_the_update_it_tells_about` |
 | A failed update check is silent at the start and one line on Check now. | `app/updates.rs` | `check_now_says_one_line_and_starting_says_nothing` |
-| One script builds the Windows ZIP. It publishes only the ZIP whose hash follows `--publish`, from a commit GitHub has, under a version the server does not have. | `packaging/windows/release.ts`, [docs/releasing.md](docs/releasing.md) | `packaging/windows/release.test.ts`, and its build (check 6 below) |
-| The Windows build works from Linux with MinGW. | `[target.x86_64-pc-windows-gnu]` in `.cargo/config.toml` | None. The same build fails to link without it. |
-| The AppImage carries no upstream update address, and no message tells anyone to run `brew upgrade`. | `Makefile`, `.github/workflows/build.yml`, `app/updates.rs` | None. `git grep -nE 'gh-releases-zsync\|brew upgrade romp' -- Makefile .github '*.rs' '*.slint'` finds nothing. |
+| One script builds the Windows ZIP. It publishes only the ZIP whose hash follows `--publish`, from a commit GitHub has, under a version the server does not have. | `packaging/windows/release.ts`, [docs/releasing.md](docs/releasing.md) | `packaging/windows/release.test.ts`, and the ZIP build under Release |
+| The Windows build works from Linux with MinGW. | `[target.x86_64-pc-windows-gnu]` in `.cargo/config.toml` | `bun packaging/windows/release.ts` must link both programs. |
+| The AppImage carries no upstream update address, and no message tells anyone to run `brew upgrade`. | `Makefile`, `.github/workflows/build.yml`, `app/updates.rs` | `git grep -nE 'gh-releases-zsync\|brew upgrade romp' -- Makefile .github '*.rs' '*.slint'` finds nothing. |
 
-## Where upstream changed the same rule
+## Where upstream changed the same thing
 
-Merged up to `5fbaab1`. Keep these choices when the same code changes again.
-
-| Upstream | Which wins |
+| Upstream | Which wins, and why |
 | --- | --- |
-| `22d0e6b`, `5fbaab1`: `SramLayout` knows the GBA sizes, short Genesis Plus GX saves and empty PicoDrive saves | **Upstream** decides which sizes load and which bytes are written, because it knows the cores' real layouts and ours only compares lengths. Keep its tests. Its files must still be written by our `save_file::write` on the writer thread, or a crash can leave half a save. Upstream's `only_known_gba_sizes_can_load_into_a_larger_region` checks here that such a save stays out of the game, by the next row. |
-| `3022c25`: a save of any other size stops the game from starting | **Ours.** The game starts, the save is backed up before the first write over it, and the page says so. Nothing is lost and the player is not locked out. A save that cannot be read at all stops the start in both. Upstream's `incompatible_saves_are_left_untouched` is `incompatible_saves_are_left_untouched_until_they_are_backed_up` here. |
-| `3022c25`: when save memory appears after the start and there is a save already, it is neither loaded nor written | **Ours.** The save is loaded when the memory appears and written after that. Upstream's way loses what was played. Upstream's `late_save_ram_can_create_a_save_but_cannot_replace_one_it_never_loaded` is `late_save_memory_can_create_a_save_and_gets_the_one_that_is_there` here. |
-| `3339619`, `16cdaab`: a second RomP hands its game to the first and exits | **Both.** In `main.rs`, the instance guard is dropped before `self_update::hand_over`, and `finish_update` and `self_update::settle` run before `instance::claim`. The old process, or its copy on Windows, waits there for the new one, so a guard it still held would make the new one exit and the update would be undone. The log opens after the claim, so a second RomP doesn't move an open one's log aside, except while `self_update::under_way` says an update is under way. `Args` has upstream's `link` and our `update_failed` and `finish_update`. A RomP that hands over while an update is under way waits in `self_update::handed_over` until the one it handed to has opened, or the helper would undo the update (`a_romp_that_handed_over_during_an_update_waits_until_the_other_one_opened`). Quitting still waits as `may_quit` says. |
-| `16cdaab`, `e783f23`: a game's page must still be showing before a save question or a start goes on | **Upstream.** Our `on_game_page` is gone for its `visible_game_id`, and every path that ends preparing calls `finish_preparing`. Our status lines stay: a sync that failed says so on the game's page. |
-| Anything in `updates.rs`, `self_update.rs` or the update messages | **Ours.** Upstream's would replace this fork with the original. |
-| `version` in `Cargo.toml` | **Ours**, by the rule under Release. Take upstream's part of the number. |
+| `22d0e6b`, `5fbaab1` handle GBA save sizes, short Genesis Plus GX saves and empty PicoDrive saves. | Upstream's `SramLayout` knows which bytes to load and write. Keep our writer thread and `save_file::write` for crash recovery. Keep `only_known_gba_sizes_can_load_into_a_larger_region`, `genesis_plus_gx_reopens_short_saves_and_leaves_padding_alone` and `an_erased_picodrive_save_leaves_one_that_was_not_read_alone`. |
+| `3022c25` stops the game for an unexpected save size. | Our version lets the player start and backs up the save before overwriting it. An unreadable save still stops the game. Keep `incompatible_saves_are_left_untouched_until_they_are_backed_up`. |
+| `3022c25` skips an existing save if memory appears late. | Our version loads the save then so the player can keep playing. Keep `late_save_memory_can_create_a_save_and_gets_the_one_that_is_there`. |
+| `3339619`, `16cdaab` send a second launch to the open window. | Keep both behaviors. In `main.rs`, run `finish_update` and `self_update::settle` before `instance::claim`. Release the guard before `self_update::hand_over` so the new process can start. Open the log after the claim unless an update is under way. Keep `link`, `update_failed` and `finish_update` in `Args`, and wait for `may_quit`. See `a_romp_that_handed_over_during_an_update_waits_until_the_other_one_opened`. |
+| `16cdaab`, `e783f23` check that the game's page is still open. | Use upstream's `visible_game_id` and `finish_preparing` so questions stay with the right game. Keep our sync errors on the page. See `conflicts_stay_on_the_launching_page`. |
+| Upstream's updater and messages | Keep our feed so an upstream build cannot replace this one. See `updates_come_from_this_forks_https_feed`. |
+| Upstream's version in `Cargo.toml` | Add our build number so the updater can order releases. See `versions_sort_by_upstream_then_build`. |
 
 ## Checks before every release
 
-In this order, from the repo root on Linux. All must pass.
+Run these in order on Linux. Fleet's `adopted.json` has the commands. Set `CARGO_INCREMENTAL=0` for Cargo and run one build at a time.
 
-1. `make fmt-check file-sizes`
-2. `make translations-check` (needs `slint-tr-extractor` 1.18.1 and `xtr` 0.1.11)
-3. `cargo clippy --workspace --all-targets --locked --config 'build.warnings="deny"' -- -D warnings`
-4. The same with `--target x86_64-pc-windows-gnu` after `clippy`, and the MinGW variables that `packaging/windows/release.ts` sets
-5. `TMPDIR=/tmp ROMP_SAVE_ORDERS=5000 cargo test --workspace --locked --no-fail-fast`. It ends with 0 failed and 1 ignored, `live_server_sync`, which needs a real RomM server. That was 1,435 passed when this was written.
-6. `bun test packaging/windows`, 5 passed. Then `bun packaging/windows/release.ts`. It ends with the ZIP's size and SHA-256. It is also the only check that the release programs link; a debug `romp-runner` does not link with MinGW, which has no `msvcrtd`.
-7. Start the ZIP on Windows, play a game, quit, and look at its save.
+1. `make fmt-check file-sizes` checks Rust formatting and the 5 MiB file limit.
+2. `make translations-check` regenerates both templates with `slint-tr-extractor` 1.18.1 and `xtr` 0.1.11 and checks for changes.
+3. `CARGO_INCREMENTAL=0 cargo clippy --workspace --all-targets --locked --config 'build.warnings="deny"' -- -D warnings` rejects Linux warnings.
+4. Repeat check 3 with `--target x86_64-pc-windows-gnu` after `clippy` and the MinGW environment from `packaging/windows/release.ts` to check Windows code.
+5. `CARGO_INCREMENTAL=0 TMPDIR=/tmp ROMP_SAVE_ORDERS=5000 cargo test --workspace --locked --no-fail-fast` exercises the workspace and 5,000 save orders. Only `live_server_sync` is ignored. It needs a real RomM server.
+6. `bun test packaging` checks the icons and release script.
 
-Known flakes: none. A failed test is a failure until the same test fails on the commit before the merge too. Keep `TMPDIR=/tmp` in check 5; the 5,000 save orders need it.
+No known failures. Reproduce a failure on the previous commit before attributing it to the base.
 
 ## Release
 
-**Version.** `<upstream version>-kayzel.<build>`. Raise the build for each release. Start again at 1 when upstream's version moves: `0.25.1-kayzel.3`, `0.25.1-kayzel.4`, then `0.26.0-kayzel.1`. Set it in `Cargo.toml`, run `cargo check`, and add its section to `CHANGELOG.md`, which becomes the notes in the app.
+Use `<upstream version>-kayzel.<build>`. Increment the build for each release and restart at 1 when the upstream version changes. Set it in `Cargo.toml`, update `Cargo.lock` with `cargo check` and add a section to `CHANGELOG.md` for the in-app notes.
 
-**Publish.** After the checks, on a pushed commit with nothing uncommitted. `RELEASE_URL` and `RELEASE_TOKEN` must be set; [docs/releasing.md](docs/releasing.md) says what they are.
+On a clean, pushed commit that passed all six checks, run `CARGO_INCREMENTAL=0 bun packaging/windows/release.ts` once. It links the release programs and verifies the ZIP. A debug runner cannot link because MinGW lacks `msvcrtd`.
+
+Unzip that file on Windows with a separate data folder. Start RomP, play a game, quit and check its save. Keep the previous version. Publish the exact ZIP you tried without rebuilding. Set `RELEASE_URL` and `RELEASE_TOKEN` as described in [Releasing RomP](docs/releasing.md).
 
 ```sh
-bun packaging/windows/release.ts --publish <SHA-256 of the ZIP from check 7>
+bun packaging/windows/release.ts --publish <SHA-256 of the tested ZIP>
 ```
 
-This builds nothing. It uploads the ZIP in `dist/windows` when that is its hash, and refuses any other. Do not run check 6 again after check 7: another build is another ZIP, which nobody tried.
+The script verifies the hash in `dist/windows`. The ZIP is unsigned. The same server supplies both the download and its hash, so the hash only detects damage.
 
-The ZIP and the hash RomP checks it against come from the same server, so the hash shows a damaged download, not a server or a token in the wrong hands. The ZIP is not signed.
-
-**Read it back.** `version` must be the new one, and `sha256` the one in `dist/windows/*.sha256`:
+Read the feed back and compare `version` and `sha256` with the build. A 204 means no release and a 404 means no app.
 
 ```sh
 curl -fsS https://releases.kayzel.com/romp/stable/release.json
 ```
 
-A 204 means that nothing is published, a 404 that the app is not on the server.
-
-**Take a bad release back.** This needs the publishing token. The feed then names the newest release that is left, or answers 204 when there is none. Read it back after:
+To withdraw a release, replace the example version below with the bad one. Read the feed again to confirm it offers the previous version or returns 204.
 
 ```sh
-curl -fsS -X DELETE -H "Authorization: Bearer $RELEASE_TOKEN" "$RELEASE_URL/releases/stable/0.25.1-kayzel.4"
+curl -fsS -X DELETE -H "Authorization: Bearer $RELEASE_TOKEN" "$RELEASE_URL/releases/stable/0.25.1-kayzel.5"
 ```
 
-RomP never goes back to a lower version. Whoever already has the bad one needs a fixed release with a higher build, so publish `0.25.1-kayzel.5`, even if it only undoes the change.
+RomP never downgrades. For players who already installed a bad build, publish a fix with a higher build number.

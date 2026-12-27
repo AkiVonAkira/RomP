@@ -4,23 +4,34 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
-## [0.25.1-kayzel.4]
+## [0.25.1-kayzel.5]
 
 ### Added
 
-- Open the new [RomP user guide](https://rompemu.github.io/RomP/) from Help or About RomP.
-- Open a game's page in RomP from a `romm://play/<game id>` link. You still press Play to start the game. If another app opens these links on Windows, RomP asks if you want to switch. You can also choose the app later in General settings. On Linux you need the .deb or .rpm, or an AppImage added to your apps menu.
+- When a new version is available, you can now press **Update** under **Check now** in General settings or in the library.
+- Open the [RomP user guide](https://rompemu.github.io/RomP/) from Help or About RomP.
+- A `romm://play/<game id>` link opens the game's page in RomP. Press **Play** to start. On Windows, you can choose which app opens these links in General settings. On Linux, install the .deb or .rpm, or add the AppImage to your apps menu.
 
 ### Changed
 
-- Starting RomP while it's already open brings its window forward instead of opening a second RomP.
+- If RomP is already open, starting it again brings its window to the front.
 
 ### Fixed
 
-- Game Boy Advance, Genesis, Master System, Game Gear and SG-1000 games now load smaller in-game saves correctly. RomP could replace them with a blank or shortened save and upload it to RomM.
+- Game Boy Advance, Genesis, Master System, Game Gear and SG-1000 games now load smaller saves correctly. RomP could replace them with a blank or shortened save and upload it to RomM.
 - When you erase a save in a Sega 32X game, the old progress no longer comes back the next time you play.
-- A save of a size the emulator can't take still lets the game start, and is backed up before the game writes over it. A save RomP can't read at all stops the game from starting, and the file is kept.
-- A game whose save memory only shows once it first saves keeps that first save, even if you quit right after.
+- If the emulator can't use a save because of its size, RomP starts the game and backs up the file before replacing it. If RomP can't read the file, it keeps the file and stops the game from starting.
+- RomP now keeps your first save even if you quit right after saving. Some games used to lose that progress.
+
+## [0.25.1-kayzel.4]
+
+### Changed
+
+- RomP has a new icon: the runner is large, on a teal tile, and drawn for each size, so he is easy to see on the taskbar. The white square and the bubble are gone.
+
+### Fixed
+
+- Windows shows RomP's icon and name also while RomP isn't running: on a pinned or a Start menu shortcut and in File Explorer.
 
 ## [0.25.1-kayzel.3]
 
