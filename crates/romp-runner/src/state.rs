@@ -90,6 +90,7 @@ impl SramLayout {
     }
 }
 
+#[derive(Clone)]
 struct Sram {
     layout: SramLayout,
     baseline: Vec<u8>,
@@ -147,6 +148,8 @@ pub struct StateManager {
     last_saved_sram: Option<Sram>,
     /// Whether the save file is one this core couldn't take, which no backup has yet.
     unread: bool,
+    /// Whether the save memory that appeared late, with no save to load, isn't on the disk yet.
+    unsaved: bool,
     last_check: Instant,
     /// The core had no save memory yet when it loaded the game.
     awaits_memory: bool,
@@ -167,6 +170,7 @@ impl StateManager {
             layout: SramLayout::Fixed,
             last_saved_sram: None,
             unread: false,
+            unsaved: false,
             last_check: Instant::now(),
             awaits_memory: false,
             writing: None,
@@ -206,24 +210,25 @@ impl StateManager {
 
     fn memory_appeared(&mut self, region: &mut [u8]) {
         self.awaits_memory = false;
-        let loaded = self.load_sram(region, self.layout);
-        if let Err(e) = &loaded {
-            warn!("the game started without its save, which can't be read: {e}");
-            self.unread = true;
-        }
-        // Unless a save went in, the game may have written this memory already, and none of it is
-        // on the disk yet.
-        if loaded.is_err()
-            || self
-                .last_saved_sram
-                .as_ref()
-                .is_some_and(|s| s.file_len == 0)
-        {
-            self.last_saved_sram = Some(Sram {
-                layout: self.layout,
-                baseline: Vec::new(),
-                file_len: 0,
-            });
+        match self.load_sram(region, self.layout) {
+            Err(e) => {
+                warn!("the game started without its save, which can't be read: {e}");
+                self.unread = true;
+                self.last_saved_sram = Some(Sram {
+                    layout: self.layout,
+                    baseline: region.to_vec(),
+                    file_len: 0,
+                });
+            }
+            // With no save to load, the game may have written this memory already, and none of it
+            // is on the disk yet.
+            Ok(()) if !self.unread => {
+                if let Some(sram) = self.last_saved_sram.as_mut().filter(|s| s.file_len == 0) {
+                    sram.file_len = sram.baseline.len();
+                    self.unsaved = true;
+                }
+            }
+            Ok(()) => {}
         }
     }
 
@@ -294,7 +299,9 @@ impl StateManager {
 
     /// The save to write for this save memory, when it changed since the last one written.
     fn changed(&self, region: &[u8]) -> Option<Sram> {
-        self.last_saved_sram.as_ref()?.updated(region)
+        let last = self.last_saved_sram.as_ref()?;
+        last.updated(region)
+            .or_else(|| self.unsaved.then(|| last.clone()))
     }
 
     fn flush_region(&mut self, region: &[u8]) -> bool {
@@ -325,6 +332,7 @@ impl StateManager {
         match result {
             Ok(()) => {
                 self.last_saved_sram = Some(sram);
+                self.unsaved = false;
                 true
             }
             Err(e) => {
@@ -649,6 +657,35 @@ mod tests {
         assert_eq!(ram, [7; 4]);
         assert!(!saves.flush_region(&ram));
         assert_eq!(std::fs::read(saves.sram_path()).unwrap(), [7; 4]);
+    }
+
+    #[test]
+    fn late_save_memory_with_no_save_is_written_whole_once_even_if_it_shrinks() {
+        for shown in [&[1, 9][..], &[1, 2], &[1, 2, 3, 4]] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut saves = StateManager::new(dir.path(), dir.path());
+            saves.memory_appeared(&mut [1, 2, 3, 4]);
+            assert!(saves.flush_region(shown));
+            let mut expected = [1, 2, 3, 4];
+            expected[..shown.len()].copy_from_slice(shown);
+            assert_eq!(std::fs::read(saves.sram_path()).unwrap(), expected);
+            assert!(!saves.flush_region(shown));
+        }
+    }
+
+    #[test]
+    fn late_save_memory_that_did_not_change_leaves_a_save_it_could_not_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saves = StateManager::new(dir.path(), dir.path());
+        std::fs::write(saves.sram_path(), [7; 3]).unwrap();
+        saves.memory_appeared(&mut [0; 4]);
+        assert!(saves.save_not_read());
+        assert!(!saves.flush_region(&[0; 4]));
+        assert_eq!(std::fs::read(saves.sram_path()).unwrap(), [7; 3]);
+        assert!(!dir.path().join("backup").exists());
+        assert!(saves.flush_region(&[1; 4]));
+        let (_, kept) = save_file::stamped_backups(dir.path()).pop().unwrap();
+        assert_eq!(std::fs::read(kept.join("game.srm")).unwrap(), [7; 3]);
     }
 
     #[test]
