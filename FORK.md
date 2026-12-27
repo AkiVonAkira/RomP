@@ -41,6 +41,7 @@ Paths without a folder are in `crates/romp-app/src/`. Each row names the tests t
 | A port's saves change with the player, and its files stay locked while it plays. | `saves/port.rs`: `PortLock`, `prepare_port` | `neon_4_another_window_cannot_switch_or_delete_a_live_port`, `port_download_owner_then_guest`, `revision_port_switch_packs_before_sync_and_removes_absent_entries` |
 | A port is over when its whole process tree is. When Windows can't put it in a job, it does not start. When the system stops saying what runs, the save stays locked and unsynced until RomP restarts, and the page says so. An emulator is over when its own process is, whatever it leaves running. | `external.rs`: `launch_tree` and `wait_for_all` for ports, `launch` for emulators; `external_lost` in `app/game.rs` | `a_program_is_not_over_while_the_system_cannot_say`, `a_port_romp_lost_track_of_keeps_its_save_locked_until_romp_quits`, `a_port_that_cannot_be_put_in_a_job_does_not_run` (Windows only), `launch_waits_for_child_after_parent_exits`, `emulator_launch_does_not_wait_for_outliving_child`, `launch_does_not_hang_when_detached_grandchild_keeps_stderr` |
 | Buttons wrap in narrow windows, hints are readable in the light theme, and a withdrawn install does not hide the next one. | `ui/app.slint`, `app/installs.rs` | `game_actions_wrap_above_the_status`, `light_theme_hints_have_light_ink_on_the_dark_bar`, `withdrawn_cards_follow_the_queue`, `withdrawing_a_queued_install_keeps_the_previous_result` |
+| RomP's icon is the runner on a teal tile, in every size and on every system. Change the maps in `icon.ts` and run it; never edit an icon file. | `packaging/icon/icon.ts`, which writes the files in `crates/romp-app/assets`, `ui/icons/app-icon.png` and `packaging/linux/romp.png` | `packaging/icon/icon.test.ts` |
 
 Limit: on Linux and macOS a port's process tree is its process group. A child that starts its own group or session (`setsid`, a daemon) is not waited for, and its later writes to the save are not synced. Windows has no such gap, because a job holds every child.
 
@@ -79,7 +80,7 @@ In this order, from the repo root on Linux. All must pass.
 3. `cargo clippy --workspace --all-targets --locked --config 'build.warnings="deny"' -- -D warnings`
 4. The same with `--target x86_64-pc-windows-gnu` after `clippy`, and the MinGW variables that `packaging/windows/release.ts` sets
 5. `TMPDIR=/tmp ROMP_SAVE_ORDERS=5000 cargo test --workspace --locked --no-fail-fast`. It ends with 0 failed and 1 ignored, `live_server_sync`, which needs a real RomM server. That was 1,394 passed when this was written.
-6. `bun test packaging/windows`, 5 passed. Then `bun packaging/windows/release.ts`. It ends with the ZIP's size and SHA-256. It is also the only check that the release programs link; a debug `romp-runner` does not link with MinGW, which has no `msvcrtd`.
+6. `bun test packaging`, 6 passed. Then `bun packaging/windows/release.ts`. It ends with the ZIP's size and SHA-256. It is also the only check that the release programs link; a debug `romp-runner` does not link with MinGW, which has no `msvcrtd`.
 7. Start the ZIP on Windows, play a game, quit, and look at its save.
 
 Known flakes: none. A failed test is a failure until the same test fails on the commit before the merge too. Keep `TMPDIR=/tmp` in check 5; the 5,000 save orders need it.
