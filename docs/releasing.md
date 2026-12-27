@@ -44,8 +44,10 @@ The copy starts the new RomP and waits until its window has been open for two se
 
 If the copy itself is stopped, by a power cut or the task manager, the next RomP that starts reads how far it came:
 
-- The version the feed named, once its window has been open for two seconds, ends the update. Only then do the old files go.
-- Any other version, the old one or a wrong one, starts a copy of the old RomP that puts the old files back. So does the version the feed named, once an undo has begun.
+- The version the feed named, when every file of the update is in place and RomP can write to its folder, opens. Once its window has been open for two seconds, it ends the update. Only then do the old files go.
+- Any other version, the old one or a wrong one, starts a copy of the old RomP that puts the old files back. So does the version the feed named when a file is missing or another one, the disk is full, or an undo has begun.
+
+A RomP that is started while a copy puts the old files back closes again, and the copy opens the old RomP when it is done.
 
 If the old files can't be put back, for example because the disk is full, no RomP opens. A message says where the old files are, and each start tries again.
 

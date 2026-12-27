@@ -149,7 +149,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(self_update::finish(&program)?);
     }
     let mut undone = args.update_failed;
-    if let Some(install) = self_update::here() {
+    if let Some(install) = self_update::installed() {
         match self_update::settle(&install) {
             Start::Open => {}
             Start::Undone(version) => undone = Some(version),
