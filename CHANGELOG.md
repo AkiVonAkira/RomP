@@ -18,6 +18,7 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - Versions are named after the original version they are made from and count up from there, as in 0.25.1-kayzel.3. This one follows 0.25.1-private.2.
 - Versions 0.25.1-private.1 and 0.25.1-private.2 can't update themselves. Once, quit RomP, download this version and unzip it to a new folder. Your games, saves and settings are kept elsewhere and stay.
 - **What's new** and **Full changelog** open in RomP instead of on a website.
+- If you unzipped RomP inside the folder where it keeps its data, it doesn't update itself and offers the download instead.
 
 ### Fixed
 

@@ -8,7 +8,7 @@
 //   RELEASE_URL     the address that takes uploads for the app, ending in /romp
 //   RELEASE_TOKEN   a token allowed to publish it
 import { $ } from "bun";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
 
@@ -64,7 +64,8 @@ async function build() {
 
 	const file = `${name}.zip`;
 	const path = join(out, file);
-	writeFileSync(path, zip(folder, name));
+	const packedZip = zip(folder, name);
+	writeFileSync(path, packedZip);
 	await $`unzip -tq ${path}`;
 	const check = join(out, "check");
 	await $`unzip -q ${path} -d ${check}`;
@@ -72,7 +73,7 @@ async function build() {
 	rmSync(check, { recursive: true });
 	rmSync(folder, { recursive: true });
 
-	const packed: Packed = { commit, version, notes, file, size: statSync(path).size, sha256: sha256(path) };
+	const packed: Packed = { commit, version, notes, file, size: packedZip.length, sha256: sha256(packedZip) };
 	writeFileSync(`${path}.sha256`, `${packed.sha256}  ${file}\n`);
 	writeFileSync(manifest, `${JSON.stringify(packed, null, 2)}\n`);
 	console.log(`Packed ${path}\n${packed.size} bytes, SHA-256 ${packed.sha256}\nNothing was uploaded. Try the ZIP, then run this again with --publish ${packed.sha256}`);
@@ -97,8 +98,8 @@ async function addRuntime(folder: string) {
 	copyFileSync("/usr/share/doc/gcc-mingw-w64-x86-64-posix-runtime/copyright", join(folder, "GCC-runtime-LICENSE.txt"));
 }
 
-function sha256(path: string) {
-	return new Bun.CryptoHasher("sha256").update(readFileSync(path)).digest("hex");
+function sha256(bytes: Uint8Array) {
+	return new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
 }
 
 /** A ZIP of `folder` under `top`. RomP is far below the 4 GiB and 65,535 files this format holds. */
@@ -157,7 +158,9 @@ async function publish(tested: string) {
 	const packed: Packed = JSON.parse(readFileSync(manifest, "utf8"));
 	const path = join(out, basename(packed.file));
 	if (packed.commit !== commit || packed.version !== version) throw Error("The files in dist/windows are from another commit. Build again");
-	if (statSync(path).size !== packed.size || sha256(path) !== packed.sha256) throw Error(`${packed.file} changed since it was built. Build again`);
+	// Read only here, so what is checked is what goes up, whatever happens to the file.
+	const body = readFileSync(path);
+	if (body.length !== packed.size || sha256(body) !== packed.sha256) throw Error(`${packed.file} changed since it was built. Build again`);
 	if (packed.sha256 !== tested) throw Error(`${packed.file} is not the ZIP you tested: its SHA-256 is ${packed.sha256}`);
 	// The license promises everyone who gets the program its source.
 	if (!(await isPublic(commit))) throw Error("Push this commit first, so its source is public before the program is");
@@ -179,7 +182,7 @@ async function publish(tested: string) {
 	await refuseTaken();
 
 	// The file goes up first and the record last, so the feed never names a file that isn't there.
-	const put = await fetch(`${url}/${packed.file}`, { method: "PUT", headers, redirect: "error", body: Bun.file(path) });
+	const put = await fetch(`${url}/${packed.file}`, { method: "PUT", headers, redirect: "error", body });
 	if (!put.ok) throw Error(`Uploading ${packed.file}: HTTP ${put.status}`);
 	await refuseTaken();
 	const record = await fetch(`${url}/releases`, {
@@ -200,6 +203,6 @@ async function publish(tested: string) {
 	if (shown.version !== version || !file) throw Error(`The feed still shows ${shown.version}`);
 	if (file.url !== `${FEED}/${version}/${packed.file}`) throw Error(`RomP will refuse ${file.url}: it only takes files from ${FEED}/${version}`);
 	const served = new Uint8Array(await (await fetch(file.url)).arrayBuffer());
-	if (new Bun.CryptoHasher("sha256").update(served).digest("hex") !== packed.sha256) throw Error(`${file.url} is not the file that was uploaded`);
+	if (sha256(served) !== packed.sha256) throw Error(`${file.url} is not the file that was uploaded`);
 	console.log(`RomP ${version} is out: ${file.url}`);
 }

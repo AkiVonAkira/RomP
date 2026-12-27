@@ -456,7 +456,7 @@ fn run_window(
             .collect::<Vec<_>>(),
     )));
     controller.start_navigation();
-    controller.recover_update(update_failed);
+    controller.say_update_undone(update_failed);
     controller.start();
     crate::scale::set_factor(controller.prefs.get().scale_factor());
     if let Some(p) = placement {

@@ -1,6 +1,6 @@
 // Runs release.ts --publish in a throwaway checkout against a local server. Needs Bun and git.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,11 +18,13 @@ const git = (...args: string[]) => {
 
 let out: string[] = [];
 let sent: string[] = [];
+let whenAsked = () => {};
 const server = Bun.serve({
 	hostname: "localhost",
 	port: 0,
 	async fetch(request) {
 		const path = new URL(request.url).pathname;
+		whenAsked();
 		if (request.method !== "GET") sent.push(`${request.method} ${path} ${request.method === "PUT" ? hash(await request.text()) : ""}`.trim());
 		if (request.method === "POST") out = [VERSION];
 		if (path === "/romp/app") return Response.json({ releases: out.map((version) => ({ version })) });
@@ -84,4 +86,15 @@ test("a version the server has is refused, also when it is not the newest", asyn
 test("the tested ZIP goes up, and its record last", async () => {
 	expect(await publish(hash(zip))).toContain(`RomP ${VERSION} is out`);
 	expect(sent).toEqual([`PUT /romp/${file} ${hash(zip)}`, "POST /romp/releases"]);
+	out = [];
+});
+
+test("a ZIP that changes after it was checked goes up as it was", async () => {
+	const path = join(repo, "dist/windows", file);
+	whenAsked = () => writeFileSync(path, "another build!");
+	expect(await publish(hash(zip))).toContain(`RomP ${VERSION} is out`);
+	expect(sent).toEqual([`PUT /romp/${file} ${hash(zip)}`, "POST /romp/releases"]);
+	expect(readFileSync(path, "utf8")).toBe("another build!");
+	expect(await publish(hash(zip))).toContain("changed since it was built");
+	expect(sent).toEqual([]);
 });

@@ -183,11 +183,9 @@ impl Controller {
         }
     }
 
-    /// Undoes an update that was cut short, and says so, or that the update to `failed` was
-    /// undone.
-    pub(super) fn recover_update(&self, failed: Option<String>) {
-        let undone = self.update_install.as_ref().and_then(self_update::recover);
-        if let Some(version) = undone.or(failed) {
+    /// Says that the update to `undone` was undone.
+    pub(super) fn say_update_undone(&self, undone: Option<String>) {
+        if let Some(version) = undone {
             self.update_failed.replace(Some(tr!(
                 "The update to RomP {0} didn't work, so you're still on RomP {1}.",
                 version,
@@ -358,7 +356,7 @@ mod tests {
     #[test]
     fn a_newer_version_that_did_not_open_is_named() {
         let (c, ui, _dir) = controller();
-        c.recover_update(Some(NEXT.into()));
+        c.say_update_undone(Some(NEXT.into()));
         c.show_update();
         assert!(ui.get_update_shown() && ui.get_update_failed());
         assert!(ui.get_update_status().contains(NEXT));

@@ -38,9 +38,25 @@ The first release also needs the app on the release server: name `RomP`, slug `r
 
 ## What happens on the computer
 
-RomP downloads into `.romp-update` in its own folder, checks and unpacks the ZIP there, and quits. A copy of it in `.romp-update/helper` then replaces the files, `romp.exe` last, and keeps the old ones in `.romp-update/old`. Each file is replaced in one step, so `romp.exe` and the libraries it loads are there at any moment.
+RomP downloads into `.romp-update` in its own folder, checks and unpacks the ZIP there, and quits. A copy of it in `.romp-update/helper` first puts every old file in `.romp-update/old` and notes in `.romp-update/pending.json` that they are all there. Nothing changes that folder afterwards. Only then does it replace the files, `romp.exe` last. Each file is replaced in one step, so `romp.exe` and the libraries it loads are there at any moment.
 
-The copy starts the new RomP and waits until its window has been open for two seconds and it has said which version it is. If it stops before that, or is another version than the feed said, the old files go back and the old RomP starts again. If the computer loses power halfway, the old RomP undoes the update the next time it starts.
+The copy starts the new RomP and waits until its window has been open for two seconds and it has said which version it is. If it stops before that, or is another version than the feed said, the old files go back and the old RomP starts again.
+
+If the copy itself is stopped, by a power cut or the task manager, the next RomP that starts reads how far it came:
+
+- The version the feed named, once its window has been open for two seconds, ends the update. Only then do the old files go.
+- Any other version, the old one or a wrong one, starts a copy of the old RomP that puts the old files back.
+
+One case needs a person: the copy was stopped after `romp.exe` was replaced, and the new `romp.exe` does not start at all. It can't repair itself. Put the old files back by hand:
+
+1. Close every RomP window, and end any `romp.exe` in the task manager.
+2. Open the folder RomP is in, then `.romp-update`, then `old`.
+3. Copy everything in `old` into the folder RomP is in, and replace the files there.
+4. Delete the `.romp-update` folder and start `romp.exe`.
+
+Don't delete `.romp-update` before step 3. Games, saves and settings are not in it.
+
+RomP does not update itself, or clean up after an update, when its data folder is inside `.romp-update` or `.romp-update` is inside its data folder, also through links. That is so when RomP was unzipped inside its data folder, or `ROMP_DATA_DIR` is the folder RomP is in. The log says so, and RomP offers the download instead.
 
 Another RomP window that stays open keeps `romp.exe` in use. The update is then undone after 15 seconds, and RomP says so.
 

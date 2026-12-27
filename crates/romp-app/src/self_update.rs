@@ -5,10 +5,10 @@
 //! step, so there a copy of this RomP does it. Every file has its name throughout, the old one or
 //! the new one, so whatever is cut short, there is a RomP to start. The program goes last.
 //!
-//! The replaced files stay in `.romp-update/old` until the newer RomP has its window open and
-//! says it is the version it should be. `pending.json` lists them from before the first one
-//! moves, so an update that is cut short, or a newer RomP that doesn't start, ends with this
-//! version back in place.
+//! `.romp-update/old` has every old file before the first one is replaced, and nothing changes it
+//! after that. It goes once the version the update named has had its window open. `pending.json`
+//! says how far an update is, so whoever comes next, a second helper, the old RomP, the new one or
+//! another version, goes on from there: each step can be cut short and done again.
 
 use crate::accounts::Lock;
 use crate::updates::{Platform, Release};
@@ -35,11 +35,22 @@ const MAX_UNPACKED: u64 = 1 << 30;
 const IN_USE_FOR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// An update that is being put in place, or is and hasn't started yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Phase {
+    /// Nothing is replaced.
+    Ready,
+    /// Every file that will be replaced is in `old`, whole. Some may be replaced.
+    Kept,
+    /// The old files are being put back, the program first. The new ones may be gone.
+    Undoing,
+}
+
+/// An update that is being put in place, or is and hasn't opened yet.
 #[derive(Debug, Serialize, Deserialize)]
 struct Pending {
     from: String,
     to: String,
+    phase: Phase,
     /// In the order they are replaced.
     files: Vec<Moved>,
 }
@@ -124,7 +135,8 @@ pub fn install_for(
     }
 }
 
-/// This RomP's install, when it can update itself and its folder can be changed.
+/// This RomP's install, when it can update itself, its folder can be changed and none of RomP's
+/// data can be mistaken for a part of an update.
 pub fn here() -> Option<Install> {
     let exe = std::env::current_exe().ok()?;
     let appimage = crate::updates::running_appimage();
@@ -134,7 +146,36 @@ pub fn here() -> Option<Install> {
         appimage.as_deref(),
         crate::updates::homebrew(),
     )
-    .filter(|install| writable(install.place()))
+    .filter(|install| can_update(install.place(), &crate::paths::data_dir()))
+}
+
+fn can_update(place: &Path, data: &Path) -> bool {
+    let staging = place.join(STAGING);
+    if !are_apart(&staging, data) {
+        tracing::warn!(
+            "RomP doesn't update itself or clean up after an update here, as one of these folders \
+             is inside the other: {}, {}",
+            data.display(),
+            staging.display()
+        );
+        return false;
+    }
+    writable(place)
+}
+
+/// Whether neither folder holds the other, wherever links lead.
+fn are_apart(a: &Path, b: &Path) -> bool {
+    let (a, b) = (real(a), real(b));
+    !a.starts_with(&b) && !b.starts_with(&a)
+}
+
+/// Where `path` really is. What isn't there yet is taken to be in the folder that is.
+fn real(path: &Path) -> PathBuf {
+    match (std::fs::canonicalize(path), path.parent(), path.file_name()) {
+        (Ok(real), ..) => real,
+        (Err(_), Some(parent), Some(name)) => real(parent).join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 fn writable(dir: &Path) -> bool {
@@ -170,7 +211,7 @@ fn empty(staging: &Path) -> std::io::Result<()> {
     for entry in std::fs::read_dir(staging)? {
         let entry = entry?;
         if entry.file_name() != UNDER_WAY {
-            romp_proto::save_file::remove(&entry.path())?;
+            crate::swap::remove(&entry.path())?;
         }
     }
     Ok(())
@@ -275,12 +316,13 @@ pub fn prepare(install: &Install, downloaded: &Path, to: &str) -> Result<Ready, 
         .map(|(new, name)| Moved {
             name: name.clone(),
             new: new.strip_prefix(staging).unwrap_or(new).to_path_buf(),
-            replaced: exists(&place.join(name)),
+            replaced: false,
         })
         .collect();
     let pending = Pending {
         from: VERSION.into(),
         to: to.into(),
+        phase: Phase::Ready,
         files,
     };
     write_pending(staging, &pending).map_err(|e| e.to_string())?;
@@ -328,7 +370,6 @@ fn name_of(path: &Path) -> String {
 
 /// Refuses an update that would replace the folder holding RomP's own data.
 fn keeps_data(place: &Path, moves: &[(PathBuf, String)], data: &Path) -> Result<(), String> {
-    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let data = real(data);
     if moves
         .iter()
@@ -350,35 +391,72 @@ fn only_entry(dir: &Path, wanted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     found.next().is_none().then_some(first)
 }
 
-/// Puts each new file or folder at its name in `place`, keeping the one already there in `old`.
-fn swap(place: &Path, pending: &Pending) -> std::io::Result<()> {
+/// Puts each new file or folder at its name in `place`, once `old` has what is there now. Goes on
+/// where an earlier one was cut short.
+fn swap(place: &Path, pending: &mut Pending) -> std::io::Result<()> {
     let staging = place.join(STAGING);
-    let old = staging.join("old");
-    romp_proto::save_file::create_dirs(&old)?;
-    for file in &pending.files {
-        let target = place.join(&file.name);
-        let aside = old.join(&file.name);
-        if target.is_file() {
-            keep(&target, &aside)?;
-        } else if exists(&target) {
-            rename(&target, &aside)?;
+    if pending.phase == Phase::Ready {
+        let old = staging.join("old");
+        crate::swap::remove(&old)?;
+        romp_proto::save_file::create_dirs(&old)?;
+        for file in &mut pending.files {
+            std::fs::symlink_metadata(staging.join(&file.new))?;
+            let target = place.join(&file.name);
+            file.replaced = exists(&target);
+            if file.replaced {
+                keep(&target, &old.join(&file.name))?;
+            }
         }
-        rename(&staging.join(&file.new), &target)?;
+        pending.phase = Phase::Kept;
+        write_pending(&staging, pending)?;
+    }
+    for file in &pending.files {
+        let new = staging.join(&file.new);
+        // It is in place already: moving it was one step.
+        if !exists(&new) {
+            continue;
+        }
+        let target = place.join(&file.name);
+        if target.is_dir() {
+            put_away(&staging, &target)?;
+        }
+        rename(&new, &target)?;
     }
     Ok(())
 }
 
-/// Makes `aside` the same file as `target`, which stays where it is. `aside` is whole or not there.
-fn keep(target: &Path, aside: &Path) -> std::io::Result<()> {
-    if std::fs::hard_link(target, aside).is_ok() {
+/// Moves something that is in `old`, or only in the update, out of the way.
+fn put_away(staging: &Path, target: &Path) -> std::io::Result<()> {
+    let away = staging.join("away");
+    romp_proto::save_file::create_dirs(&away)?;
+    let away = away.join(name_of(target));
+    crate::swap::remove(&away)?;
+    rename(target, &away)
+}
+
+/// Makes `copy` the same file or folder as `from`, which stays as it is. Both can be one file on
+/// the disk, as RomP's files are only ever replaced, never written to.
+fn keep(from: &Path, copy: &Path) -> std::io::Result<()> {
+    let kind = std::fs::symlink_metadata(from)?.file_type();
+    #[cfg(unix)]
+    if kind.is_symlink() {
+        return std::os::unix::fs::symlink(std::fs::read_link(from)?, copy);
+    }
+    if kind.is_dir() {
+        romp_proto::save_file::create_dirs(copy)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            keep(&entry.path(), &copy.join(entry.file_name()))?;
+        }
         return Ok(());
     }
-    let mut part = aside.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
-    crate::swap::copy(target, &part)?;
-    std::fs::set_permissions(&part, std::fs::metadata(target)?.permissions())?;
-    rename(&part, aside)
+    #[cfg(test)]
+    crate::swap::fault::step(crate::swap::fault::Step::Write)?;
+    if std::fs::hard_link(from, copy).is_err() {
+        crate::swap::copy(from, copy)?;
+        std::fs::set_permissions(copy, std::fs::metadata(from)?.permissions())?;
+    }
+    Ok(())
 }
 
 /// Replaces `to` in one step. Windows refuses while a program there still runs or is read.
@@ -406,7 +484,9 @@ fn exists(path: &Path) -> bool {
 
 fn write_pending(staging: &Path, pending: &Pending) -> std::io::Result<()> {
     let json = serde_json::to_vec(pending).expect("pending update serializes");
-    romp_proto::save_file::replace(&staging.join("pending.part"), &staging.join(PENDING), &json)
+    let part = staging.join("pending.part");
+    crate::swap::write(&part, &json)?;
+    rename(&part, &staging.join(PENDING))
 }
 
 fn read_pending(place: &Path) -> Option<Pending> {
@@ -414,77 +494,126 @@ fn read_pending(place: &Path) -> Option<Pending> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Puts back what `pending` replaced. It can stop at any point and be run again, and every file
-/// that was there has its name throughout.
-fn roll_back(place: &Path, pending: &Pending) -> std::io::Result<()> {
+/// Puts the old files back, from `old`, which stays whole. The program goes first, so as long as
+/// the new one is there, everything else is new too.
+fn undo(place: &Path, pending: &mut Pending) -> std::io::Result<()> {
     let staging = place.join(STAGING);
-    let undone = staging.join("undone");
-    crate::swap::remove(&undone)?;
-    romp_proto::save_file::create_dirs(&undone)?;
+    if pending.phase == Phase::Ready {
+        return crate::swap::remove(&staging.join(PENDING));
+    }
+    start_undoing(&staging, pending)?;
+    let back = staging.join("back");
+    romp_proto::save_file::create_dirs(&back)?;
     for file in pending.files.iter().rev() {
         let target = place.join(&file.name);
-        let aside = staging.join("old").join(&file.name);
-        if file.replaced && !exists(&aside) {
-            continue;
-        }
-        if file.replaced && target.is_file() && aside.is_file() {
-            // This may be the running RomP, kept aside and not replaced yet.
-            let (kept, there) = (std::fs::File::open(&aside)?, std::fs::File::open(&target)?);
-            if !crate::swap::same_bytes(kept, there)? {
-                rename(&aside, &target)?;
+        if !file.replaced {
+            if exists(&target) {
+                put_away(&staging, &target)?;
             }
             continue;
         }
-        if exists(&target) {
-            rename(&target, &undone.join(&file.name))?;
+        let old = staging.join("old").join(&file.name);
+        // This may be the RomP that runs, which Windows doesn't let anyone replace.
+        if is_same_file(&old, &target)? {
+            continue;
         }
-        if file.replaced {
-            rename(&aside, &target)?;
+        let back = back.join(&file.name);
+        crate::swap::remove(&back)?;
+        keep(&old, &back)?;
+        if target.is_dir() {
+            put_away(&staging, &target)?;
         }
+        rename(&back, &target)?;
     }
     crate::swap::remove(&staging.join(PENDING))
 }
 
-/// Whether another process is putting an update of this version in place right now, so that
-/// this one has to leave the files alone.
-pub fn under_way(install: &Install) -> bool {
-    let place = install.place();
-    read_pending(place).is_some_and(|p| p.from == VERSION) && is_locked(&place.join(STAGING))
-}
-
-fn is_locked(staging: &Path) -> bool {
-    matches!(take(staging), Ok(None))
-}
-
-/// Undoes an update that was cut short before its RomP was in place, as this version finds out
-/// when it starts. Returns the version that didn't make it.
-pub fn recover(install: &Install) -> Option<String> {
-    read_pending(install.place())?;
-    let _lock = take(&install.place().join(STAGING)).ok()??;
-    // Read again now that nobody else can end it.
-    let pending = read_pending(install.place()).filter(|p| p.from == VERSION)?;
-    if let Err(e) = roll_back(install.place(), &pending) {
-        tracing::error!("undoing the update to RomP {}: {e}", pending.to);
+fn start_undoing(staging: &Path, pending: &mut Pending) -> std::io::Result<()> {
+    if pending.phase == Phase::Undoing {
+        return Ok(());
     }
-    Some(pending.to)
+    pending.phase = Phase::Undoing;
+    write_pending(staging, pending)
 }
 
-/// Says that this RomP opened, and which version it is, to the one that waits for it. When none
-/// waits any more, the version it replaced can go.
-pub fn started(install: &Install) {
-    let staging = install.place().join(STAGING);
-    if read_pending(install.place()).is_none_or(|p| p.from == VERSION) {
-        return;
-    }
-    let said = if is_locked(&staging) {
-        let part = staging.join("opened.part");
-        romp_proto::save_file::replace(&part, &staging.join(OPENED), VERSION.as_bytes())
-    } else {
-        std::fs::remove_file(staging.join(PENDING))
+fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+    Ok(a.is_file()
+        && b.is_file()
+        && crate::swap::same_bytes(std::fs::File::open(a)?, std::fs::File::open(b)?)?)
+}
+
+/// What a RomP that starts does about an update that isn't finished.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    Open,
+    /// The update to this version was undone.
+    Undone(String),
+    /// Another process is putting an update in place and opens its RomP next.
+    Leave,
+    /// The update to this version has to be undone while this RomP doesn't run.
+    GiveWay(String),
+}
+
+/// Settles an update that was cut short, unless someone is still at it.
+pub fn settle(install: &Install) -> Start {
+    settle_as(install.place(), VERSION)
+}
+
+fn settle_as(place: &Path, me: &str) -> Start {
+    let staging = place.join(STAGING);
+    let Some(pending) = read_pending(place) else {
+        return Start::Open;
     };
-    if let Err(e) = said {
+    let Ok(lock) = take(&staging) else {
+        return Start::Open;
+    };
+    if lock.is_none() {
+        // The one that puts it in place waits to be told by any other version.
+        return if pending.from == me {
+            Start::Leave
+        } else {
+            Start::Open
+        };
+    }
+    // Read again now that nobody else can change it.
+    let Some(mut pending) = read_pending(place).filter(|p| p.to != me) else {
+        return Start::Open;
+    };
+    let to = pending.to.clone();
+    let (untouched, done) = match pending.phase {
+        Phase::Ready => (true, undo(place, &mut pending)),
+        _ => (false, start_undoing(&staging, &mut pending)),
+    };
+    match done {
+        Ok(()) if !untouched => return Start::GiveWay(to),
+        Ok(()) => {}
+        Err(e) => tracing::error!("undoing the update to RomP {to}: {e}"),
+    }
+    Start::Undone(to)
+}
+
+/// Says that this RomP has had its window open, and which version it is, to the one that waits for
+/// it. When none waits any more and this is the version the update named, the old one can go.
+pub fn started(install: &Install) {
+    if let Err(e) = started_as(install.place(), VERSION) {
         tracing::warn!("finishing the update: {e}");
     }
+}
+
+fn started_as(place: &Path, me: &str) -> std::io::Result<()> {
+    let staging = place.join(STAGING);
+    let Some(pending) = read_pending(place).filter(|p| p.from != me) else {
+        return Ok(());
+    };
+    let Some(_lock) = take(&staging)? else {
+        let part = staging.join("opened.part");
+        crate::swap::write(&part, me.as_bytes())?;
+        return rename(&part, &staging.join(OPENED));
+    };
+    if pending.to == me {
+        crate::swap::remove(&staging.join(PENDING))?;
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -531,17 +660,19 @@ pub fn clean_up(install: &Install) {
     let staging = install.place().join(STAGING);
     std::thread::spawn(move || {
         for _ in 0..40 {
-            if !staging.exists() {
+            if !staging.exists() || clean(&staging) {
                 return;
-            }
-            if let Ok(Some(_lock)) = take(&staging) {
-                if !staging.join(PENDING).exists() && empty(&staging).is_ok() {
-                    return;
-                }
             }
             std::thread::sleep(Duration::from_millis(250));
         }
     });
+}
+
+fn clean(staging: &Path) -> bool {
+    let Ok(Some(_lock)) = take(staging) else {
+        return false;
+    };
+    !staging.join(PENDING).exists() && empty(staging).is_ok()
 }
 
 /// Puts the update in place and starts it, once everything of this RomP but the process is gone.
@@ -556,17 +687,40 @@ pub fn hand_over(update: Ready) -> std::io::Result<()> {
     finish(&update.program)
 }
 
-/// Starts a copy of `program` from staging, which can replace it as soon as this process ends.
+/// Undoes an update that `settle` found, and starts the old RomP. This one has to end then.
+pub fn give_way(install: &Install) -> std::io::Result<()> {
+    let program = match install {
+        Install::MacApp { app } => app.clone(),
+        Install::WindowsFolder { dir } => dir.join("romp.exe"),
+        Install::AppImage { file } => file.clone(),
+    };
+    if cfg!(windows) {
+        return start_helper(&program);
+    }
+    finish(&program)
+}
+
+/// Starts a copy of the old RomP from staging, which can replace `program` as soon as this
+/// process ends.
 fn start_helper(program: &Path) -> std::io::Result<()> {
     let place = program.parent().unwrap_or(program);
-    let dir = place.join(STAGING).join("helper");
+    let staging = place.join(STAGING);
+    let replaced = read_pending(place).is_some_and(|p| p.phase != Phase::Ready);
+    let old = if replaced {
+        staging.join("old")
+    } else {
+        place.to_path_buf()
+    };
+    let dir = staging.join("helper");
     std::fs::create_dir_all(&dir)?;
     let helper = dir.join(name_of(program));
-    std::fs::copy(program, &helper)?;
-    for entry in std::fs::read_dir(place)? {
+    for entry in std::fs::read_dir(old)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|e| e == "dll") {
-            std::fs::copy(&path, dir.join(name_of(&path)))?;
+        let copy = dir.join(name_of(&path));
+        let needed = copy == helper || path.extension().is_some_and(|e| e == "dll");
+        // One that was cut short may have left them, and may not be quite gone.
+        if needed && !is_same_file(&path, &copy)? {
+            std::fs::copy(&path, &copy)?;
         }
     }
     std::process::Command::new(helper)
@@ -578,27 +732,62 @@ fn start_helper(program: &Path) -> std::io::Result<()> {
 }
 
 /// Replaces the files, starts the updated RomP and waits until it has its window open. When any
-/// of that fails, puts this version back and starts it instead.
+/// of that fails, puts the old version back and starts it instead. After another one that was cut
+/// short, does what is left of that.
 pub fn finish(program: &Path) -> std::io::Result<()> {
     let place = program.parent().unwrap_or(program);
+    let staging = place.join(STAGING);
+    let open = |to: &str| open_updated(program, &staging, to);
+    match finish_as(place, VERSION, open)? {
+        Finished::Updated => Ok(()),
+        // A RomP started this way opens whatever it finds, so one that can't be undone isn't
+        // tried over and over.
+        Finished::Undone(to) => start(program, Some(&to)).map(drop),
+        // Another window can have undone it in between.
+        Finished::Nothing => start(program, None).map(drop),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Finished {
+    Updated,
+    Undone(String),
+    Nothing,
+}
+
+fn finish_as(
+    place: &Path,
+    me: &str,
+    open: impl FnOnce(&str) -> Result<(), String>,
+) -> std::io::Result<Finished> {
     let staging = place.join(STAGING);
     let lock = Lock(std::fs::File::create(staging.join(UNDER_WAY))?);
     if let Err(e) = lock.0.lock() {
         tracing::warn!("saying that an update is under way: {e}");
     }
-    // Another window can have undone it in between.
-    let Some(pending) = read_pending(place).filter(|p| p.from == VERSION) else {
-        return start(program, None).map(drop);
+    let Some(mut pending) =
+        read_pending(place).filter(|p| p.from == me || p.phase == Phase::Undoing)
+    else {
+        return Ok(Finished::Nothing);
     };
-    let updated = swap(place, &pending)
-        .map_err(|e| e.to_string())
-        .and_then(|()| open_updated(program, &staging, &pending.to));
-    let Err(e) = updated else {
-        return std::fs::remove_file(staging.join(PENDING));
-    };
-    tracing::error!("updating to RomP {}: {e}", pending.to);
-    roll_back(place, &pending)?;
-    start(program, Some(&pending.to)).map(drop)
+    if pending.phase != Phase::Undoing {
+        // Said to an earlier one, if it is there.
+        crate::swap::remove(&staging.join(OPENED))?;
+        let updated = swap(place, &mut pending)
+            .map_err(|e| e.to_string())
+            .and_then(|()| open(&pending.to));
+        match updated {
+            Ok(()) => {
+                crate::swap::remove(&staging.join(PENDING))?;
+                return Ok(Finished::Updated);
+            }
+            Err(e) => tracing::error!("updating to RomP {}: {e}", pending.to),
+        }
+    }
+    if let Err(e) = undo(place, &mut pending) {
+        tracing::error!("undoing the update to RomP {}: {e}", pending.to);
+    }
+    Ok(Finished::Undone(pending.to))
 }
 
 /// Waits for the updated RomP to open and to say it is version `to`. However long it takes to
@@ -930,12 +1119,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = |name| dir.path().join(name);
         std::fs::create_dir(at("shaders")).unwrap();
+        std::fs::create_dir_all(at("saves/1")).unwrap();
         for (name, bytes) in [
             ("romp.exe", "old"),
             ("romp-runner.exe", "old runner"),
             ("libstdc++-6.dll", "old dll"),
             ("shaders/a", ""),
             ("notes.txt", "mine"),
+            ("romp.db", "my settings"),
+            ("saves/1/game.srm", "my save"),
         ] {
             std::fs::write(at(name), bytes).unwrap();
         }
@@ -996,9 +1188,9 @@ mod tests {
         let update = prepare(&install, &downloaded, TO).unwrap();
         assert_eq!(update.program, dir.path().join("romp.exe"));
         assert_eq!(files(dir.path()), before, "RomP still runs");
-        let pending = read_pending(dir.path()).unwrap();
+        let mut pending = read_pending(dir.path()).unwrap();
         assert_eq!(pending.files.last().unwrap().name, "romp.exe");
-        swap(dir.path(), &pending).unwrap();
+        swap(dir.path(), &mut pending).unwrap();
         let text = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
         assert_eq!(text("romp.exe"), "new");
         assert_eq!(text("romp-runner.exe"), "new runner");
@@ -1012,67 +1204,192 @@ mod tests {
         );
     }
 
-    /// The version of the RomP someone can start from a folder as a kill left it. Windows needs
-    /// the program and the libraries it loads, each whole.
-    fn can_start(dir: &Path) -> String {
+    /// What the feed didn't name, in the ZIP by mistake.
+    const WRONG: &str = "0.30.0-kayzel.9";
+    /// A build that doesn't start at all.
+    const BROKEN: &str = "broken";
+
+    /// A helper that puts the update in place and starts its RomP, which is really `new`.
+    fn helper(place: &Path, new: &str) -> std::io::Result<Finished> {
+        finish_as(place, VERSION, |to| {
+            if new == BROKEN {
+                return Err("it stopped before it opened".into());
+            }
+            started_as(place, new).map_err(|e| e.to_string())?;
+            match std::fs::read_to_string(place.join(STAGING).join(OPENED)) {
+                Ok(version) if version == to => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        })
+    }
+
+    /// Someone starts the RomP that is in the folder, whose new one is really `new`.
+    fn start_romp(place: &Path, new: &str) {
+        let me = match can_start(place).as_str() {
+            "old" => VERSION,
+            _ if new == BROKEN => return,
+            _ => new,
+        };
+        match settle_as(place, me) {
+            Start::GiveWay(_) => drop(helper(place, new)),
+            Start::Leave => panic!("nobody else is at it"),
+            Start::Open | Start::Undone(_) => is_open(place, me),
+        }
+    }
+
+    fn is_open(place: &Path, me: &str) {
+        let _ = started_as(place, me);
+        clean(&place.join(STAGING));
+    }
+
+    /// The program in `place`. Windows needs it and the libraries it loads, each whole.
+    fn can_start(place: &Path) -> String {
         let text = |name: &str| {
-            std::fs::read_to_string(dir.join(name)).unwrap_or_else(|e| panic!("no {name}: {e}"))
+            std::fs::read_to_string(place.join(name)).unwrap_or_else(|e| panic!("no {name}: {e}"))
         };
         assert!(["old dll", "new dll"].contains(&text("libstdc++-6.dll").as_str()));
-        text("romp.exe")
+        let program = text("romp.exe");
+        assert!(["old", "new"].contains(&program.as_str()), "{program}");
+        program
+    }
+
+    /// What every kill must leave: a program, and all the old files while it isn't settled.
+    fn assert_safe(place: &Path, before: &[(String, String)]) {
+        let new = can_start(place) == "new";
+        let Some(pending) = read_pending(place) else {
+            return;
+        };
+        if pending.phase == Phase::Ready {
+            assert!(!new);
+            assert_eq!(files(place), before);
+            return;
+        }
+        for file in pending.files.iter().filter(|f| f.name != "LICENSE") {
+            assert!(file.replaced, "{}", file.name);
+        }
+        let old: Vec<_> = before
+            .iter()
+            .filter(|(name, _)| {
+                let top = name.split('/').next().unwrap();
+                pending.files.iter().any(|f| f.name == top)
+            })
+            .cloned()
+            .collect();
+        assert_eq!(files(&place.join(STAGING).join("old")), old);
     }
 
     #[test]
-    fn a_kill_at_any_step_leaves_a_romp_that_starts_and_settles_the_update() {
+    fn two_kills_at_any_step_leave_all_old_or_all_new_files() {
         use crate::swap::fault::{at, Kind::Crash};
         let (old, ..) = prepared();
         let before = files(old.path());
-        let (new, _, pending) = prepared();
-        swap(new.path(), &pending).unwrap();
-        let after = files(new.path());
-        let (mut updating, mut undoing) = (0, 0);
-        loop {
-            let (dir, install, pending) = prepared();
-            let place = dir.path();
-            let (_, killed) = at(updating, Crash, || swap(place, &pending));
-            if can_start(place) == "new" {
-                assert_eq!(files(place), after, "killed at {updating}");
-                if !killed {
-                    break;
+        let (done, ..) = prepared();
+        assert_eq!(helper(done.path(), TO).unwrap(), Finished::Updated);
+        let after = files(done.path());
+        let next: [(&str, fn(&Path, &str)); 3] = [
+            ("a second helper", |place, new| drop(helper(place, new))),
+            ("RomP is started", start_romp),
+            ("RomP was open already", |place, new| {
+                if can_start(place) == "new" && new != BROKEN {
+                    is_open(place, new);
                 }
-                updating += 1;
-                continue;
+            }),
+        ];
+        let mut ends = std::collections::BTreeSet::new();
+        for new in [TO, WRONG, BROKEN] {
+            for (who, next) in next {
+                let mut first = 0;
+                let mut second = 0;
+                loop {
+                    let (dir, ..) = prepared();
+                    let place = dir.path();
+                    let (_, killed) = at(first, Crash, || helper(place, new));
+                    assert_safe(place, &before);
+                    let (_, again) = at(second, Crash, || next(place, new));
+                    let at = format!("{new}, {who}, killed at {first} and {second}");
+                    assert_safe(place, &before);
+                    start_romp(place, new);
+                    start_romp(place, new);
+                    let by_hand = new == BROKEN && can_start(place) == "new";
+                    if by_hand {
+                        assert_safe(place, &before);
+                        repair_by_hand(place);
+                        let now = files(place);
+                        assert!(before.iter().all(|file| now.contains(file)), "{at}");
+                    } else {
+                        let now = files(place);
+                        assert!(now == before || new == TO && now == after, "{at}: {now:?}");
+                        assert_eq!(left_in(&place.join(STAGING)), 1, "{at}: only the lock");
+                    }
+                    ends.insert((new, by_hand, can_start(place)));
+                    second += 1;
+                    if !again {
+                        if !killed {
+                            break;
+                        }
+                        first += 1;
+                        second = 0;
+                    }
+                }
+                assert!(first > 15, "{new}, {who}: {first}");
             }
-            let (_, killed) = at(undoing, Crash, || recover(&install));
-            assert_eq!(can_start(place), "old", "killed at {updating}, {undoing}");
-            if killed {
-                recover(&install);
-                undoing += 1;
-            } else {
-                updating += 1;
-                undoing = 0;
-            }
-            assert_eq!(files(place), before);
-            assert_eq!(recover(&install), None);
         }
-        assert!(updating > 5, "{updating}");
+        let ends: Vec<_> = ends
+            .iter()
+            .map(|(new, by_hand, end)| (*new, *by_hand, end.as_str()))
+            .collect();
+        assert_eq!(
+            ends,
+            [
+                (WRONG, false, "old"),
+                (TO, false, "new"),
+                (TO, false, "old"),
+                (BROKEN, false, "old"),
+                (BROKEN, true, "old"),
+            ]
+        );
+    }
+
+    /// What docs/releasing.md tells people to do.
+    fn repair_by_hand(place: &Path) {
+        fn copy(from: &Path, to: &Path) {
+            for entry in std::fs::read_dir(from).unwrap() {
+                let from = entry.unwrap().path();
+                let to = to.join(name_of(&from));
+                if from.is_dir() {
+                    std::fs::create_dir_all(&to).unwrap();
+                    copy(&from, &to);
+                } else {
+                    std::fs::remove_file(&to).ok();
+                    std::fs::copy(&from, &to).unwrap();
+                }
+            }
+        }
+        copy(&place.join(STAGING).join("old"), place);
+        std::fs::remove_dir_all(place.join(STAGING)).unwrap();
     }
 
     #[test]
-    fn a_move_that_fails_puts_every_file_back() {
+    fn a_change_that_fails_puts_every_file_back() {
         use crate::swap::fault::{at, Kind::Once};
         let (old, ..) = windows();
         let before = files(old.path());
         for step in 0.. {
-            let (dir, _, pending) = prepared();
-            let (done, _) = at(step, Once, || swap(dir.path(), &pending));
-            if done.is_ok() {
-                assert!(step > 5, "{step}");
+            let (dir, ..) = prepared();
+            let place = dir.path();
+            let (done, failed) = at(step, Once, || helper(place, TO));
+            assert_safe(place, &before);
+            if !failed {
+                assert_eq!(done.unwrap(), Finished::Updated);
+                assert!(step > 15, "{step}");
                 break;
             }
-            roll_back(dir.path(), &pending).unwrap();
-            assert_eq!(files(dir.path()), before);
-            assert!(read_pending(dir.path()).is_none());
+            start_romp(place, TO);
+            start_romp(place, TO);
+            assert!(read_pending(place).is_none());
+            if can_start(place) == "old" {
+                assert_eq!(files(place), before, "{step}");
+            }
         }
     }
 
@@ -1098,8 +1415,6 @@ mod tests {
         ];
         for more in odd {
             let (dir, install, downloaded) = windows();
-            std::fs::create_dir_all(dir.path().join("saves/1")).unwrap();
-            std::fs::write(dir.path().join("saves/1/game.srm"), "mine").unwrap();
             let before = files(dir.path());
             let mut all: Vec<(&str, &[u8])> = vec![("romp.exe", b"new"), ("romp-runner.exe", b"")];
             all.extend(more);
@@ -1148,45 +1463,119 @@ mod tests {
         assert!(keeps_data(place, &moves, &place.join("shaders/data")).is_err());
     }
 
-    #[test]
-    fn only_the_new_version_ends_an_update() {
+    /// An update whose files are all in place, and whose helper is gone.
+    fn replaced() -> (tempfile::TempDir, Install) {
         let (dir, install, mut pending) = prepared();
-        let staging = dir.path().join(STAGING);
-        started(&install);
-        assert!(read_pending(dir.path()).is_some(), "this is the old one");
-        pending.from = "0.25.1-kayzel.1".into();
-        pending.to = VERSION.into();
-        write_pending(&staging, &pending).unwrap();
-        assert_eq!(recover(&install), None);
-        let lock = take(&staging).unwrap().unwrap();
-        started(&install);
-        assert!(read_pending(dir.path()).is_some());
-        let opened = std::fs::read_to_string(staging.join(OPENED)).unwrap();
-        assert_eq!(opened, VERSION, "the old one waits to be told");
-        drop(lock);
-        started(&install);
-        assert!(read_pending(dir.path()).is_none());
-        let after = files(dir.path());
-        clean_up(&install);
-        let until = std::time::Instant::now() + Duration::from_secs(10);
-        while left_in(&dir.path().join(STAGING)) > 1 {
-            assert!(std::time::Instant::now() < until);
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(files(dir.path()), after);
+        swap(dir.path(), &mut pending).unwrap();
+        (dir, install)
     }
 
     #[test]
-    fn a_second_window_leaves_an_update_that_is_under_way_alone() {
-        let (dir, install, mut pending) = prepared();
-        assert!(!under_way(&install), "nobody is at it");
-        let _lock = take(&dir.path().join(STAGING)).unwrap().unwrap();
-        assert!(under_way(&install));
-        assert_eq!(recover(&install), None);
-        assert!(read_pending(dir.path()).is_some());
-        pending.from = "0.25.1-kayzel.1".into();
-        write_pending(&dir.path().join(STAGING), &pending).unwrap();
-        assert!(!under_way(&install), "this is the new version");
+    fn only_the_version_the_update_named_ends_it() {
+        let (dir, _) = replaced();
+        let place = dir.path();
+        for other in [VERSION, WRONG] {
+            started_as(place, other).unwrap();
+            assert!(!clean(&place.join(STAGING)));
+            assert!(read_pending(place).is_some(), "{other}");
+        }
+        assert_eq!(settle_as(place, TO), Start::Open);
+        assert!(!clean(&place.join(STAGING)), "its window isn't open yet");
+        started_as(place, TO).unwrap();
+        assert!(read_pending(place).is_none());
+        assert!(clean(&place.join(STAGING)));
+        assert_eq!(left_in(&place.join(STAGING)), 1, "only the lock");
+        assert_eq!(can_start(place), "new");
+    }
+
+    #[test]
+    fn a_wrong_version_gives_way_to_the_old_one() {
+        let (old, ..) = windows();
+        let (dir, _) = replaced();
+        let place = dir.path();
+        assert_eq!(settle_as(place, WRONG), Start::GiveWay(TO.into()));
+        assert_eq!(helper(place, WRONG).unwrap(), Finished::Undone(TO.into()));
+        assert_eq!(files(place), files(old.path()));
+        assert_eq!(settle_as(place, VERSION), Start::Open);
+    }
+
+    #[test]
+    fn a_second_helper_leaves_the_backup_of_the_first_one() {
+        use crate::swap::fault::{at, Kind::Crash};
+        let (old, ..) = windows();
+        let old = files(old.path());
+        let halfway = (0..50).find_map(|step| {
+            let (dir, ..) = prepared();
+            let _ = at(step, Crash, || helper(dir.path(), TO));
+            let runner = std::fs::read_to_string(dir.path().join("romp-runner.exe")).unwrap();
+            (runner == "new runner").then_some(dir)
+        });
+        let dir = halfway.unwrap();
+        let place = dir.path();
+        assert_eq!(can_start(place), "old");
+        assert_eq!(helper(place, BROKEN).unwrap(), Finished::Undone(TO.into()));
+        assert_eq!(files(place), old);
+    }
+
+    #[test]
+    fn a_romp_that_starts_leaves_an_update_that_is_under_way_alone() {
+        let (dir, _, _) = prepared();
+        let place = dir.path();
+        let _lock = take(&place.join(STAGING)).unwrap().unwrap();
+        assert_eq!(settle_as(place, VERSION), Start::Leave);
+        assert_eq!(settle_as(place, TO), Start::Open);
+        assert_eq!(settle_as(place, WRONG), Start::Open);
+        started_as(place, WRONG).unwrap();
+        let opened = std::fs::read_to_string(place.join(STAGING).join(OPENED)).unwrap();
+        assert_eq!(opened, WRONG, "the helper waits to be told");
+        assert_eq!(read_pending(place).unwrap().phase, Phase::Ready);
+    }
+
+    #[test]
+    fn no_update_where_the_data_and_the_update_folder_are_inside_one_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().join("RomP");
+        std::fs::create_dir(&place).unwrap();
+        let staging = place.join(STAGING);
+        assert!(can_update(&place, &dir.path().join("data")));
+        assert!(can_update(&place, &place.join("data")));
+        for data in [
+            dir.path(),
+            &place,
+            &staging,
+            &staging.join("data"),
+            &staging.join("old/data"),
+        ] {
+            assert!(!can_update(&place, data), "{}", data.display());
+        }
+        std::fs::create_dir(&staging).unwrap();
+        assert!(!can_update(&place, &staging.join("data")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_do_not_hide_that_the_data_is_in_the_update_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().join("RomP");
+        let staging = place.join(STAGING);
+        std::fs::create_dir_all(staging.join("mine")).unwrap();
+        let link = |to: &Path, name: &str| {
+            let link = dir.path().join(name);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            link
+        };
+        let data = link(&staging.join("mine"), "data");
+        assert!(!can_update(&place, &data));
+        assert!(!can_update(&place, &data.join("not there yet")));
+        let linked = link(&place, "linked");
+        assert!(!can_update(&linked, &place));
+        assert!(can_update(&linked, &place.join("data")));
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::remove_dir_all(&staging).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &staging).unwrap();
+        assert!(!can_update(&place, &elsewhere.join("data")));
+        assert!(!can_update(&place, dir.path()));
     }
 
     /// An AppImage whose old version is `old`, with an update ready that runs `new`. Both are
@@ -1286,12 +1675,30 @@ mod tests {
         let (dir, update) = updated("old", "new");
         let file = dir.path().join("RomP.AppImage");
         assert_eq!(update.program, file);
-        swap(dir.path(), &read_pending(dir.path()).unwrap()).unwrap();
+        let mut pending = read_pending(dir.path()).unwrap();
+        swap(dir.path(), &mut pending).unwrap();
         assert!(std::fs::read_to_string(&file).unwrap().ends_with("new\n"));
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o111, 0o111);
-        let install = Install::AppImage { file: file.clone() };
-        assert_eq!(recover(&install).as_deref(), Some(TO));
-        assert!(std::fs::read_to_string(&file).unwrap().ends_with("old\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wrong_appimage_that_starts_by_itself_puts_the_old_one_back_and_starts_it() {
+        let (dir, _) = updated("echo \"old $*\" > \"$here/ran\"", "echo new");
+        let place = dir.path();
+        swap(place, &mut read_pending(place).unwrap()).unwrap();
+        let file = place.join("RomP.AppImage");
+        assert_eq!(settle_as(place, WRONG), Start::GiveWay(TO.into()));
+        // This test is a version the update knows nothing of, as the wrong one is.
+        let mut pending = read_pending(place).unwrap();
+        pending.from = "0.25.1-kayzel.1".into();
+        write_pending(&place.join(STAGING), &pending).unwrap();
+        give_way(&Install::AppImage { file }).unwrap();
+        assert_eq!(
+            wait_for(&place.join("ran")),
+            format!("old --update-failed {TO}\n")
+        );
+        assert!(read_pending(place).is_none());
     }
 }

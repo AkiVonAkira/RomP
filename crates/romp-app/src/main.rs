@@ -74,6 +74,7 @@ mod whats_new;
 mod xemu;
 
 use clap::Parser;
+use self_update::Start;
 use std::path::PathBuf;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -147,9 +148,25 @@ fn main() -> anyhow::Result<()> {
     if let Some(program) = args.finish_update {
         return Ok(self_update::finish(&program)?);
     }
-    if self_update::here().is_some_and(|install| self_update::under_way(&install)) {
-        tracing::info!("an update is being put in place; its RomP opens next");
-        return Ok(());
+    let mut undone = args.update_failed;
+    let install = self_update::here().filter(|_| undone.is_none());
+    if let Some(install) = install {
+        match self_update::settle(&install) {
+            Start::Open => {}
+            Start::Undone(version) => undone = Some(version),
+            Start::Leave => {
+                tracing::info!("an update is being put in place; its RomP opens next");
+                return Ok(());
+            }
+            Start::GiveWay(version) => {
+                tracing::warn!("the update to RomP {version} is undone first");
+                match self_update::give_way(&install) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => tracing::error!("undoing it: {e}"),
+                }
+                undone = Some(version);
+            }
+        }
     }
     slint::BackendSelector::new()
         .with_winit_custom_application_handler(mouse::RawMouse)
@@ -158,7 +175,7 @@ fn main() -> anyhow::Result<()> {
         (Some(core), Some(rom)) => play::run(core, rom, args.jit, args.vulkan, args.smoke),
         _ => {
             // Started only now, with this RomP's window, store and background work all gone.
-            if let Some(update) = app::run(args.update_failed)? {
+            if let Some(update) = app::run(undone)? {
                 if let Err(e) = self_update::hand_over(update) {
                     tracing::error!("putting RomP back after an update: {e}");
                 }
