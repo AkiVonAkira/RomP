@@ -198,7 +198,14 @@ fn main() -> anyhow::Result<()> {
     } else {
         match instance::claim(&paths::data_dir(), game) {
             Ok(instance::Launch::First(instance)) => Some(Ok(instance)),
-            Ok(instance::Launch::HandedOver) => return Ok(()),
+            Ok(instance::Launch::HandedOver) => {
+                // The helper of an update may have started this one, and undoes the update if
+                // it ends before the RomP it handed over to has opened.
+                if updating {
+                    self_update::handed_over();
+                }
+                return Ok(());
+            }
             Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
                 return Err(anyhow::anyhow!(
                     "RomP is already open but isn't answering: {e}"

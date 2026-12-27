@@ -164,6 +164,32 @@ pub fn under_way() -> bool {
     this_install().is_some_and(|install| read_pending(install.place()).is_some())
 }
 
+/// How long a RomP that handed over to another one during an update waits for that one to open.
+const HANDED_OVER_FOR: Duration = Duration::from_secs(120);
+
+/// Waits, in a RomP that handed over to another one while an update is under way, until that one
+/// has said it opened or the update has ended. The helper that started this RomP waits for it, and
+/// would undo the update if it ended first.
+pub fn handed_over() {
+    if let Some(install) = this_install() {
+        if !wait_for_opened(install.place(), HANDED_OVER_FOR) {
+            tracing::warn!("the RomP this one handed over to didn't say it opened");
+        }
+    }
+}
+
+fn wait_for_opened(place: &Path, patience: Duration) -> bool {
+    let until = std::time::Instant::now() + patience;
+    let opened = place.join(STAGING).join(OPENED);
+    while read_pending(place).is_some() && !opened.exists() {
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
 fn is_apart(place: &Path, data: &Path) -> bool {
     let staging = place.join(STAGING);
     if !are_apart(&staging, data) {
@@ -1817,6 +1843,27 @@ mod tests {
         let opened = std::fs::read_to_string(place.join(STAGING).join(OPENED)).unwrap();
         assert_eq!(opened, WRONG, "the helper waits to be told");
         assert_eq!(read_pending(place).unwrap().phase, Phase::Ready);
+    }
+
+    #[test]
+    fn a_romp_that_handed_over_during_an_update_waits_until_the_other_one_opened() {
+        let (dir, _, _) = prepared();
+        let place = dir.path().to_path_buf();
+        let _helper = take(&place.join(STAGING)).unwrap().unwrap();
+        assert!(!wait_for_opened(&place, Duration::from_millis(200)));
+        let other = {
+            let place = place.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                started_as(&place, TO).unwrap();
+            })
+        };
+        let begun = std::time::Instant::now();
+        assert!(wait_for_opened(&place, Duration::from_secs(10)));
+        assert!(begun.elapsed() >= Duration::from_millis(300));
+        other.join().unwrap();
+        let none = tempfile::tempdir().unwrap();
+        assert!(wait_for_opened(none.path(), Duration::ZERO));
     }
 
     #[test]
