@@ -62,6 +62,8 @@ struct Moved {
     new: PathBuf,
     /// Whether something by this name was there before.
     replaced: bool,
+    /// The SHA-256 of the new one, as `sum` takes it.
+    sha256: String,
 }
 
 /// An update that goes in place of `program` once this RomP has quit.
@@ -313,12 +315,16 @@ pub fn prepare(install: &Install, downloaded: &Path, to: &str) -> Result<Ready, 
     keeps_data(place, &moves, &crate::paths::data_dir())?;
     let files = moves
         .iter()
-        .map(|(new, name)| Moved {
-            name: name.clone(),
-            new: new.strip_prefix(staging).unwrap_or(new).to_path_buf(),
-            replaced: false,
+        .map(|(new, name)| {
+            Ok(Moved {
+                name: name.clone(),
+                new: new.strip_prefix(staging).unwrap_or(new).to_path_buf(),
+                replaced: false,
+                sha256: sum(new)?,
+            })
         })
-        .collect();
+        .collect::<std::io::Result<_>>()
+        .map_err(|e| e.to_string())?;
     let pending = Pending {
         from: VERSION.into(),
         to: to.into(),
@@ -412,17 +418,54 @@ fn swap(place: &Path, pending: &mut Pending) -> std::io::Result<()> {
     }
     for file in &pending.files {
         let new = staging.join(&file.new);
-        // It is in place already: moving it was one step.
-        if !exists(&new) {
-            continue;
-        }
         let target = place.join(&file.name);
-        if target.is_dir() {
-            put_away(&staging, &target)?;
+        // One that isn't there was moved by an earlier helper, or taken by a virus scanner.
+        if exists(&new) {
+            if target.is_dir() {
+                put_away(&staging, &target)?;
+            }
+            rename(&new, &target)?;
         }
-        rename(&new, &target)?;
+        if sum(&target)? != file.sha256 {
+            let problem = format!("{} is not the one of the update", file.name);
+            return Err(std::io::Error::other(problem));
+        }
     }
     Ok(())
+}
+
+/// The SHA-256 of a file, or of the names in a folder and what each of them holds.
+fn sum(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut hasher = Sha256::new();
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_dir() {
+        let entries = std::fs::read_dir(path)?;
+        let mut paths = entries
+            .map(|entry| Ok(entry?.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        for path in paths {
+            hasher.update(format!("{}\n{}\n", name_of(&path), sum(&path)?));
+        }
+    } else if kind.is_symlink() {
+        hasher.update(std::fs::read_link(path)?.as_os_str().as_encoded_bytes());
+    } else {
+        let mut file = std::fs::File::open(path)?;
+        let mut bytes = vec![0; 1 << 16];
+        loop {
+            match file.read(&mut bytes)? {
+                0 => break,
+                n => hasher.update(&bytes[..n]),
+            }
+        }
+    }
+    Ok(hex(hasher))
+}
+
+fn hex(hasher: Sha256) -> String {
+    let bytes = hasher.finalize();
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Moves something that is in `old`, or only in the update, out of the way.
@@ -548,6 +591,8 @@ pub enum Start {
     Leave,
     /// The update to this version has to be undone while this RomP doesn't run.
     GiveWay(String),
+    /// The update has to be undone, and that can't even begin.
+    Stuck,
 }
 
 /// Settles an update that was cut short, unless someone is still at it.
@@ -572,7 +617,8 @@ fn settle_as(place: &Path, me: &str) -> Start {
         };
     }
     // Read again now that nobody else can change it.
-    let Some(mut pending) = read_pending(place).filter(|p| p.to != me) else {
+    let Some(mut pending) = read_pending(place).filter(|p| p.to != me || p.phase == Phase::Undoing)
+    else {
         return Start::Open;
     };
     let to = pending.to.clone();
@@ -580,12 +626,42 @@ fn settle_as(place: &Path, me: &str) -> Start {
         Phase::Ready => (true, undo(place, &mut pending)),
         _ => (false, start_undoing(&staging, &mut pending)),
     };
-    match done {
-        Ok(()) if !untouched => return Start::GiveWay(to),
-        Ok(()) => {}
-        Err(e) => tracing::error!("undoing the update to RomP {to}: {e}"),
+    if let Err(e) = &done {
+        tracing::error!("undoing the update to RomP {to}: {e}");
     }
-    Start::Undone(to)
+    match done {
+        _ if untouched => Start::Undone(to),
+        Ok(()) => Start::GiveWay(to),
+        Err(_) => Start::Stuck,
+    }
+}
+
+/// Says how to put the old files back by hand, as docs/releasing.md does, when an update that has
+/// to be undone isn't.
+pub fn say_stuck(place: &Path) {
+    let Some(text) = by_hand(place) else {
+        return;
+    };
+    tracing::error!("{text}");
+    #[cfg(not(test))]
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("RomP")
+        .set_description(text)
+        .show();
+}
+
+fn by_hand(place: &Path) -> Option<String> {
+    read_pending(place).filter(|p| p.phase != Phase::Ready)?;
+    let staging = place.join(STAGING);
+    Some(tr::tr!(
+        "RomP could not undo an update that didn't work. Start RomP to try again. If you see this \
+         again, close every RomP, copy everything in {0} into {1} and replace the files there, \
+         then delete {2}.",
+        staging.join("old").display(),
+        place.display(),
+        staging.display()
+    ))
 }
 
 /// Says that this RomP has had its window open, and which version it is, to the one that waits for
@@ -606,7 +682,7 @@ fn started_as(place: &Path, me: &str) -> std::io::Result<()> {
         crate::swap::write(&part, me.as_bytes())?;
         return rename(&part, &staging.join(OPENED));
     };
-    if pending.to == me {
+    if pending.to == me && pending.phase != Phase::Undoing {
         crate::swap::remove(&staging.join(PENDING))?;
     }
     Ok(())
@@ -683,7 +759,8 @@ pub fn hand_over(update: Ready) -> std::io::Result<()> {
     finish(&update.program)
 }
 
-/// Undoes an update that `settle` found, and starts the old RomP. This one has to end then.
+/// Undoes an update that `settle` found, and starts the old RomP. This one has to end, whether
+/// that worked or not.
 pub fn give_way(install: &Install) -> std::io::Result<()> {
     let program = match install {
         Install::MacApp { app } => app.clone(),
@@ -691,7 +768,7 @@ pub fn give_way(install: &Install) -> std::io::Result<()> {
         Install::AppImage { file } => file.clone(),
     };
     if cfg!(windows) {
-        return start_helper(&program);
+        return start_helper(&program).inspect_err(|_| say_stuck(install.place()));
     }
     finish(&program)
 }
@@ -734,10 +811,8 @@ pub fn finish(program: &Path) -> std::io::Result<()> {
     let place = program.parent().unwrap_or(program);
     let staging = place.join(STAGING);
     let open = |to: &str| open_updated(program, &staging, to);
-    match finish_as(place, VERSION, open)? {
+    match finish_as(place, VERSION, open).inspect_err(|_| say_stuck(place))? {
         Finished::Updated => Ok(()),
-        // A RomP started this way opens whatever it finds, so one that can't be undone isn't
-        // tried over and over.
         Finished::Undone(to) => start(program, Some(&to)).map(drop),
         // Another window can have undone it in between.
         Finished::Nothing => start(program, None).map(drop),
@@ -774,15 +849,16 @@ fn finish_as(
             .and_then(|()| open(&pending.to));
         match updated {
             Ok(()) => {
-                crate::swap::remove(&staging.join(PENDING))?;
+                // The new RomP ends the update itself the next time it opens.
+                if let Err(e) = crate::swap::remove(&staging.join(PENDING)) {
+                    tracing::warn!("finishing the update: {e}");
+                }
                 return Ok(Finished::Updated);
             }
             Err(e) => tracing::error!("updating to RomP {}: {e}", pending.to),
         }
     }
-    if let Err(e) = undo(place, &mut pending) {
-        tracing::error!("undoing the update to RomP {}: {e}", pending.to);
-    }
+    undo(place, &mut pending)?;
     Ok(Finished::Undone(pending.to))
 }
 
@@ -848,11 +924,7 @@ async fn fetch(release: &Release, path: &Path, progress: impl Fn(f32)) -> Result
         return Err(tr::tr!("The download was not complete"));
     }
     out.sync_all().map_err(|e| e.to_string())?;
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(hex(hasher))
 }
 
 #[cfg(test)]
@@ -1229,6 +1301,7 @@ mod tests {
         match settle_as(place, me) {
             Start::GiveWay(_) => drop(helper(place, new)),
             Start::Leave => panic!("nobody else is at it"),
+            Start::Stuck => {}
             Start::Open | Start::Undone(_) => is_open(place, me),
         }
     }
@@ -1523,6 +1596,52 @@ mod tests {
         assert_eq!(can_start(place), "old");
         assert_eq!(helper(place, BROKEN).unwrap(), Finished::Undone(TO.into()));
         assert_eq!(files(place), old);
+    }
+
+    #[test]
+    fn a_staged_file_that_goes_missing_undoes_the_update() {
+        use crate::swap::fault::{at, Kind::Crash};
+        let (old, ..) = windows();
+        for gone in ["romp-runner.exe", "shaders/b", "romp.exe"] {
+            let kept = (0..200).find_map(|step| {
+                let (dir, _, mut pending) = prepared();
+                let _ = at(step, Crash, || swap(dir.path(), &mut pending));
+                let phase = read_pending(dir.path()).unwrap().phase;
+                (phase == Phase::Kept).then_some(dir)
+            });
+            let dir = kept.unwrap();
+            let place = dir.path();
+            assert_eq!(files(place), files(old.path()), "nothing is replaced yet");
+            let top = only_entry(&place.join(STAGING).join("new"), |_| true).unwrap();
+            std::fs::remove_file(top.join(gone)).unwrap();
+            assert_eq!(helper(place, TO).unwrap(), Finished::Undone(TO.into()));
+            assert_eq!(files(place), files(old.path()), "{gone}");
+        }
+    }
+
+    #[test]
+    fn an_undo_that_cannot_finish_is_tried_again_and_says_where_the_old_files_are() {
+        let (old, ..) = windows();
+        let (dir, _) = replaced();
+        let place = dir.path();
+        let in_the_way = place.join(STAGING).join("back");
+        std::fs::write(&in_the_way, "").unwrap();
+        assert!(helper(place, WRONG).is_err());
+        for version in [WRONG, VERSION, TO] {
+            assert_eq!(read_pending(place).unwrap().phase, Phase::Undoing);
+            started_as(place, version).unwrap();
+            assert!(!clean(&place.join(STAGING)));
+            assert_eq!(settle_as(place, version), Start::GiveWay(TO.into()));
+            assert!(helper(place, WRONG).is_err());
+            let text = by_hand(place).unwrap();
+            let kept = place.join(STAGING).join("old");
+            assert!(text.contains(&kept.display().to_string()), "{text}");
+            assert!(kept.join("romp.exe").is_file());
+        }
+        std::fs::remove_file(in_the_way).unwrap();
+        assert_eq!(helper(place, WRONG).unwrap(), Finished::Undone(TO.into()));
+        assert_eq!(files(place), files(old.path()));
+        assert_eq!(by_hand(place), None);
     }
 
     #[test]

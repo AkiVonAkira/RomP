@@ -9,7 +9,7 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 ### Added
 
 - **Check now**, under **Check for updates** in General settings, asks for a newer RomP straight away and says what it found.
-- If an update doesn't work or the newer RomP doesn't open, the one you had is put back and started, and tells you so.
+- If an update doesn't work or the newer RomP doesn't open, the one you had is put back and started, and tells you so. If it can't be put back, RomP says where its files are.
 - If RomP can't tell whether a native port has closed, it says so and leaves the save alone until you restart RomP, instead of syncing it too early.
 
 ### Changed

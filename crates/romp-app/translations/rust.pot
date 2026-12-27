@@ -2578,6 +2578,10 @@ msgid "RomP's data is in a folder this update would replace. Move it first"
 msgstr ""
 
 #: crates/romp-app/src/self_update.rs
+msgid "RomP could not undo an update that didn't work. Start RomP to try again. If you see this again, close every RomP, copy everything in {0} into {1} and replace the files there, then delete {2}."
+msgstr ""
+
+#: crates/romp-app/src/self_update.rs
 msgid "The update isn't signed by RomP's developer"
 msgstr ""
 

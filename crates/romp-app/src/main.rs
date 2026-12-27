@@ -149,8 +149,7 @@ fn main() -> anyhow::Result<()> {
         return Ok(self_update::finish(&program)?);
     }
     let mut undone = args.update_failed;
-    let install = self_update::here().filter(|_| undone.is_none());
-    if let Some(install) = install {
+    if let Some(install) = self_update::here() {
         match self_update::settle(&install) {
             Start::Open => {}
             Start::Undone(version) => undone = Some(version),
@@ -160,11 +159,11 @@ fn main() -> anyhow::Result<()> {
             }
             Start::GiveWay(version) => {
                 tracing::warn!("the update to RomP {version} is undone first");
-                match self_update::give_way(&install) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => tracing::error!("undoing it: {e}"),
-                }
-                undone = Some(version);
+                return Ok(self_update::give_way(&install)?);
+            }
+            Start::Stuck => {
+                self_update::say_stuck(install.place());
+                return Ok(());
             }
         }
     }

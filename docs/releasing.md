@@ -38,16 +38,18 @@ The first release also needs the app on the release server: name `RomP`, slug `r
 
 ## What happens on the computer
 
-RomP downloads into `.romp-update` in its own folder, checks and unpacks the ZIP there, and quits. A copy of it in `.romp-update/helper` first puts every old file in `.romp-update/old` and notes in `.romp-update/pending.json` that they are all there. Nothing changes that folder afterwards. Only then does it replace the files, `romp.exe` last. Each file is replaced in one step, so `romp.exe` and the libraries it loads are there at any moment.
+RomP downloads into `.romp-update` in its own folder, checks and unpacks the ZIP there, and quits. A copy of it in `.romp-update/helper` first puts every old file in `.romp-update/old` and notes in `.romp-update/pending.json` that they are all there. Nothing changes that folder afterwards. Only then does it replace the files, `romp.exe` last. Each file is replaced in one step, so `romp.exe` and the libraries it loads are there at any moment. After each one, the copy checks that the file in place has the SHA-256 the update had when it was unpacked. If a virus scanner took one away, the update is undone.
 
 The copy starts the new RomP and waits until its window has been open for two seconds and it has said which version it is. If it stops before that, or is another version than the feed said, the old files go back and the old RomP starts again.
 
 If the copy itself is stopped, by a power cut or the task manager, the next RomP that starts reads how far it came:
 
 - The version the feed named, once its window has been open for two seconds, ends the update. Only then do the old files go.
-- Any other version, the old one or a wrong one, starts a copy of the old RomP that puts the old files back.
+- Any other version, the old one or a wrong one, starts a copy of the old RomP that puts the old files back. So does the version the feed named, once an undo has begun.
 
-One case needs a person: the copy was stopped after `romp.exe` was replaced, and the new `romp.exe` does not start at all. It can't repair itself. Put the old files back by hand:
+If the old files can't be put back, for example because the disk is full, no RomP opens. A message says where the old files are, and each start tries again.
+
+Two cases need a person: that message keeps coming back, or the copy was stopped after `romp.exe` was replaced and the new `romp.exe` does not start at all. Put the old files back by hand:
 
 1. Close every RomP window, and end any `romp.exe` in the task manager.
 2. Open the folder RomP is in, then `.romp-update`, then `old`.
