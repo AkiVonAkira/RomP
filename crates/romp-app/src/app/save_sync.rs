@@ -819,26 +819,17 @@ impl Controller {
             self.close_dialog();
         }
         if self.pending_launch.borrow_mut().take().is_some() {
-            self.preparing.set(false);
-            self.show_update();
+            self.finish_preparing();
         }
         if let Some(ui) = self.ui() {
             ui.set_save_conflict(false);
         }
     }
 
-    pub(super) fn on_game_page(&self, id: i64) -> bool {
-        self.current_game_id() == Some(id)
-            && self
-                .ui()
-                .is_some_and(|ui| ui.get_screen() == super::SCREEN_GAME)
-    }
-
     pub(super) fn show_conflict(&self, pending: PendingLaunch) {
         let id = pending.launch.detail.id;
-        if !self.on_game_page(id) {
-            self.preparing.set(false);
-            self.show_update();
+        if self.visible_game_id() != Some(id) {
+            self.finish_preparing();
             return self.game_status(id, conflict_notice());
         }
         self.game_status(id, String::new());
@@ -885,20 +876,18 @@ impl Controller {
             Start::Outside(start) => start.saves.clone(),
         };
         let (Some(game), Some(client), Some(device)) = (
-            game.filter(|_| self.on_game_page(id)),
+            game.filter(|_| self.visible_game_id() == Some(id)),
             self.client.borrow().clone(),
             self.sync_device(),
         ) else {
-            self.preparing.set(false);
-            self.show_update();
+            self.finish_preparing();
             return;
         };
         if self.syncs.borrow().syncing(id)
             || self.running.borrow().is_some()
             || self.update_working.get()
         {
-            self.preparing.set(false);
-            self.show_update();
+            self.finish_preparing();
             return self.game_status(id, conflict_notice());
         }
         self.preparing.set(true);
@@ -990,7 +979,7 @@ impl Controller {
             // Neither save replaced the other and trying again would end the same, so the way on
             // is to play with the one here.
             Err(e @ (Error::Refused(_) | Error::Decode(_) | Error::Status(404)))
-                if self.on_game_page(id) =>
+                if self.visible_game_id() == Some(id) =>
             {
                 return self.open_dialog(super::collections::DialogAction::PlayUnsynced(
                     Box::new(pending.launch),
@@ -1006,17 +995,15 @@ impl Controller {
                         conflict,
                     });
                 }
-                if self.on_game_page(id) {
+                if self.visible_game_id() == Some(id) {
                     return self.begin(pending.launch, note);
                 }
                 self.game_status(id, note.unwrap_or_default());
-                self.preparing.set(false);
-                return self.show_update();
+                return self.finish_preparing();
             }
         };
-        self.preparing.set(false);
-        self.show_update();
-        if self.on_game_page(id) {
+        self.finish_preparing();
+        if self.visible_game_id() == Some(id) {
             self.show_conflict(pending);
         }
         self.game_status(id, message);

@@ -1,0 +1,54 @@
+name: Documentation
+
+on:
+  workflow_call:
+    inputs:
+      upload:
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: docs/site
+    env:
+      ASTRO_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm test
+      - name: List published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' > "$RUNNER_TEMP/releases"
+      - name: Build and check every guide
+        run: |
+          export ROMP_DOCS_TAGS
+          ROMP_DOCS_TAGS=$(cat "$RUNNER_TEMP/releases")
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            if git cat-file -e refs/tags/nightly:docs/site/src/versions.mjs 2>/dev/null; then
+              export ROMP_DOCS_NIGHTLY=tag
+            fi
+            npm run pages -- "${GITHUB_REF_NAME#v}"
+          else
+            npm run pages
+          fi
+      - uses: actions/upload-pages-artifact@v5.0.1
+        if: inputs.upload
+        with:
+          path: docs/site/pages/RomP

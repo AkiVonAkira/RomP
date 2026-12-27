@@ -327,9 +327,10 @@ fn run(args: &Args, frontend: &mut Frontend, link: &Link) -> anyhow::Result<()> 
     let mut achievements: Option<Achievements> = None;
 
     let mut saves = StateManager::new(&args.save_dir, &args.states_dir);
+    let layout = state::SramLayout::for_game(&sys.library_name, &rom.effective_path);
     saves
-        .load_initial_sram(&mut core, frontend)
-        .context("reading the save")?;
+        .load_initial_sram(&mut core, frontend, layout)
+        .context("Could not read the in-game save")?;
     // Some cores initialise lazily on the first run, and some boot on a thread of their own
     // and refuse a state until they have, so loading is retried for a while.
     let mut rumbled = false;

@@ -2,7 +2,7 @@
 
 This is [RompEmu/RomP](https://github.com/RompEmu/RomP) with the changes below; `main` here carries them, and upstream is `RompEmu/RomP` `main`.
 
-This file is for whoever merges upstream into the fork. The last upstream commit in it is `9daa72a`.
+This file is for whoever merges upstream into the fork. The last upstream commit in it is `5fbaab1`.
 
 ## What must survive a merge
 
@@ -28,7 +28,7 @@ Paths without a folder are in `crates/romp-app/src/`. Each row names the tests t
 | **Global save lock.** One RomP at a time changes a save folder, across windows and processes. A child process that inherited the file does not keep the lock. | `accounts.rs`: `lock` (`.romp-lock`), called from `saves.rs` and `saves/port.rs` | `a_child_with_the_same_file_handle_does_not_keep_the_lock`, `port_outlives_romp_keeps_lock_and_recovers_save` |
 | **Folder saves cut short.** A save folder an emulator did not finish replaces neither the last whole save nor the synced one. | `title_saves.rs`, `saves.rs`: `keep_cut_short` | `a_save_folder_cut_short_replaces_neither_the_last_whole_save_nor_what_was_synced`, `a_save_with_a_file_that_cannot_go_in_a_zip_is_refused_whole` |
 | **Files of one name.** Two versions of a game keep separate saves when only their folder or letter case differs. | `saves.rs`: `file_variant` | `files_of_one_name_in_different_folders_keep_saves_of_their_own`, `files_named_alike_but_for_letter_case_keep_saves_of_their_own`, `regression_no_shared_fallback_on_disk_full` |
-| **Short saves.** A save of a size the core does not expect is backed up before the first write over it, and the game's page says so. | `crates/romp-runner/src/state.rs`: `load_sram`, `load_late_sram`, `back_up`, `save_not_read` | `a_save_of_another_size_is_backed_up_before_the_first_write_over_it`, `save_memory_that_appears_late_gets_the_save_and_never_replaces_it`, `a_save_that_cannot_be_read_late_stays_until_it_is_backed_up`, `save_memory_written_beside_the_game_is_what_is_saved` |
+| **Short saves.** A save of a size the core does not expect is backed up before the first write over it, and the game's page says so. Upstream's `SramLayout` decides which sizes are expected. Save memory that appears after the start gets the save then. | `crates/romp-runner/src/state.rs`: `load_sram`, `load_late_sram`, `memory_appeared`, `back_up`, `save_not_read`, `start_writing`; `SramLayout` and `Sram` from upstream | `a_save_of_another_size_is_backed_up_before_the_first_write_over_it`, `incompatible_saves_are_left_untouched_until_they_are_backed_up`, `save_memory_that_appears_late_gets_the_save_and_never_replaces_it`, `late_save_memory_loads_the_sizes_its_layout_knows`, `a_save_that_cannot_be_read_late_stays_until_it_is_backed_up`, `save_memory_written_beside_the_game_is_what_is_saved`, `a_short_save_is_written_by_the_writer_thread_at_its_own_size` |
 
 ### Games, ports and the server
 
@@ -59,14 +59,15 @@ Limit: on Linux and macOS a port's process tree is its process group. A child th
 
 ## Where upstream changed the same rule
 
-Checked against upstream up to `5fbaab1`.
+Merged up to `5fbaab1`. Keep these choices when the same code changes again.
 
 | Upstream | Which wins |
 | --- | --- |
-| `22d0e6b`, `5fbaab1`: `SramLayout` knows the GBA sizes, short Genesis Plus GX saves and empty PicoDrive saves | **Upstream** decides which sizes load and which bytes are written, because it knows the cores' real layouts and ours only compares lengths. Keep its tests. Its files must still be written by our `save_file::write` on the writer thread, or a crash can leave half a save. |
-| `3022c25`: a save of any other size stops the game from starting | **Ours.** The game starts, the save is backed up before the first write over it, and the page says so. Nothing is lost and the player is not locked out. A save that cannot be read at all stops the start in both. |
-| `3022c25`: when save memory appears after the start and there is a save already, it is neither loaded nor written | **Ours.** The save is loaded when the memory appears and written after that. Upstream's way loses what was played. |
-| `3339619`, `16cdaab`: a second RomP hands its game to the first and exits | **Both.** In `main.rs`, drop the instance guard before `self_update::hand_over`, and handle `finish_update` and `self_update::settle` before claiming it. The old process, or its copy on Windows, waits there for the new one, so a guard it still holds makes the new one exit and the update is undone. `Args` needs upstream's link and our `update_failed`. Quitting must still wait as `may_quit` says. |
+| `22d0e6b`, `5fbaab1`: `SramLayout` knows the GBA sizes, short Genesis Plus GX saves and empty PicoDrive saves | **Upstream** decides which sizes load and which bytes are written, because it knows the cores' real layouts and ours only compares lengths. Keep its tests. Its files must still be written by our `save_file::write` on the writer thread, or a crash can leave half a save. Upstream's `only_known_gba_sizes_can_load_into_a_larger_region` checks here that such a save stays out of the game, by the next row. |
+| `3022c25`: a save of any other size stops the game from starting | **Ours.** The game starts, the save is backed up before the first write over it, and the page says so. Nothing is lost and the player is not locked out. A save that cannot be read at all stops the start in both. Upstream's `incompatible_saves_are_left_untouched` is `incompatible_saves_are_left_untouched_until_they_are_backed_up` here. |
+| `3022c25`: when save memory appears after the start and there is a save already, it is neither loaded nor written | **Ours.** The save is loaded when the memory appears and written after that. Upstream's way loses what was played. Upstream's `late_save_ram_can_create_a_save_but_cannot_replace_one_it_never_loaded` is `late_save_memory_can_create_a_save_and_gets_the_one_that_is_there` here. |
+| `3339619`, `16cdaab`: a second RomP hands its game to the first and exits | **Both.** In `main.rs`, the instance guard is dropped before `self_update::hand_over`, and `finish_update` and `self_update::settle` run before `instance::claim`. The old process, or its copy on Windows, waits there for the new one, so a guard it still held would make the new one exit and the update would be undone. The log opens after the claim, so a second RomP doesn't move an open one's log aside, except while `self_update::under_way` says an update is under way. `Args` has upstream's `link` and our `update_failed` and `finish_update`. Quitting still waits as `may_quit` says. |
+| `16cdaab`, `e783f23`: a game's page must still be showing before a save question or a start goes on | **Upstream.** Our `on_game_page` is gone for its `visible_game_id`, and every path that ends preparing calls `finish_preparing`. Our status lines stay: a sync that failed says so on the game's page. |
 | Anything in `updates.rs`, `self_update.rs` or the update messages | **Ours.** Upstream's would replace this fork with the original. |
 | `version` in `Cargo.toml` | **Ours**, by the rule under Release. Take upstream's part of the number. |
 

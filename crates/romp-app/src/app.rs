@@ -5,6 +5,7 @@ mod collections;
 mod game;
 mod history;
 mod installs;
+mod links;
 mod navigation;
 mod notifications;
 mod outside;
@@ -243,6 +244,7 @@ struct Controller {
     pad_hints: RefCell<Vec<navigation::Hint>>,
     nav_timer: RefCell<Option<Timer>>,
     restore_view: RefCell<Option<LastView>>,
+    linked_game: Cell<Option<links::LinkedGame>>,
     pending_top: Cell<Option<(i64, Instant)>>,
     update_dismissed: Cell<bool>,
     /// Whether someone pressed Check now, which shows an update even with the daily check off.
@@ -287,8 +289,13 @@ fn open_store() -> rusqlite::Result<Store> {
 const OPEN_FOR: Duration = Duration::from_secs(2);
 
 /// Runs RomP until it quits, returning the updated RomP to start when it quit to update.
-/// `update_failed` is the newer version whose update was just undone.
-pub fn run(update_failed: Option<String>) -> anyhow::Result<Option<crate::self_update::Ready>> {
+/// `game` comes from the `romm://` link RomP was started with, if any. `update_failed` is the newer
+/// version whose update was just undone.
+pub fn run(
+    game: Option<i64>,
+    update_failed: Option<String>,
+    instance: Option<&mut crate::instance::Instance>,
+) -> anyhow::Result<Option<crate::self_update::Ready>> {
     crate::vulkan::start_probe();
     let sign_ins = SignIns::new(WithFileFallback::new(
         Keychain,
@@ -323,7 +330,7 @@ pub fn run(update_failed: Option<String>) -> anyhow::Result<Option<crate::self_u
     ui.set_sidebar_width(sidebar.width);
     ui.set_sidebar_collapsed(sidebar.collapsed);
     let controller = new_controller(&ui, shared, prefs);
-    run_window(ui, controller, placement, update_failed)
+    run_window(ui, controller, placement, game, update_failed, instance)
 }
 
 fn new_controller(
@@ -424,6 +431,7 @@ fn new_controller(
         pad_hints: RefCell::default(),
         nav_timer: RefCell::new(None),
         restore_view: RefCell::new(last_view),
+        linked_game: Cell::new(None),
         pending_top: Cell::new(None),
         update_dismissed: Cell::new(false),
         update_asked: Cell::new(false),
@@ -439,11 +447,20 @@ fn run_window(
     ui: AppWindow,
     controller: Rc<Controller>,
     placement: Option<Placement>,
+    game: Option<i64>,
     update_failed: Option<String>,
+    instance: Option<&mut crate::instance::Instance>,
 ) -> anyhow::Result<Option<crate::self_update::Ready>> {
     ui.set_rows(ModelRc::from(controller.library.borrow().rows.clone()));
     CONTROLLER.with(|c| *c.borrow_mut() = Some(controller.clone()));
     controller.wire(&ui);
+    #[cfg(windows)]
+    links::configure_link_app(
+        &ui,
+        controller.shared.store.clone(),
+        crate::url_scheme::windows::register(),
+        crate::url_scheme::windows::choose,
+    );
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     ui.set_about_licenses(ModelRc::new(VecModel::from(
         crate::licenses::notices()
@@ -455,8 +472,19 @@ fn run_window(
             })
             .collect::<Vec<_>>(),
     )));
+    crate::dock::route_links(|link| {
+        if let Some(id) = crate::url_scheme::game_in(&link) {
+            on_ui(move |c| c.reopen(Some(id)));
+        }
+    });
+    if let Some(instance) = instance {
+        instance.on_visit(|visit| on_ui(move |c| c.take_visit(visit)));
+    }
     controller.start_navigation();
     controller.say_update_undone(update_failed);
+    if let Some(id) = game {
+        controller.reopen(Some(id));
+    }
     controller.start();
     crate::scale::set_factor(controller.prefs.get().scale_factor());
     if let Some(p) = placement {
@@ -1013,11 +1041,14 @@ impl Controller {
                 .set(Some((top, Instant::now() + RESTORE_SCROLL_FOR)));
             self.scroll_to_game(top);
         }
-        if let Some(id) = restore.and_then(|v| v.game) {
-            self.open_game(id);
+        if self.linked_game.get().is_none() {
+            if let Some(id) = restore.and_then(|v| v.game) {
+                self.open_game(id);
+            }
+            self.show_whats_new_if_due();
         }
-        self.show_whats_new_if_due();
         self.sync();
+        self.show_linked_game(links::Refresh::Pending);
         self.ask_identity(client);
     }
 
@@ -1225,6 +1256,8 @@ impl Controller {
         }
         self.close_installs();
         self.forget_game_page();
+        // Its id means another game on another server.
+        self.linked_game.set(None);
         self.stop_sync();
         self.set_offline(false);
         self.channels.set(None);
@@ -1249,6 +1282,7 @@ impl Controller {
         self.rebuild_rows();
         self.reload_sidebar();
         if let Some(ui) = self.ui() {
+            ui.set_link_notice("".into());
             ui.set_user_label("".into());
             ui.set_save_account_note("".into());
             ui.set_user_initial("".into());
@@ -1516,6 +1550,7 @@ impl Controller {
         }
         let Some(ui) = self.ui() else { return };
         ui.set_syncing(false);
+        let synced = result.is_ok();
         match result {
             Ok(_) => {
                 if self.offline.get() || self.account().is_some_and(|who| who.player.is_none()) {
@@ -1548,6 +1583,11 @@ impl Controller {
         if let Some(id) = self.current_game_id() {
             self.refresh_status_controls(id);
         }
+        self.show_linked_game(if synced {
+            links::Refresh::Finished(generation)
+        } else {
+            links::Refresh::Failed
+        });
     }
 }
 

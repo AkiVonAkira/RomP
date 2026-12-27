@@ -253,6 +253,22 @@ impl Controller {
         self.game.borrow().as_ref().map(|g| g.detail.clone())
     }
 
+    pub(super) fn visible_game_id(&self) -> Option<i64> {
+        (self.ui()?.get_screen() == SCREEN_GAME)
+            .then(|| self.current_game_id())
+            .flatten()
+    }
+
+    /// The caller can still be selecting a playthrough or opening a game
+    /// window. Wait until it has finished before changing the library page.
+    pub(super) fn finish_preparing(&self) {
+        self.preparing.set(false);
+        self.show_update();
+        if self.linked_game.get().is_some() {
+            on_ui(|c| c.show_linked_game(super::links::Refresh::Pending));
+        }
+    }
+
     pub(super) fn open_game(&self, id: i64) {
         self.clear_conflict();
         let Some(detail) = self.shared.store.lock().unwrap().game(id) else {
@@ -1166,7 +1182,7 @@ impl Controller {
                     Ok(path) => path,
                     Err(message) => {
                         library_session.on_ui(move |c| {
-                            c.preparing.set(false);
+                            c.finish_preparing();
                             c.game_status(id, message);
                         });
                         return;
@@ -1311,8 +1327,7 @@ impl Controller {
         ready: Result<(PathBuf, PathBuf), String>,
         missing: Vec<String>,
     ) {
-        self.preparing.set(false);
-        self.show_update();
+        self.finish_preparing();
         let (exe, template) = match ready {
             Ok(paths) => paths,
             Err(e) => return self.game_status(detail.id, e),
@@ -1491,8 +1506,7 @@ impl Controller {
         ready: Result<PathBuf, String>,
         missing: Vec<String>,
     ) {
-        self.preparing.set(false);
-        self.show_update();
+        self.finish_preparing();
         let exe = match ready {
             Ok(exe) => exe,
             Err(e) => return self.game_status(detail.id, e),
@@ -1769,14 +1783,12 @@ impl Controller {
         let core_path = match core_path {
             Ok(path) => path,
             Err(e) => {
-                self.preparing.set(false);
-                self.show_update();
+                self.finish_preparing();
                 return self.game_status(detail.id, e);
             }
         };
         if !missing.is_empty() {
-            self.preparing.set(false);
-            self.show_update();
+            self.finish_preparing();
             return self.game_status(detail.id, bios::missing_message(&missing));
         }
         let start = Start::Core { core, core_path };
@@ -1807,9 +1819,8 @@ impl Controller {
             Some(Err(Error::Linked(link))) => note = Some(super::save_sync::linked_text(&link)),
             Some(Err(e)) if super::save_sync::asks_before_playing(&e) => {
                 tracing::warn!("save sync before launch: {e}");
-                if !self.on_game_page(id) {
-                    self.preparing.set(false);
-                    self.show_update();
+                if self.visible_game_id() != Some(id) {
+                    self.finish_preparing();
                     return self.game_status(id, tr!("Couldn't sync saves: {e}.", e));
                 }
                 return self.open_dialog(super::collections::DialogAction::PlayUnsynced(
@@ -1870,8 +1881,7 @@ impl Controller {
         core_path: PathBuf,
         note: Option<String>,
     ) {
-        self.preparing.set(false);
-        self.show_update();
+        self.finish_preparing();
         let Some(saves) = self.game_saves_for(&detail, core) else {
             return;
         };

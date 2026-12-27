@@ -4,6 +4,21 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+### Added
+
+- Open the new [RomP user guide](https://rompemu.github.io/RomP/) from Help or About RomP.
+- Open a game's page in RomP from a `romm://play/<game id>` link. You still press Play to start the game. If another app opens these links on Windows, RomP asks if you want to switch. You can also choose the app later in General settings. On Linux you need the .deb or .rpm, or an AppImage added to your apps menu.
+
+### Changed
+
+- Starting RomP while it's already open brings its window forward instead of opening a second RomP.
+
+### Fixed
+
+- Game Boy Advance, Genesis, Master System, Game Gear and SG-1000 games now load smaller in-game saves correctly. RomP could replace them with a blank or shortened save and upload it to RomM.
+- When you erase a save in a Sega 32X game, the old progress no longer comes back the next time you play.
+- A save of a size the emulator can't take still lets the game start, and is backed up before the game writes over it. A save RomP can't read at all stops the game from starting, and the file is kept.
+
 ## [0.25.1-kayzel.3]
 
 ### Added

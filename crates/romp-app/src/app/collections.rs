@@ -748,8 +748,7 @@ impl Controller {
     pub(super) fn close_dialog(&self) {
         let action = self.dialog.borrow_mut().take();
         if let Some(DialogAction::PlayUnsynced(launch, why)) = action {
-            self.preparing.set(false);
-            self.show_update();
+            self.finish_preparing();
             self.game_status(launch.detail.id, tr!("Couldn't sync saves: {e}.", e = why));
         }
         if let Some(ui) = self.ui() {
@@ -775,7 +774,12 @@ impl Controller {
                 channel_id,
                 snapshot_id,
             } => self.restore_snapshot(rom_id, channel_id, snapshot_id),
-            DialogAction::PlayUnsynced(launch, _) => self.begin(*launch, None),
+            DialogAction::PlayUnsynced(launch, _) => {
+                if self.visible_game_id() != Some(launch.detail.id) {
+                    return self.finish_preparing();
+                }
+                self.begin(*launch, None);
+            }
             _ => {}
         }
     }

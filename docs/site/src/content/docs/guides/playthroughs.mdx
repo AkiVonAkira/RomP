@@ -1,0 +1,33 @@
+---
+title: Start another playthrough
+added: 0.24.0
+description: Start over with separate saves and switch back to your first run.
+---
+
+import Requires from '../../../components/Requires.astro';
+import Screenshot from '../../../components/Screenshot.astro';
+import game from '../../../assets/game.png';
+
+<Requires version="5.5" />
+
+Each playthrough has its own saves and save state slots. You can start a game on hard mode and come back to your original run later.
+
+## Create a playthrough
+
+Quit the game and let your saves finish syncing. While online, open the game page and scroll to **Playthrough**. Check the name of your current run so you can find it again later.
+
+<Screenshot src={game} focus="saves" alt="Playthrough on the game page with Default playthrough selected and a New playthrough name box beside Create" />
+
+Type a name like **Hard mode** in **New playthrough name** and choose **Create**. RomP selects the new playthrough. Choose **Play** and start a new game.
+
+## Switch back
+
+Quit the game and wait for the upload to finish. Open the list under **Playthrough** and choose your earlier run. If you never named it, look for **Default playthrough**.
+
+On a [second computer](../move/), choose the existing name before playing. You don't need to create it again.
+
+## If you can't create one
+
+Each playthrough needs a different name. RomP also reserves **Default** and names starting with **RomP patch**. A [patched game](../../playing/patches/) already has separate saves. Switch to the original game to see its playthroughs.
+
+If **Create** is missing, check that you're online and [RomP has permission to sync saves](../../troubleshooting/sync/).

@@ -209,8 +209,7 @@ impl Controller {
                 Ok(ready) => ready,
                 Err(e) => {
                     library_session.on_ui(move |c| {
-                        c.preparing.set(false);
-                        c.show_update();
+                        c.finish_preparing();
                         c.game_status(id, e);
                     });
                     return;
@@ -251,8 +250,7 @@ impl Controller {
         start: OutsideStart,
         note: Option<String>,
     ) {
-        self.preparing.set(false);
-        self.show_update();
+        self.finish_preparing();
         let id = detail.id;
         let mut port = None;
         if let Some(game) = &start.saves {

@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/RompEmu/RomP/releases/latest"><img src="https://img.shields.io/github/v/release/RompEmu/RomP" alt="Latest release"></a>
+  <a href="https://rompemu.github.io/RomP/"><img src="https://img.shields.io/badge/docs-user%20guide-blue" alt="RomP user guide"></a>
   <a href="https://github.com/RompEmu/RomP/releases/tag/nightly"><img src="https://github.com/RompEmu/RomP/actions/workflows/nightly.yml/badge.svg?branch=main" alt="Nightly build"></a>
   <a href="https://github.com/RompEmu/RomP/actions/workflows/ci.yml"><img src="https://github.com/RompEmu/RomP/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
 </p>
@@ -40,6 +41,8 @@ For the original RomP, get its [latest release](https://github.com/RompEmu/RomP/
 1. Open RomP and enter your RomM server's address. If the server has no https, type `http://` in front of it.
 2. Approve RomP in RomM by scanning the code or opening the link.
 3. Open a game from your library. RomP downloads it, installs the emulator it needs, and fetches BIOS files from your server's firmware.
+
+If you prefer browsing in RomM, look for **Open in an installed app** under **User interface** in RomM's settings. Turn it on and choose **Open in app** on a game page. RomP opens that page and waits for you to choose **Play**.
 
 Downloaded games stay playable when the server is offline. In-game saves and save states sync with RomM before and after you play, so you can continue on another device. If a save changed in both places, RomP asks which to keep and backs up the other.
 
@@ -113,7 +116,7 @@ The [questions page](https://rompemu.github.io/faq/) has short answers about wha
 - **Player count:** filter the library by games listed for at least two or four players, including offline.
 - **Steam achievements:** when RomM 5.5.2 or newer supplies them, a game’s page shows the achievement list and global unlock rates. Hidden achievements can be revealed individually.
 - **Sandboxed emulators:** emulators are native code downloaded from the internet, and games are files from anywhere. Each game runs in its own locked-down process that can only write to that game's saves and its own temporary files, so a buggy or malicious emulator or ROM can't touch your other files or take RomP down with it. xemu and RPCS3 run outside the sandbox.
-- **RetroAchievements:** popups, leaderboards, and an achievement list in the game menu and on each game's page. Hardcore mode comes once RetroAchievements approves RomP, which it considers after an emulator has been public for six months. Only the app talks to RetroAchievements, never the sandboxed emulator.
+- **RetroAchievements:** popups, leaderboards, and an achievement list in the game menu and on each game's page. RomP doesn't support Hardcore mode yet.
 - **Looks:** each console can be drawn with sharp pixels, smoothed pixel art, a CRT television's glow and scanlines over a clean or composite signal, a worn VHS tape, or a handheld's screen with its LCD's ghosting; 3D games can be sharpened and the Vectrex glows like its vector screen. Chosen in the Looks part of Settings or changed live from the game menu.
 - **Many systems:** from the Atari 2600 to the PS3 and original Xbox, plus arcade and home computers. See [supported systems](#supported-systems).
 - **Choices for each console:** where a console has more than one emulator you pick which one runs it, and for the 3D consoles you choose the resolution and whether to draw through Vulkan or OpenGL.
@@ -128,101 +131,9 @@ The [questions page](https://rompemu.github.io/faq/) has short answers about wha
 
 RomP downloads the emulator for each system the first time you play one of its games. Where a system has more than one emulator, choose the one it runs on under **Emulator core** in the Consoles part of Settings.
 
-<details>
-<summary>Every system and the emulator that runs it</summary>
+[See every supported system and its emulator](https://rompemu.github.io/systems/). Some systems need [BIOS or firmware files](docs/site/src/content/docs/guides/firmware.md) from your RomM server.
 
-| System | Emulator |
-|---|---|
-| Arcade, including Neo Geo and CPS 1–3 | FinalBurn Neo |
-| Amstrad CPC | Caprice32 |
-| Atari 2600 | Stella |
-| Atari 5200 | a5200 |
-| Atari 7800 | ProSystem |
-| Atari 8-bit computers and XEGS | Atari800 |
-| Atari Jaguar and Jaguar CD | Virtual Jaguar |
-| Atari Lynx | Beetle Lynx |
-| Atari ST | Hatari |
-| Bandai WonderSwan and WonderSwan Color | Beetle WonderSwan |
-| ColecoVision | Gearcoleco |
-| Commodore 64 | VICE x64sc |
-| Commodore 128 | VICE x128 |
-| Commodore VIC-20 | VICE xvic |
-| Commodore Plus/4 and 16 | VICE xplus4 |
-| Commodore Amiga, Amiga CD32 and CDTV | PUAE |
-| DOS | DOSBox Pure |
-| Fairchild Channel F | FreeChaF |
-| Intellivision | FreeIntv |
-| Magnavox Odyssey 2 and Philips Videopac | O2EM |
-| Mega Duck / Cougar Boy | SameDuck |
-| MSX, MSX2 and MSX2+ | blueMSX |
-| NEC PC Engine / TurboGrafx-16 | Beetle PCE Fast |
-| NEC PC Engine CD / TurboGrafx-CD | Beetle PCE |
-| NEC SuperGrafx | Beetle SuperGrafx |
-| NEC PC-FX | Beetle PC-FX |
-| Nintendo Entertainment System, Famicom and Famicom Disk System | Nestopia UE |
-| Super Nintendo and Super Famicom | Snes9x |
-| Nintendo 64 | Mupen64Plus-Next |
-| Game Boy, Game Boy Color and Game Boy Advance | mGBA |
-| Nintendo DS | melonDS DS |
-| Nintendo 3DS | Azahar |
-| Nintendo GameCube and Wii | Dolphin |
-| Nintendo Wii U | [Cemu](https://docs.libretro.com/library/cemu/) |
-| Nintendo Virtual Boy | Beetle VB |
-| Nintendo Game & Watch | Game & Watch |
-| Nintendo Pokémon Mini | PokeMini |
-| Philips CD-i | SAME CDi |
-| 3DO | Opera |
-| ScummVM adventure games | [ScummVM](https://docs.libretro.com/library/scummvm/) |
-| Sega Master System, Genesis / Mega Drive, Game Gear, Sega CD and SG-1000 | Genesis Plus GX |
-| Sega 32X | PicoDrive |
-| Sega Saturn | Beetle Saturn |
-| Sega Dreamcast, NAOMI and Atomiswave | Flycast |
-| SNK Neo Geo CD | NeoCD |
-| SNK Neo Geo Pocket and Pocket Color | Beetle NeoPop |
-| Sony PlayStation | Beetle PSX HW, or SwanStation |
-| Sony PlayStation 2 | PCSX2 on Windows and Linux, [ARMSX2](https://github.com/RompEmu/ARMSX2) on macOS |
-| Sony PlayStation 3 | RPCS3 |
-| Sony PSP | PPSSPP |
-| Sony PlayStation Vita | Vita3K, [our build](https://github.com/RompEmu/vita3k-libretro) on macOS |
-| PICO-8 | [FAKE-08](https://github.com/RompEmu/fake-08), or your own copy of PICO-8 |
-| TIC-80 | TIC-80 |
-| Vectrex | Vecx |
-| Watara Supervision | Potator |
-| Microsoft Xbox | xemu |
-| ZX Spectrum | Fuse |
-
-</details>
-
-All emulators except xemu and RPCS3 are [libretro](https://www.libretro.com) cores. If you own PICO-8, you can set **Emulator** to PICO-8 under **PICO-8** in the Consoles part of Settings, and PICO-8 games start in it as its own program. ARMSX2 and FAKE-08 aren't built by libretro, so RomP downloads them from RompEmu's own forks, which build them for each platform. Dolphin, PPSSPP, Flycast, Beetle PSX HW, SwanStation, Mupen64Plus-Next and the PS2 emulators draw through Vulkan when the computer has a working Vulkan driver, and through OpenGL otherwise. Each of them except ARMSX2 can be set to OpenGL instead under **Graphics** in the Consoles part of Settings, and RomP makes that switch itself, and starts the game again, when an emulator's Vulkan graphics stop working. On macOS, Vulkan comes from the bundled [MoltenVK](https://github.com/KhronosGroup/MoltenVK). Some systems need BIOS files, which RomP takes from your RomM server's firmware. PS3 games need the PS3 system software (`PS3UPDAT.PUP`) in RomM's PS3 firmware, and play from a game folder or an ISO, or a zip or 7z of one.
-
-### ScummVM
-
-Use the `scummvm` platform in RomM. Keep each game's data files together in one folder, ZIP or 7z archive, including any speech and music files. RomP installs the ScummVM core and its system files on first launch.
-
-ScummVM can usually identify the game automatically. To specify a game, put one plain text file ending in `.scummvm` beside its data files. For example, `Atlantis.scummvm` containing `scumm:atlantis` starts *Indiana Jones and the Fate of Atlantis*.
-
-Click in the window to use the mouse. **F12** releases it and opens RomP's menu. On a controller, move the pointer with the D-pad or left stick, click with L or R, and hold R2 for finer control. Select opens the virtual keyboard.
-
-Save inside the game. RomP syncs the game's save slots together as a ZIP with RomM. The core doesn't support save states or automatic resume.
-
-### Wii U
-
-Use the `wiiu` platform in RomM. A single `.wua` is the simplest format. Cemu also accepts `.wud`, `.wux`, `.iso`, `.rpx`, `.elf` and `title.tmd`. For a folder game, keep the whole title together in a ZIP or 7z archive so the executable can find its content.
-
-For discs in ZIP or 7z archives, turn on **Keep unpacked discs** in Settings to skip extraction on later launches. The unpacked copy takes up extra space alongside the archive.
-
-Encrypted discs need your own disc keys. You can use either of these layouts in RomM, then rescan the library.
-
-- **Platform keys** go in `bios/wiiu/keys.txt`, one 32-digit hexadecimal key per line. You can also keep this file in `system/Cemu/` under RomP's data folder.
-- **Per-game keys** go beside the image in the same game folder or archive. For `Racer.wux` or `Racer.wud`, RomP prefers `Racer.key` and also accepts `game.key`. A key can contain 16 binary bytes or 32 hexadecimal digits.
-
-When Cemu reports a missing disc key, RomP checks RomM for a matching key and updated firmware while online. It adds new keys to the local list and keeps your existing entries. Choose **Retry** to start the game again. If you added a key inside an archive, download the updated archive first.
-
-Games that need shared fonts look in `system/Cemu/resources/sharedFonts/`.
-
-Press **− and the right stick** together to cycle through TV, GamePad, side by side, stacked and picture in picture. Click or drag on the GamePad screen to touch it. Choose extra controllers for ports 2–4 in the game menu. Settings → Consoles → Wii U controls the GamePad position and resolution. macOS uses Vulkan through MoltenVK. Linux and Windows can also use OpenGL.
-
-Save inside the game. RomP syncs the game's user and shared saves as one ZIP, leaving system files, updates and DLC on this computer. Cemu doesn't support save states or automatic resume.
+The [system guides](docs/site/src/content/docs/systems/) cover game formats, controllers and settings for each system.
 
 ## Controls
 
@@ -230,7 +141,7 @@ Save inside the game. RomP syncs the game's user and shared saves as one ZIP, le
 - Change players or remap any key or button in the Players part of Settings. Buttons can also be set separately for each console.
 - The Guide button, or Select and Start together, opens the game menu. The Shortcuts part of Settings can change that to two or three buttons held together, such as L3 + R3, which keeps Guide free for Steam.
 - In Amiga, DOS, C64 and ZX Spectrum games the keyboard types into the game and F12 opens the menu. Click in the game to use your mouse; F12 releases it.
-- Adjust **Captured mouse speed** in **Settings → General** or in the game menu, even in full screen. The setting is shared by all games that capture the mouse. Set it to 100% for the original speed.
+- Adjust **Captured mouse speed** under **General** in **Settings** or in the game menu, even in full screen. The setting is shared by all games that capture the mouse. Set it to 100% for the original speed.
 - Accessories such as the SNES Mouse, Super Scope, Zapper or GunCon are chosen per port in the game menu. A light gun aims where you point and fires with the left button; the right button reloads.
 
 Default keyboard layout:
@@ -258,7 +169,7 @@ The `logs` folder there holds a log of each of the last five launches. Show log 
 
 If a game fails to start or the emulator stops unexpectedly, choose **Show details** in the game window to see the emulator's error and recent log messages.
 
-If a game stutters, look for `late runner frame` in the log. These entries show how long the emulator took, how long RomP waited for the previous image and how much audio was buffered. RomP uses asynchronous readback for Vulkan games so it can process the next frame while the previous one is being prepared for display.
+If a game stutters, look for `late runner frame` in the log around the time you noticed the problem.
 
 When you [open an issue](https://github.com/RompEmu/RomP/issues/new/choose), include the game log and mention when the problem occurred. Check the log for private information before sharing it.
 
@@ -270,15 +181,7 @@ RomP is free and always will be: no paid features, subscriptions, ads, tracking 
 
 ## Translations
 
-RomP is translated by the people who use it, on [Crowdin](https://crowdin.com/project/romp). You don't need to know any programming, and a free Crowdin account is enough:
-
-1. Open the [RomP project on Crowdin](https://crowdin.com/project/romp) and choose your language.
-2. Translate strings, or vote for the best suggestions others made.
-3. New translations reach the app within a day and ship in the next release.
-
-RomP is being translated into French, Spanish, German, Arabic and Brazilian Portuguese so far. To add another language, [open an issue](https://github.com/RompEmu/RomP/issues).
-
-A few things to keep in mind:
+Choose your language on [Crowdin](https://crowdin.com/project/romp) to translate RomP or vote on other people's suggestions. All you need is a free account. If your language is missing, [open an issue](https://github.com/RompEmu/RomP/issues).
 
 - Keep placeholders such as `{name}` or `{0}` exactly as they are. You can move them anywhere in the sentence.
 - Leave names as they are: RomP, RomM, RetroAchievements and console names.

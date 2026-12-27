@@ -145,6 +145,10 @@ pub fn here() -> Option<Install> {
 /// This RomP's install, when it is one RomP updates and none of RomP's data can be mistaken for a
 /// part of an update.
 pub fn installed() -> Option<Install> {
+    this_install().filter(|install| is_apart(install.place(), &crate::paths::data_dir()))
+}
+
+fn this_install() -> Option<Install> {
     let exe = std::env::current_exe().ok()?;
     let appimage = crate::updates::running_appimage();
     install_for(
@@ -153,7 +157,11 @@ pub fn installed() -> Option<Install> {
         appimage.as_deref(),
         crate::updates::homebrew(),
     )
-    .filter(|install| is_apart(install.place(), &crate::paths::data_dir()))
+}
+
+/// Whether an update beside this RomP was begun and not ended. Logs nothing, unlike `installed`.
+pub fn under_way() -> bool {
+    this_install().is_some_and(|install| read_pending(install.place()).is_some())
 }
 
 fn is_apart(place: &Path, data: &Path) -> bool {

@@ -27,6 +27,7 @@ mod i18n;
 mod identity;
 mod input;
 mod installs;
+mod instance;
 mod keyboard;
 mod layout;
 mod library;
@@ -68,6 +69,7 @@ mod swap;
 mod sync;
 mod title_saves;
 mod updates;
+mod url_scheme;
 mod versions;
 mod vulkan;
 mod whats_new;
@@ -81,7 +83,6 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 slint::include_modules!();
-
 #[derive(Parser)]
 #[command(name = "romp")]
 struct Args {
@@ -97,6 +98,9 @@ struct Args {
     /// if it doesn't play.
     #[arg(long, requires = "core")]
     smoke: Option<PathBuf>,
+    /// A `romm://play/<game id>` link to open.
+    #[arg(conflicts_with = "core")]
+    link: Option<String>,
     /// The newer version whose update didn't work, so that this one was put back.
     #[arg(long, hide = true)]
     update_failed: Option<String>,
@@ -113,12 +117,8 @@ fn return_large_buffers() {
     unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20) };
 }
 
-fn main() -> anyhow::Result<()> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    return_large_buffers();
-    // The old data folder only moves into a data folder that isn't there yet, so the log
-    // folder inside it comes after.
-    let adopted = paths::adopt_legacy_data(&paths::data_dir());
+/// Starts a new log file, which moves the last one aside.
+fn start_logging(adopted: &std::io::Result<Option<PathBuf>>) {
     let (log, log_error) = match logs::open(&paths::logs_dir()) {
         Ok(file) => (Some(file), None),
         Err(e) => (None, Some(e)),
@@ -141,15 +141,40 @@ fn main() -> anyhow::Result<()> {
     if let Some(e) = log_error {
         tracing::warn!("opening the log file: {e}");
     }
-    let args = Args::parse();
     if let Err(e) = adopted {
         tracing::warn!("moving the old data folder: {e}");
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    return_large_buffers();
+    let args = Args::parse();
+    let game = match args.link.as_deref() {
+        Some(link) => {
+            let Some(id) = url_scheme::game_in(link) else {
+                eprintln!("Ignoring an invalid RomM link");
+                return Ok(());
+            };
+            Some(id)
+        }
+        None => None,
+    };
+    // The old data folder only moves into a data folder that isn't there yet, so the lock and
+    // the log folder inside it come after. An open RomP has its folder, so nothing moves then.
+    let adopted = paths::adopt_legacy_data(&paths::data_dir());
+    // What is left of an update is done before the instance guard: the RomP that puts one in
+    // place, or undoes one, waits for the RomP it starts, which would hand over to it and exit.
+    // Only then does the log come first, and move aside the log of a RomP that may be open.
+    let updating = args.finish_update.is_some() || self_update::under_way();
+    if updating {
+        start_logging(&adopted);
     }
     if let Some(program) = args.finish_update {
         return Ok(self_update::finish(&program)?);
     }
     let mut undone = args.update_failed;
-    if let Some(install) = self_update::installed() {
+    if let Some(install) = self_update::installed().filter(|_| updating) {
         match self_update::settle(&install) {
             Start::Open => {}
             Start::Undone(version) => undone = Some(version),
@@ -167,14 +192,41 @@ fn main() -> anyhow::Result<()> {
             }
         }
     }
+    // Trying a core doesn't touch the library, so it can run beside an open RomP.
+    let instance = if args.core.is_some() {
+        None
+    } else {
+        match instance::claim(&paths::data_dir(), game) {
+            Ok(instance::Launch::First(instance)) => Some(Ok(instance)),
+            Ok(instance::Launch::HandedOver) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::ResourceBusy => {
+                return Err(anyhow::anyhow!(
+                    "RomP is already open but isn't answering: {e}"
+                ));
+            }
+            // Some network and removable drives can't lock files. RomP still runs there.
+            Err(e) => Some(Err(e)),
+        }
+    };
+    if !updating {
+        start_logging(&adopted);
+    }
     slint::BackendSelector::new()
         .with_winit_custom_application_handler(mouse::RawMouse)
         .select()?;
     match (args.core, args.rom) {
         (Some(core), Some(rom)) => play::run(core, rom, args.jit, args.vulkan, args.smoke),
         _ => {
+            let mut instance = instance.and_then(|claimed| {
+                claimed
+                    .inspect_err(|e| tracing::warn!("can't tell whether RomP is already open: {e}"))
+                    .ok()
+            });
+            let update = app::run(game, undone, instance.as_mut())?;
+            // Or the updated RomP would hand over to this one.
+            drop(instance);
             // Started only now, with this RomP's window, store and background work all gone.
-            if let Some(update) = app::run(undone)? {
+            if let Some(update) = update {
                 if let Err(e) = self_update::hand_over(update) {
                     tracing::error!("putting RomP back after an update: {e}");
                 }
@@ -182,4 +234,17 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+fn test_display() {
+    struct Display;
+    impl slint::platform::Platform for Display {
+        fn create_window_adapter(
+            &self,
+        ) -> Result<std::rc::Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+            Ok(slint::platform::software_renderer::MinimalSoftwareWindow::new(Default::default()))
+        }
+    }
+    slint::platform::set_platform(Box::new(Display)).unwrap();
 }

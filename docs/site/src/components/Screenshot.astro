@@ -1,0 +1,89 @@
+---
+import { getImage } from 'astro:assets';
+
+interface Props {
+  src: ImageMetadata;
+  alt: string;
+  focus?: 'saves' | 'settings';
+}
+
+const { src, alt, focus } = Astro.props;
+const full = await getImage({ src, format: 'webp', quality: 90 });
+---
+<a class="screenshot" data-focus={focus} href={full.src} aria-label={`Enlarge image: ${alt}`}>
+  <img src={full.src} width={src.width} height={src.height} alt={alt} loading="lazy" />
+</a>
+
+<script>
+  for (const link of document.querySelectorAll<HTMLAnchorElement>('a.screenshot')) {
+    link.addEventListener('click', (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      const dialog = document.createElement('dialog');
+      dialog.setAttribute('aria-label', 'Screenshot');
+      const close = document.createElement('button');
+      close.textContent = 'Close';
+      dialog.append(close, link.querySelector('img')!.cloneNode());
+      dialog.addEventListener('click', () => dialog.close());
+      dialog.addEventListener('close', () => dialog.remove());
+      link.after(dialog);
+      dialog.showModal();
+    });
+  }
+</script>
+
+<style>
+  .screenshot {
+    display: block;
+    margin-block: 1.25rem;
+    cursor: zoom-in;
+  }
+  img {
+    width: 100%;
+    height: auto;
+    border-radius: 0.65rem;
+    border: 1px solid var(--sl-color-hairline);
+  }
+  .screenshot[data-focus] {
+    overflow: hidden;
+    border-radius: 0.65rem;
+    aspect-ratio: 2.45;
+  }
+  .screenshot[data-focus] > img {
+    display: block;
+    width: 140%;
+    max-width: none;
+    transform: translate(-19%, -51%);
+  }
+  .screenshot[data-focus="settings"] {
+    aspect-ratio: 1.36;
+  }
+  .screenshot[data-focus="settings"] > img {
+    transform: translate(-19%, -5%);
+  }
+  .screenshot + :global(dialog) {
+    background: transparent;
+    border: none;
+    padding: 0;
+    margin: auto;
+    cursor: zoom-out;
+  }
+  .screenshot + :global(dialog::backdrop) {
+    background: rgb(0 0 0 / 85%);
+  }
+  .screenshot + :global(dialog img) {
+    width: auto;
+    max-height: 85dvh;
+    margin: 0;
+  }
+  .screenshot + :global(dialog button) {
+    display: block;
+    margin: 0 0 0.5rem auto;
+    background: white;
+    color: black;
+    padding: 0.4rem 1rem;
+    border: none;
+    border-radius: 0.4rem;
+    cursor: pointer;
+  }
+</style>
