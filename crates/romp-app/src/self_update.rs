@@ -1284,7 +1284,8 @@ mod tests {
         copy_over(ready.path(), updated.path());
         assert_eq!(helper(updated.path(), TO).unwrap(), Finished::Updated);
         let after = files(updated.path());
-        let next: [(&str, fn(&Path, &str)); 3] = [
+        type Next = fn(&Path, &str);
+        let next: [(&str, Next); 3] = [
             ("a second helper", |place, new| drop(helper(place, new))),
             ("RomP is started", start_romp),
             ("RomP was open already", |place, new| {
