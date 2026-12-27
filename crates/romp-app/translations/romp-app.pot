@@ -187,6 +187,38 @@ msgid "Cancel"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint
+msgid "Downloading RomP {}… {}%"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "Installing RomP {}…"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "RomP {} is available. Close the game to update."
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "RomP {} is available. Update now?"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "RomP {} is available."
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "Update"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "Download"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
+msgid "What's new"
+msgstr ""
+
+#: crates/romp-app/ui/app.slint
 msgid "All games"
 msgstr ""
 
@@ -287,38 +319,6 @@ msgstr ""
 
 #: crates/romp-app/ui/app.slint
 msgid "Refresh library"
-msgstr ""
-
-#: crates/romp-app/ui/app.slint
-msgid "Downloading RomP {}… {}%"
-msgstr ""
-
-#: crates/romp-app/ui/app.slint
-msgid "Installing RomP {}…"
-msgstr ""
-
-#: crates/romp-app/ui/app.slint
-msgid "RomP {} is available. Close the game to update."
-msgstr ""
-
-#: crates/romp-app/ui/app.slint
-msgid "RomP {} is available. Update now?"
-msgstr ""
-
-#: crates/romp-app/ui/app.slint
-msgid "RomP {} is available."
-msgstr ""
-
-#: crates/romp-app/ui/app.slint
-msgid "Update"
-msgstr ""
-
-#: crates/romp-app/ui/app.slint
-msgid "Download"
-msgstr ""
-
-#: crates/romp-app/ui/app.slint
-msgid "What's new"
 msgstr ""
 
 #: crates/romp-app/ui/app.slint

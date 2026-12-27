@@ -91,10 +91,14 @@ fn controller_on_display() -> (Rc<Controller>, AppWindow, tempfile::TempDir) {
 }
 
 fn render(window: &MinimalSoftwareWindow, width: usize) -> Vec<slint::Rgb8Pixel> {
-    window.set_size(slint::PhysicalSize::new(width as u32, 760));
+    render_at(window, width, 760)
+}
+
+fn render_at(window: &MinimalSoftwareWindow, width: usize, height: usize) -> Vec<slint::Rgb8Pixel> {
+    window.set_size(slint::PhysicalSize::new(width as u32, height as u32));
     slint::platform::update_timers_and_animations();
     window.request_redraw();
-    let mut pixels = vec![slint::Rgb8Pixel::default(); width * 760];
+    let mut pixels = vec![slint::Rgb8Pixel::default(); width * height];
     assert!(window.draw_if_needed(|renderer| {
         renderer.render(&mut pixels, width);
     }));
@@ -127,6 +131,41 @@ fn game_actions_wrap_above_the_status() {
     };
     let wide = status_y(1400);
     assert!(status_y(1000) > wide);
+}
+
+#[test]
+fn settings_can_install_the_update_it_tells_about() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let window = display();
+    let ui = AppWindow::new().unwrap();
+    ui.set_screen(SCREEN_SETTINGS);
+    let installs = Rc::new(Cell::new(0));
+    let pressed = installs.clone();
+    ui.on_update_install(move || pressed.set(pressed.get() + 1));
+    ui.show().unwrap();
+    let (width, height) = (1100, 1600);
+    render_at(&window, width, height);
+    // Long enough for the page to have faded in.
+    std::thread::sleep(Duration::from_millis(500));
+    let before = render_at(&window, width, height);
+    ui.set_update_version("99.0.0-kayzel.1".into());
+    ui.set_update_in_place(true);
+    let after = render_at(&window, width, height);
+    let changed = before.iter().zip(&after).position(|(a, b)| a != b);
+    let top = changed.expect("Settings must show the update") / width;
+    let is_primary = |p: &slint::Rgb8Pixel| p.b > p.r.saturating_add(90);
+    let (x, y) = (top..height - 20)
+        .flat_map(|y| (0..width - 8).map(move |x| (x, y)))
+        .find(|(x, y)| (*y..y + 20).all(|y| after[y * width + x..][..8].iter().all(is_primary)))
+        .expect("Settings must have a button for the update");
+    let position = slint::LogicalPosition::new(x as f32 + 4.0, y as f32 + 10.0);
+    let button = PointerEventButton::Left;
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    // A page that scrolls keeps a press for 100 ms, in case it is the start of a swipe.
+    std::thread::sleep(Duration::from_millis(150));
+    slint::platform::update_timers_and_animations();
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    assert_eq!(installs.get(), 1);
 }
 
 #[test]

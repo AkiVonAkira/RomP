@@ -66,7 +66,8 @@ impl Controller {
                     self.save_update_state(&state);
                 }
                 match (state.available(&updates::current_version()), &state.latest) {
-                    (Some(newer), _) => tr!("RomP {0} is available.", newer.version),
+                    // Settings has a row for it, with the button.
+                    (Some(_), _) => String::new(),
                     (None, Some(_)) => tr!("You have the newest version."),
                     (None, None) => tr!("There's no release for this computer yet."),
                 }
@@ -342,6 +343,7 @@ mod tests {
         drive(&c, |c| !c.update_checking.get());
         assert!(ui.get_update_shown());
         assert_eq!(ui.get_update_version(), NEXT);
+        assert_eq!(ui.get_update_check_status(), "");
         c.show_update_notes();
         assert!(ui.get_whats_new_open());
         assert_eq!(ui.get_whats_new_version(), NEXT);

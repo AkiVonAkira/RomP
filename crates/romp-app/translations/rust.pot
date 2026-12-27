@@ -1116,10 +1116,6 @@ msgid "Checking…"
 msgstr ""
 
 #: crates/romp-app/src/app/updates.rs
-msgid "RomP {0} is available."
-msgstr ""
-
-#: crates/romp-app/src/app/updates.rs
 msgid "You have the newest version."
 msgstr ""
 

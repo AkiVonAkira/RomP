@@ -4,6 +4,10 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+### Fixed
+
+- When there is a newer RomP, General settings has the **Update** button too, right under **Check now**. Before, it only said so, and the button was in the library.
+
 ## [0.25.1-kayzel.4]
 
 ### Changed
