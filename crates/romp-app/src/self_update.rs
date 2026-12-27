@@ -434,8 +434,9 @@ fn put_away(staging: &Path, target: &Path) -> std::io::Result<()> {
     rename(target, &away)
 }
 
-/// Makes `copy` the same file or folder as `from`, which stays as it is. Both can be one file on
-/// the disk, as RomP's files are only ever replaced, never written to.
+/// Makes `copy` the same file or folder as `from`, which stays as it is. Never a hard link:
+/// Windows doesn't remove one while the program it leads to runs, so the RomP that was put back
+/// could not remove the backup, nor update again.
 fn keep(from: &Path, copy: &Path) -> std::io::Result<()> {
     let kind = std::fs::symlink_metadata(from)?.file_type();
     #[cfg(unix)]
@@ -450,13 +451,8 @@ fn keep(from: &Path, copy: &Path) -> std::io::Result<()> {
         }
         return Ok(());
     }
-    #[cfg(test)]
-    crate::swap::fault::step(crate::swap::fault::Step::Write)?;
-    if std::fs::hard_link(from, copy).is_err() {
-        crate::swap::copy(from, copy)?;
-        std::fs::set_permissions(copy, std::fs::metadata(from)?.permissions())?;
-    }
-    Ok(())
+    crate::swap::copy(from, copy)?;
+    std::fs::set_permissions(copy, std::fs::metadata(from)?.permissions())
 }
 
 /// Replaces `to` in one step. Windows refuses while a program there still runs or is read.
@@ -1278,14 +1274,16 @@ mod tests {
         assert_eq!(files(&place.join(STAGING).join("old")), old);
     }
 
-    #[test]
-    fn two_kills_at_any_step_leave_all_old_or_all_new_files() {
+    /// Kills a helper that updates to `new`, and whoever comes next, at every step. Returns how it
+    /// can end: whether it took the steps by hand, and with which program.
+    fn two_kills(new: &str) -> Vec<(bool, String)> {
         use crate::swap::fault::{at, Kind::Crash};
-        let (old, ..) = prepared();
-        let before = files(old.path());
-        let (done, ..) = prepared();
-        assert_eq!(helper(done.path(), TO).unwrap(), Finished::Updated);
-        let after = files(done.path());
+        let (ready, ..) = prepared();
+        let before = files(ready.path());
+        let updated = tempfile::tempdir().unwrap();
+        copy_over(ready.path(), updated.path());
+        assert_eq!(helper(updated.path(), TO).unwrap(), Finished::Updated);
+        let after = files(updated.path());
         let next: [(&str, fn(&Path, &str)); 3] = [
             ("a second helper", |place, new| drop(helper(place, new))),
             ("RomP is started", start_romp),
@@ -1296,77 +1294,78 @@ mod tests {
             }),
         ];
         let mut ends = std::collections::BTreeSet::new();
-        for new in [TO, WRONG, BROKEN] {
+        for first in 0.. {
+            let cut = tempfile::tempdir().unwrap();
+            copy_over(ready.path(), cut.path());
+            let (_, killed) = at(first, Crash, || helper(cut.path(), new));
+            assert_safe(cut.path(), &before);
             for (who, next) in next {
-                let mut first = 0;
-                let mut second = 0;
-                loop {
-                    let (dir, ..) = prepared();
+                for second in 0.. {
+                    let dir = tempfile::tempdir().unwrap();
                     let place = dir.path();
-                    let (_, killed) = at(first, Crash, || helper(place, new));
-                    assert_safe(place, &before);
-                    let (_, again) = at(second, Crash, || next(place, new));
+                    copy_over(cut.path(), place);
+                    let (_, killed) = at(second, Crash, || next(place, new));
                     let at = format!("{new}, {who}, killed at {first} and {second}");
                     assert_safe(place, &before);
                     start_romp(place, new);
                     start_romp(place, new);
                     let by_hand = new == BROKEN && can_start(place) == "new";
-                    if by_hand {
+                    let now = if by_hand {
+                        // What docs/releasing.md tells people to do.
                         assert_safe(place, &before);
-                        repair_by_hand(place);
+                        copy_over(&place.join(STAGING).join("old"), place);
+                        std::fs::remove_dir_all(place.join(STAGING)).unwrap();
                         let now = files(place);
                         assert!(before.iter().all(|file| now.contains(file)), "{at}");
+                        now
                     } else {
-                        let now = files(place);
-                        assert!(now == before || new == TO && now == after, "{at}: {now:?}");
                         assert_eq!(left_in(&place.join(STAGING)), 1, "{at}: only the lock");
-                    }
-                    ends.insert((new, by_hand, can_start(place)));
-                    second += 1;
-                    if !again {
-                        if !killed {
-                            break;
-                        }
-                        first += 1;
-                        second = 0;
+                        files(place)
+                    };
+                    let whole = by_hand || now == before || new == TO && now == after;
+                    assert!(whole, "{at}: {now:?}");
+                    ends.insert((by_hand, can_start(place)));
+                    if !killed {
+                        break;
                     }
                 }
-                assert!(first > 15, "{new}, {who}: {first}");
+            }
+            if !killed {
+                assert!(first > 15, "{first}");
+                break;
             }
         }
-        let ends: Vec<_> = ends
-            .iter()
-            .map(|(new, by_hand, end)| (*new, *by_hand, end.as_str()))
-            .collect();
-        assert_eq!(
-            ends,
-            [
-                (WRONG, false, "old"),
-                (TO, false, "new"),
-                (TO, false, "old"),
-                (BROKEN, false, "old"),
-                (BROKEN, true, "old"),
-            ]
-        );
+        ends.into_iter().collect()
     }
 
-    /// What docs/releasing.md tells people to do.
-    fn repair_by_hand(place: &Path) {
-        fn copy(from: &Path, to: &Path) {
-            for entry in std::fs::read_dir(from).unwrap() {
-                let from = entry.unwrap().path();
-                let to = to.join(name_of(&from));
-                if from.is_dir() {
-                    std::fs::create_dir_all(&to).unwrap();
-                    copy(&from, &to);
-                } else {
-                    std::fs::remove_file(&to).ok();
-                    std::fs::copy(&from, &to).unwrap();
-                }
+    fn copy_over(from: &Path, to: &Path) {
+        for entry in std::fs::read_dir(from).unwrap() {
+            let from = entry.unwrap().path();
+            let to = to.join(name_of(&from));
+            if from.is_dir() {
+                std::fs::create_dir_all(&to).unwrap();
+                copy_over(&from, &to);
+            } else {
+                std::fs::copy(&from, &to).unwrap();
             }
         }
-        copy(&place.join(STAGING).join("old"), place);
-        std::fs::remove_dir_all(place.join(STAGING)).unwrap();
+    }
+
+    #[test]
+    fn two_kills_at_any_step_leave_all_old_or_all_new_files() {
+        let ends = [(false, "new".into()), (false, "old".into())];
+        assert_eq!(two_kills(TO), ends);
+    }
+
+    #[test]
+    fn two_kills_at_any_step_with_a_wrong_version_leave_all_old_files() {
+        assert_eq!(two_kills(WRONG), [(false, "old".into())]);
+    }
+
+    #[test]
+    fn two_kills_at_any_step_with_a_broken_version_leave_all_old_files_or_a_whole_backup() {
+        let ends = [(false, "old".into()), (true, "old".into())];
+        assert_eq!(two_kills(BROKEN), ends);
     }
 
     #[test]
@@ -1393,15 +1392,23 @@ mod tests {
         }
     }
 
+    /// Windows neither removes nor replaces a file while the program in it runs, whatever other
+    /// names it has.
     #[test]
-    fn a_disk_without_hard_links_keeps_a_copy() {
+    fn the_backup_shares_no_file_with_the_romp_that_runs() {
         let dir = tempfile::tempdir().unwrap();
-        let (target, aside) = (dir.path().join("romp.exe"), dir.path().join("old.exe"));
+        let (target, copy) = (dir.path().join("romp.exe"), dir.path().join("old.exe"));
         std::fs::write(&target, "old").unwrap();
-        std::fs::write(&aside, "in the way of a link").unwrap();
-        keep(&target, &aside).unwrap();
+        keep(&target, &copy).unwrap();
         std::fs::write(&target, "new").unwrap();
-        assert_eq!(std::fs::read_to_string(&aside).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "old");
+
+        let (dir, _) = replaced();
+        let place = dir.path();
+        assert_eq!(helper(place, BROKEN).unwrap(), Finished::Undone(TO.into()));
+        std::fs::write(place.join("romp.exe"), "written over").unwrap();
+        let kept = std::fs::read_to_string(place.join(STAGING).join("old/romp.exe"));
+        assert_eq!(kept.unwrap(), "old");
     }
 
     #[test]
