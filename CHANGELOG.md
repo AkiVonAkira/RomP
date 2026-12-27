@@ -4,6 +4,8 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 
 ## [Unreleased]
 
+## [0.25.1-kayzel.4]
+
 ### Added
 
 - Open the new [RomP user guide](https://rompemu.github.io/RomP/) from Help or About RomP.
@@ -18,6 +20,7 @@ All notable changes to Romp are listed here. The format follows [Keep a Changelo
 - Game Boy Advance, Genesis, Master System, Game Gear and SG-1000 games now load smaller in-game saves correctly. RomP could replace them with a blank or shortened save and upload it to RomM.
 - When you erase a save in a Sega 32X game, the old progress no longer comes back the next time you play.
 - A save of a size the emulator can't take still lets the game start, and is backed up before the game writes over it. A save RomP can't read at all stops the game from starting, and the file is kept.
+- A game whose save memory only shows once it first saves keeps that first save, even if you quit right after.
 
 ## [0.25.1-kayzel.3]
 
